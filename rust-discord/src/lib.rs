@@ -1,0 +1,6 @@
+//! Optional Discord text gateway for a self-hosted application account.
+#[cfg(feature = "gateway")]
+pub mod gateway;
+
+#[cfg(feature = "voice")]
+pub mod voice;
