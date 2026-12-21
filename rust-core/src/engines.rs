@@ -84,6 +84,134 @@ fn verify_wav(bytes: &[u8]) -> Result<(), EngineError> {
     }
     Ok(())
 }
+
+// Upstream native Piper writes IEEE float32 while the Python and older CLIs
+// write PCM16. Keep that distinction at the engine boundary: all callers
+// receive canonical mono PCM16, and the recording input contract is unchanged.
+fn normalize_piper_wav(bytes: &[u8], cancel: &AtomicBool) -> Result<Vec<u8>, EngineError> {
+    const BAD_WAV: EngineError = EngineError::Protocol("Piper returned an unsupported or malformed WAV.");
+    verify_wav(bytes).map_err(|_| BAD_WAV)?;
+    let read_u16 = |chunk: &[u8], offset| u16::from_le_bytes(chunk[offset..offset + 2].try_into().unwrap());
+    let read_u32 = |chunk: &[u8], offset| u32::from_le_bytes(chunk[offset..offset + 4].try_into().unwrap());
+    let mut format = None;
+    let mut data = None;
+    let mut cursor = 12;
+    while cursor < bytes.len() {
+        let header = bytes.get(cursor..cursor + 8).ok_or(BAD_WAV)?;
+        let size = read_u32(header, 4) as usize;
+        let start = cursor + 8;
+        let end = start.checked_add(size).ok_or(BAD_WAV)?;
+        let chunk = bytes.get(start..end).ok_or(BAD_WAV)?;
+        cursor = end.checked_add(size & 1).filter(|end| *end <= bytes.len()).ok_or(BAD_WAV)?;
+        match &header[..4] {
+            b"fmt " if format.is_none() && chunk.len() >= 16 => format = Some(chunk),
+            b"data" if data.is_none() && format.is_some() => data = Some(chunk),
+            b"fmt " | b"data" => return Err(BAD_WAV),
+            _ => {}
+        }
+    }
+    let format = format.ok_or(BAD_WAV)?;
+    let data = data.ok_or(BAD_WAV)?;
+    let sample_rate = read_u32(format, 4);
+    let is_float = match (read_u16(format, 0), read_u16(format, 14)) {
+        (1, 16) => false,
+        (3, 32) => true,
+        _ => return Err(BAD_WAV),
+    };
+    let width: usize = if is_float { 4 } else { 2 };
+    if read_u16(format, 2) != 1 || !(8_000..=48_000).contains(&sample_rate)
+        || read_u16(format, 12) != width as u16 || read_u32(format, 8) != sample_rate * width as u32
+        || data.is_empty() || data.len() % width != 0
+    {
+        return Err(BAD_WAV);
+    }
+    let output_size = data.len() / width * 2;
+    let mut pcm = Vec::with_capacity(44 + output_size);
+    pcm.extend_from_slice(b"RIFF");
+    pcm.extend_from_slice(&(36 + output_size as u32).to_le_bytes());
+    pcm.extend_from_slice(b"WAVEfmt ");
+    pcm.extend_from_slice(&16u32.to_le_bytes());
+    pcm.extend_from_slice(&1u16.to_le_bytes());
+    pcm.extend_from_slice(&1u16.to_le_bytes());
+    pcm.extend_from_slice(&sample_rate.to_le_bytes());
+    pcm.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    pcm.extend_from_slice(&2u16.to_le_bytes());
+    pcm.extend_from_slice(&16u16.to_le_bytes());
+    pcm.extend_from_slice(b"data");
+    pcm.extend_from_slice(&(output_size as u32).to_le_bytes());
+    if is_float {
+        for (index, frame) in data.chunks_exact(4).enumerate() {
+            if index % 16_384 == 0 { check_cancel(cancel)?; }
+            let sample = f32::from_le_bytes(frame.try_into().unwrap());
+            if !sample.is_finite() { return Err(BAD_WAV); }
+            let sample = (sample.clamp(-1.0, 1.0) * 32_768.0).round() as i16;
+            pcm.extend_from_slice(&sample.to_le_bytes());
+        }
+    } else {
+        pcm.extend_from_slice(data);
+    }
+    check_cancel(cancel)?;
+    Ok(pcm)
+}
+
+#[cfg(test)]
+mod piper_wav_tests {
+    use super::*;
+
+    fn native_fixture(samples: &[f32]) -> Vec<u8> {
+        let length = (samples.len() * 4) as u32;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&(36 + length).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&3u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&22_050u32.to_le_bytes());
+        bytes.extend_from_slice(&88_200u32.to_le_bytes());
+        bytes.extend_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&32u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&length.to_le_bytes());
+        for sample in samples { bytes.extend_from_slice(&sample.to_le_bytes()); }
+        bytes
+    }
+
+    #[test]
+    fn native_piper_float32_becomes_pcm16_at_same_sample_rate() {
+        let cancel = AtomicBool::new(false);
+        let mut input = native_fixture(&[-1.2, -0.5, 0.0, 0.5, 1.2]);
+        input.splice(36..36, [b'J', b'U', b'N', b'K', 1, 0, 0, 0, 42, 0]);
+        let size = (input.len() - 8) as u32;
+        input[4..8].copy_from_slice(&size.to_le_bytes());
+        let output = normalize_piper_wav(&input, &cancel).unwrap();
+        assert_eq!(&output[20..22], &1u16.to_le_bytes());
+        assert_eq!(&output[24..28], &22_050u32.to_le_bytes());
+        assert_eq!(&output[34..36], &16u16.to_le_bytes());
+        let samples: Vec<_> = output[44..].chunks_exact(2)
+            .map(|pair| i16::from_le_bytes(pair.try_into().unwrap())).collect();
+        assert_eq!(samples, [-32_768, -16_384, 0, 16_384, 32_767]);
+        assert_eq!(normalize_piper_wav(&output, &cancel).unwrap(), output);
+    }
+
+    #[test]
+    fn rejects_nonfinite_frames_and_invalid_chunk_lengths() {
+        let cancel = AtomicBool::new(false);
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(normalize_piper_wav(&native_fixture(&[value]), &cancel).is_err());
+        }
+        let mut bad = native_fixture(&[0.5]);
+        bad[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(normalize_piper_wav(&bad, &cancel).is_err());
+        let mut duplicate = native_fixture(&[0.5]);
+        duplicate.extend_from_slice(b"data\x00\x00\x00\x00");
+        let size = (duplicate.len() - 8) as u32;
+        duplicate[4..8].copy_from_slice(&size.to_le_bytes());
+        assert!(normalize_piper_wav(&duplicate, &cancel).is_err());
+        assert!(matches!(normalize_piper_wav(&native_fixture(&[0.5]), &AtomicBool::new(true)),
+            Err(EngineError::Cancelled)));
+    }
+}
+
 fn open_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
@@ -276,9 +404,7 @@ impl PiperConfig {
         run_engine("Piper",cmd,Some(input),PIPER_TIMEOUT,cancel)?;
         check_cancel(cancel)?;
         let wav=read_limited(&wav_path,MAX_WAV,"Could not read the Piper WAV response")?;
-        verify_wav(&wav)?;
-        check_cancel(cancel)?;
-        Ok(wav)
+        normalize_piper_wav(&wav, cancel)
     }
 }
 
