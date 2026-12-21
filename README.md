@@ -13,3 +13,5 @@ npm test
 Node 24.17+ is the development baseline. The tests cover the latest addressed request, overlapping speakers, stale responses, persona switching, idle startup, independent desktop voice, and memory isolation/revocation.
 
 See the [architecture and acceptance checks](docs/architecture.md).
+
+The English [portal draft](portal/index.html) is staged for GitHub Pages. See the [release checklist](docs/release-checklist.md) for the Windows installer and automatic update gates.
