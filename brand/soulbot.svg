@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">Soulbot</title>
+  <rect x="2" y="2" width="60" height="60" rx="17" fill="#152720" stroke="#54826c" stroke-width="2"/>
+  <path d="M47 29c0 8.3-6.7 15-15 15h-5l-8 6 1.6-10.4A15 15 0 1 1 47 29Z" fill="none" stroke="#a9f4c8" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.7"/>
+  <path d="M34 19c.9 5-6.1 6.8-6.1 12.2a5.7 5.7 0 0 0 11.4 0c0-2.1-.9-3.7-2.7-5-.1 2.2-1.6 3.2-2.8 3.4 1.8-3.1 2-6.2.2-10.6Z" fill="#a9f4c8"/>
+  <circle cx="47" cy="17" r="2.8" fill="#ffd89a"/>
+</svg>
