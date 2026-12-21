@@ -880,8 +880,6 @@ async fn update_from_native(app: AppHandle) {
 
 fn main() {
     let builder = tauri::Builder::default();
-    #[cfg(all(windows, feature = "release-updater"))]
-    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     let app = builder.invoke_handler(tauri::generate_handler![
             capture_begin,
             capture_cancel_pending,
@@ -893,6 +891,12 @@ fn main() {
             discord_status, discord_configure, discord_forget, discord_start, discord_stop
         ])
         .setup(|app| {
+            // An unsigned preview has no updater plugin config or verification key.
+            // Register the plugin only for an explicitly trusted release feed.
+            #[cfg(all(windows, feature = "release-updater"))]
+            if update_service::configured(app.handle()) {
+                app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
             let root=app.path().app_data_dir()?;
             let library=Library::open(root.clone()).map_err(std::io::Error::other)?;
             let engine_resources = app.path().resource_dir().ok();
