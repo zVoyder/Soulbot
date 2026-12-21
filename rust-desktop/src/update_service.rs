@@ -1,0 +1,211 @@
+//! Release-only native updater. No JavaScript plugin permissions are needed.
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocked {
+    Busy,
+    Updating,
+    Unavailable,
+}
+
+#[derive(Default)]
+struct State {
+    active: usize,
+    preparing: bool,
+    installing: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct UpdateGate(Arc<Mutex<State>>);
+
+#[must_use]
+pub struct ActivityLease(UpdateGate);
+#[must_use]
+pub struct Preparation(UpdateGate);
+#[must_use]
+pub struct InstallLease(UpdateGate);
+
+impl UpdateGate {
+    /// Hold for the entire lifetime, including startup and shutdown, of an operation
+    /// that must not be interrupted by replacing or restarting the app.
+    pub fn activity(&self) -> Result<ActivityLease, Blocked> {
+        let mut state = self.0.lock().map_err(|_| Blocked::Unavailable)?;
+        if state.installing { return Err(Blocked::Updating); }
+        state.active = state.active.checked_add(1).ok_or(Blocked::Unavailable)?;
+        Ok(ActivityLease(self.clone()))
+    }
+
+    /// Check/download may coexist with activity, but an existing preparation or
+    /// installation may not run in parallel.
+    fn prepare(&self) -> Result<Preparation, Blocked> {
+        let mut state = self.0.lock().map_err(|_| Blocked::Unavailable)?;
+        if state.installing || state.preparing { return Err(Blocked::Updating); }
+        state.preparing = true;
+        Ok(Preparation(self.clone()))
+    }
+}
+
+impl Preparation {
+    /// Atomically checks the same state consulted by activity(), so a new operation
+    /// cannot start between the idle check and the installer launch.
+    fn install(self) -> Result<InstallLease, Blocked> {
+        let gate = self.0.clone();
+        let mut state = gate.0.lock().map_err(|_| Blocked::Unavailable)?;
+        if state.active != 0 { return Err(Blocked::Busy); }
+        state.installing = true;
+        drop(state);
+        Ok(InstallLease(gate))
+    }
+}
+
+impl Drop for ActivityLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.0.lock() { state.active -= 1; }
+    }
+}
+impl Drop for Preparation {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.0.lock() { state.preparing = false; }
+    }
+}
+impl Drop for InstallLease {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.0.lock() { state.installing = false; }
+    }
+}
+
+#[cfg(all(windows, feature = "release-updater"))]
+mod release {
+    use super::{Blocked, UpdateGate};
+    use reqwest::Url;
+    use std::time::Duration;
+    use tauri::{AppHandle, Runtime};
+    use tauri_plugin_updater::UpdaterExt;
+
+    pub enum Outcome {
+        Current,
+        Deferred,
+        InstallerLaunched,
+    }
+
+    fn endpoint() -> Result<Url, &'static str> {
+        let slug = option_env!("SOULBOT_RELEASE_REPOSITORY")
+            .ok_or("Updater unavailable: no release repository was configured at build time.")?;
+        let (owner, repo) = slug.split_once('/').ok_or("Invalid release repository.")?;
+        let segment = |value: &str| !value.is_empty() && value.len() <= 100
+            && value.as_bytes()[0].is_ascii_alphanumeric()
+            && value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'));
+        if !segment(owner) || !segment(repo) { return Err("Invalid release repository."); }
+        Url::parse(&format!("https://github.com/{owner}/{repo}/releases/latest/download/latest.json"))
+            .map_err(|_| "Invalid update endpoint.")
+    }
+
+    fn public_github(url: &Url) -> bool {
+        url.scheme() == "https"
+            && url.username().is_empty() && url.password().is_none()
+            && url.port().is_none()
+            && matches!(url.host_str(),
+                Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
+    }
+
+    /// Call from a trusted native action. Feed contents, URLs and signatures never
+    /// come from the webview. Hold the gate until Tauri launches the installer.
+    pub async fn check_and_apply<R: Runtime>(
+        app: &AppHandle<R>, gate: &UpdateGate,
+    ) -> Result<Outcome, &'static str> {
+        let settings = app.config().plugins.0.get("updater").ok_or("Updater is not configured.")?;
+        if settings.get("requireSignedVersion").and_then(|v| v.as_bool()) != Some(true)
+            || settings.get("pubkey").and_then(|v| v.as_str()).is_none_or(|key| key.trim().is_empty())
+            || ["allowDowngrades", "dangerousInsecureTransportProtocol",
+                "dangerousAcceptInvalidCerts", "dangerousAcceptInvalidHostnames"]
+                .iter().any(|key| settings.get(key).is_some_and(|value| value.as_bool() != Some(false)))
+        {
+            return Err("Updater requires keys, signed versions, and safe HTTPS configuration.");
+        }
+        let preparation = match gate.prepare() {
+            Ok(lease) => lease,
+            Err(Blocked::Updating | Blocked::Busy) => return Ok(Outcome::Deferred),
+            Err(Blocked::Unavailable) => return Err("Updater state is unavailable."),
+        };
+        let updater = app.updater_builder()
+            .endpoints(vec![endpoint()?]).map_err(|_| "Invalid updater configuration.")?
+            .timeout(Duration::from_secs(90))
+            .configure_client(|client| client.https_only(true).redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if public_github(attempt.url()) && attempt.previous().len() < 5 {
+                    attempt.follow()
+                } else {
+                    attempt.error("Updater only follows public HTTPS release redirects.")
+                }
+            })))
+            .build().map_err(|_| "Updater not configured for this release.")?;
+        let Some(update) = updater.check().await.map_err(|_| "Could not check the release manifest.")?
+        else { return Ok(Outcome::Current); };
+        if !public_github(&update.download_url) {
+            return Err("The release payload is not hosted on public GitHub HTTPS.");
+        }
+        let bytes = update.download(|_, _| {}, || {}).await
+            .map_err(|_| "Update download or signature verification failed.")?;
+        let _install = match preparation.install() {
+            Ok(lease) => lease,
+            Err(Blocked::Busy | Blocked::Updating) => return Ok(Outcome::Deferred),
+            Err(Blocked::Unavailable) => return Err("Updater state is unavailable."),
+        };
+        // Official install verifies again before invoking the platform installer.
+        update.install(bytes).map_err(|_| "The signed update could not be installed.")?;
+        Ok(Outcome::InstallerLaunched)
+    }
+}
+
+#[cfg(all(windows, feature = "release-updater"))]
+pub use release::{Outcome, check_and_apply};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn background_download_deferred_if_new_capture_or_download_starts() {
+        let gate = UpdateGate::default();
+        let prepare = gate.prepare().unwrap();
+        let talk = gate.activity().unwrap();
+        let download = gate.activity().unwrap();
+        assert!(matches!(gate.prepare(), Err(Blocked::Updating)));
+        drop(talk);
+        assert!(matches!(prepare.install(), Err(Blocked::Busy)));
+        drop(download);
+        assert!(gate.prepare().unwrap().install().is_ok());
+    }
+
+    #[test]
+    fn exclusive_install_blocks_new_activity_through_installer_and_releases_on_error() {
+        let gate = UpdateGate::default();
+        let install = gate.prepare().unwrap().install().unwrap();
+        let other_thread = gate.clone();
+        std::thread::spawn(move || {
+            assert!(matches!(other_thread.activity(), Err(Blocked::Updating)));
+            assert!(matches!(other_thread.prepare(), Err(Blocked::Updating)));
+        }).join().unwrap();
+        drop(install);
+        assert!(gate.activity().is_ok());
+    }
+
+    #[test]
+    fn fake_download_and_installer_never_launch_for_unverified_or_busy() {
+        let gate = UpdateGate::default();
+        let launched = AtomicUsize::new(0);
+        let fake_run = |signed: bool| {
+            let preparing = gate.prepare().unwrap();
+            if !signed { return None; } // Fake backend rejected it before it could return bytes.
+            let _install = preparing.install().ok()?;
+            launched.fetch_add(1, Ordering::SeqCst);
+            Some(())
+        };
+        assert_eq!(fake_run(false), None);
+        let busy = gate.activity().unwrap();
+        assert_eq!(fake_run(true), None);
+        drop(busy);
+        assert_eq!(fake_run(true), Some(()));
+        assert_eq!(launched.load(Ordering::SeqCst), 1);
+    }
+}
