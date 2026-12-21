@@ -46,6 +46,8 @@ struct Desktop {
     archive: Arc<DesktopArchive>,
     #[cfg(feature = "discord")]
     discord: Arc<discord_service::DiscordService>,
+    #[cfg(feature = "discord")]
+    discord_persona_epoch: Mutex<u64>,
 }
 
 struct ActiveRuntime { engine: Arc<DesktopVoiceRuntime>, soul: Arc<str>, archive_ticket: Option<ArchiveTicket> }
@@ -64,6 +66,8 @@ impl Desktop {
             archive: Arc::new(archive),
             #[cfg(feature = "discord")]
             discord: Arc::new(discord_service::DiscordService::default()),
+            #[cfg(feature = "discord")]
+            discord_persona_epoch: Mutex::new(0),
         }
     }
 
@@ -544,19 +548,37 @@ fn characters(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<ProfileSna
 fn save_character(window:WebviewWindow,desktop:State<'_,Desktop>,draft:ProfileDraft)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity = desktop.protect_activity()?;
+    #[cfg(feature="discord")]
+    let mut discord_epoch=desktop.discord_persona_epoch.lock().map_err(|_|"Discord character state is unavailable.".to_owned())?;
     let current=desktop.library.active().map(|p|p.id);
     let editing_active=current.is_some()&&current==draft.id;
     let snapshot=desktop.library.save(draft)?;
-    if editing_active||current!=snapshot.active_id {stop_capture(window.app_handle());}
+    if editing_active||current!=snapshot.active_id {
+        stop_capture(window.app_handle());
+        #[cfg(feature="discord")]
+        {
+            *discord_epoch=discord_epoch.wrapping_add(1);
+            desktop.discord.stop();
+        }
+    }
     Ok(snapshot)
 }
 #[tauri::command]
 fn activate_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity = desktop.protect_activity()?;
+    #[cfg(feature="discord")]
+    let mut discord_epoch=desktop.discord_persona_epoch.lock().map_err(|_|"Discord character state is unavailable.".to_owned())?;
     let current=desktop.library.active().map(|p|p.id);
     let snapshot=desktop.library.activate(&id)?;
-    if current!=snapshot.active_id{stop_capture(window.app_handle());}
+    if current!=snapshot.active_id {
+        stop_capture(window.app_handle());
+        #[cfg(feature="discord")]
+        {
+            *discord_epoch=discord_epoch.wrapping_add(1);
+            desktop.discord.stop();
+        }
+    }
     Ok(snapshot)
 }
 #[tauri::command]
@@ -698,7 +720,13 @@ async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Deskt
     require_main(&window)?;
     #[cfg(all(feature="discord",windows))]
     {
-        let profile=desktop.library.active();
+        let (profile,expected_epoch)={
+            let epoch=desktop.discord_persona_epoch.lock().map_err(|_|"Discord character state is unavailable.".to_owned())?;
+            (desktop.library.active(),*epoch)
+        };
+        let persona=profile.as_ref().map(|p|p.id.clone()).unwrap_or_else(||"desktop-default".into());
+        let memory_path=app.path().app_data_dir().map_err(|_|"The local Soulbot data folder is unavailable.".to_owned())?
+            .join("character-memory.sqlite3");
         let character_name=profile.as_ref().map(Profile::name_for_talk).unwrap_or_else(||"Soulbot".into());
         let library=Arc::clone(&desktop.library);
         let service=Arc::clone(&desktop.discord);
@@ -706,12 +734,15 @@ async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Deskt
         let runtime_activity = Arc::clone(&activity);
         let engine=tauri::async_runtime::spawn_blocking(move||configured_runtime(library,profile,&AtomicBool::new(false),runtime_activity)).await
             .map_err(|_|"Could not prepare the local voice engines.".to_owned())??;
+        let epoch=desktop.discord_persona_epoch.lock().map_err(|_|"Discord character state is unavailable.".to_owned())?;
+        if *epoch!=expected_epoch {return Err("The active character changed. Start Discord again for the current character.".into());}
         service.start(
             discord_service::DiscordSettings{owner,guilds,rooms:rooms.into_iter().map(|(guild,channel)|discord_service::DiscordRoom{guild,channel}).collect()},
             engine.engine,
             soulbot_discord::turn_bridge::VoiceTurnConfig{character_name,soul:engine.soul.to_string()},
             Arc::new(DiscordEvents(app)),
             activity,
+            discord_service::MemoryConfig {path:memory_path,persona},
         ).map_err(|err|discord_error(err).to_owned())
     }
     #[cfg(not(all(feature="discord",windows)))]

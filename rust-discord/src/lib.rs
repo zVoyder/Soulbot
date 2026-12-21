@@ -7,3 +7,6 @@ pub mod voice;
 
 #[cfg(feature = "voice")]
 pub mod turn_bridge;
+
+#[cfg(feature = "gateway")]
+pub mod memory;

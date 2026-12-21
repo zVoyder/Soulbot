@@ -15,3 +15,6 @@ pub mod discord;
 
 #[cfg(feature="archive")]
 pub mod transcript_archive;
+
+#[cfg(feature = "archive")]
+pub mod character_memory;

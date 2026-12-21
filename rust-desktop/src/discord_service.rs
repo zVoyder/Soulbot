@@ -1,14 +1,18 @@
 //! Optional native Discord lifecycle. Credentials never cross the renderer boundary.
 use crate::update_service::ActivityLease;
+#[path="discord_memory.rs"]
+mod discord_memory;
+use discord_memory::DiscordMemory;
 use serde::{Deserialize, Serialize};
 use soulbot_core::{ChatMessage, TalkRuntime, discord::{Ask, Channel}};
 use soulbot_discord::{
-    gateway::{GatewayConfig, ReplyEngine, build_client_with_voice_token},
+    gateway::{GatewayConfig, ReplyEngine, build_client_with_voice_and_memory_token},
     turn_bridge::{self, VoiceTurnConfig, VoiceTurnEvents},
     voice::VoiceConfig,
 };
 use std::{
     collections::BTreeSet,
+    path::PathBuf,
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
@@ -65,7 +69,13 @@ pub(crate) enum DiscordFailure {
 pub(crate) struct DiscordStatus { pub phase: DiscordPhase, pub error: Option<DiscordFailure> }
 
 #[derive(Default)]
-struct State { status: DiscordStatus, stop: Option<watch::Sender<bool>>, credential_busy: bool }
+struct State {
+    status: DiscordStatus,
+    stop: Option<watch::Sender<bool>>,
+    credential_busy: bool,
+    memory_live: Option<Arc<AtomicBool>>,
+}
+pub(crate) struct MemoryConfig {pub path:PathBuf,pub persona:String}
 #[derive(Default)]
 pub(crate) struct DiscordService {state:Arc<Mutex<State>>}
 
@@ -90,7 +100,7 @@ impl DiscordService {
         native::remove()
     }
     pub fn start(&self, settings: DiscordSettings, runtime: Arc<dyn TalkRuntime>,
-        character: VoiceTurnConfig, events: Arc<dyn VoiceTurnEvents>, activity: Arc<ActivityLease>) -> Result<(),DiscordFailure>
+        character: VoiceTurnConfig, events: Arc<dyn VoiceTurnEvents>, activity: Arc<ActivityLease>, memory:MemoryConfig) -> Result<(),DiscordFailure>
     {
         let approved=settings.validated().ok_or(DiscordFailure::InvalidSettings)?;
         if character.character_name.trim().is_empty() { return Err(DiscordFailure::InvalidSettings); }
@@ -100,13 +110,21 @@ impl DiscordService {
         if state.stop.is_some() || state.credential_busy { return Err(DiscordFailure::AlreadyRunning); }
         state.status=DiscordStatus {phase:DiscordPhase::Starting,error:None};
         state.stop=Some(stop);
+        let live=Arc::new(AtomicBool::new(true));
+        state.memory_live=Some(Arc::clone(&live));
         let store=Arc::clone(&self.state);
         executor.spawn(async move {
-            let _activity = activity;
-            let result=run(approved,runtime,character,events,listen,&store).await;
+            let adapter=Arc::new(DiscordMemory::new(
+                memory.path,memory.persona,Arc::clone(&runtime),Arc::from(character.soul.as_str()),
+                Arc::clone(&activity), Arc::clone(&live),
+            ));
+            let _activity=activity;
+            let result=run(approved,runtime,character,events,listen,&store,adapter).await;
+            live.store(false,Ordering::Release);
             if let Ok(mut state)=store.lock(){
                 let stopping=state.status.phase==DiscordPhase::Stopping;
                 state.stop.take();
+                state.memory_live.take();
                 state.status=match result {
                     Err(error) if !stopping=>DiscordStatus {phase:DiscordPhase::Error,error:Some(error)},
                     _=>DiscordStatus::default(),
@@ -117,6 +135,7 @@ impl DiscordService {
     }
     pub fn stop(&self) {
         if let Ok(mut state)=self.state.lock() {
+            if let Some(live)=&state.memory_live {live.store(false,Ordering::Release);}
             if let Some(task)=&state.stop {
                 let _=task.send(true);
                 state.status=DiscordStatus {phase:DiscordPhase::Stopping,error:None};
@@ -146,7 +165,8 @@ impl ReplyEngine for LocalText {
     }
 }
 async fn run(approved:Approved,runtime:Arc<dyn TalkRuntime>,character:VoiceTurnConfig,
-    events:Arc<dyn VoiceTurnEvents>,mut stop:watch::Receiver<bool>,status:&Mutex<State>) -> Result<(),DiscordFailure>
+    events:Arc<dyn VoiceTurnEvents>,mut stop:watch::Receiver<bool>,status:&Mutex<State>,
+    adapter:Arc<DiscordMemory>) -> Result<(),DiscordFailure>
 {
     let token=tokio::select!{
         biased;
@@ -157,7 +177,8 @@ async fn run(approved:Approved,runtime:Arc<dyn TalkRuntime>,character:VoiceTurnC
     let (mut client,endpoint,frames)=tokio::select!{
         biased;
         _=stop.changed()=>return Ok(()),
-        result=tokio::time::timeout(STARTUP_LIMIT,build_client_with_voice_token(approved.gateway,approved.voice,engine,token.as_str()))=>{
+        result=tokio::time::timeout(STARTUP_LIMIT,build_client_with_voice_and_memory_token(
+            approved.gateway,approved.voice,engine,token.as_str(),Some(adapter)))=>{
             result.map_err(|_|DiscordFailure::GatewayUnavailable)?.map_err(|_|DiscordFailure::GatewayUnavailable)?
         }
     };
@@ -296,5 +317,24 @@ mod tests{
         assert!(!valid_token("fake token with spaces"));
         assert!(!valid_token("a.b.c"));
         assert!(valid_token("FakeTestSegment1.Second_2.Third-3"));
+    }
+}
+
+#[cfg(test)]
+mod memory_shutdown_tests {
+    use super::*;
+    #[test] fn stop_revokes_memory_immediately_before_gateway_shutdown() {
+        let service=DiscordService::default();
+        let marker=Arc::new(AtomicBool::new(true));
+        let (stop,waiting)=watch::channel(false);
+        {
+            let mut state=service.state.lock().unwrap();
+            state.stop=Some(stop); state.memory_live=Some(marker.clone());
+            state.status.phase=DiscordPhase::GatewayTaskRunning;
+        }
+        service.stop();
+        assert!(!marker.load(Ordering::Acquire));
+        assert!(*waiting.borrow());
+        assert_eq!(service.snapshot().phase,DiscordPhase::Stopping);
     }
 }

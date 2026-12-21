@@ -44,6 +44,7 @@ struct Handler {
     engine: Arc<dyn ReplyEngine>,
     capacity: Semaphore,
     bot_id: AtomicU64,
+    memory: Option<Arc<dyn crate::memory::MemoryGateway>>,
     #[cfg(feature = "voice")]
     voice: Option<VoiceRuntime>,
 }
@@ -87,6 +88,14 @@ pub async fn build_client_with_voice(
 pub async fn build_client_with_voice_token(
     config: GatewayConfig, voice_config: VoiceConfig, engine: Arc<dyn ReplyEngine>, token: &str,
 ) -> Result<(Client, VoiceEndpoint, tokio::sync::mpsc::Receiver<VoiceFrame>), StartupError> {
+    build_client_with_voice_and_memory_token(config, voice_config, engine, token, None).await
+}
+
+#[cfg(feature = "voice")]
+pub async fn build_client_with_voice_and_memory_token(
+    config: GatewayConfig, voice_config: VoiceConfig, engine: Arc<dyn ReplyEngine>, token: &str,
+    memory: Option<Arc<dyn crate::memory::MemoryGateway>>,
+) -> Result<(Client, VoiceEndpoint, tokio::sync::mpsc::Receiver<VoiceFrame>), StartupError> {
     validate_config(&config)?;
     if token.trim().is_empty() { return Err(StartupError::MissingToken); }
     if voice_config.channels.is_empty()
@@ -101,6 +110,7 @@ pub async fn build_client_with_voice_token(
     let manager = voice.manager();
     let mut handler = Handler::new(config, engine);
     handler.voice = Some(voice);
+    handler.memory = memory;
     let client = Client::builder(
         token,
         GatewayIntents::GUILDS
@@ -128,7 +138,7 @@ fn token(config: &GatewayConfig) -> Result<String, StartupError> {
         .ok_or(StartupError::MissingToken)
 }
 
-fn allowed_mentions() -> CreateAllowedMentions {
+pub(crate) fn allowed_mentions() -> CreateAllowedMentions {
     CreateAllowedMentions::new()
         .all_users(false)
         .all_roles(false)
@@ -136,7 +146,7 @@ fn allowed_mentions() -> CreateAllowedMentions {
         .replied_user(false)
 }
 
-fn capped_reply(input: &str) -> String {
+pub(crate) fn capped_reply(input: &str) -> String {
     let mut budget = MAX_CONTENT_UNITS;
     input
         .chars()
@@ -173,6 +183,7 @@ impl Handler {
             engine,
             capacity: Semaphore::new(4),
             bot_id: AtomicU64::new(0),
+            memory: None,
             #[cfg(feature = "voice")]
             voice: None,
         }
@@ -180,6 +191,9 @@ impl Handler {
 
     async fn register(&self, ctx: &Context, guild: GuildId) {
         let _ = guild.create_command(&ctx.http, ask_command()).await;
+        if self.memory.is_some() {
+            let _ = guild.create_command(&ctx.http, crate::memory::registration()).await;
+        }
         #[cfg(feature = "voice")]
         if self.voice.is_some() {
             for command in VoiceRuntime::commands() {
@@ -268,6 +282,12 @@ impl EventHandler for Handler {
             return;
         };
         if !self.config.guilds.contains(&guild.get()) {
+            return;
+        }
+        if command.data.name == crate::memory::COMMAND_NAME {
+            if let Some(memory) = &self.memory {
+                crate::memory::dispatch(&ctx, command, memory.as_ref(), &self.capacity).await;
+            }
             return;
         }
         #[cfg(feature = "voice")]
