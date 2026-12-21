@@ -8,6 +8,7 @@ fn main() {
             "talk",
             "characters", "save_character", "activate_character", "pick_avatar", "remove_avatar", "models", "download_model", "cancel_model",
             "archive_history", "archive_set_consent", "archive_delete", "archive_clear",
+            "discord_status", "discord_configure", "discord_forget", "discord_start", "discord_stop",
         ]),
     ))
     .expect("failed to generate Soulbot command ACL");

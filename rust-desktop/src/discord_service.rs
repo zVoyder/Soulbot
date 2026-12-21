@@ -1,0 +1,298 @@
+//! Optional native Discord lifecycle. Credentials never cross the renderer boundary.
+use serde::{Deserialize, Serialize};
+use soulbot_core::{ChatMessage, TalkRuntime, discord::{Ask, Channel}};
+use soulbot_discord::{
+    gateway::{GatewayConfig, ReplyEngine, build_client_with_voice_token},
+    turn_bridge::{self, VoiceTurnConfig, VoiceTurnEvents},
+    voice::VoiceConfig,
+};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    time::Duration,
+};
+use tokio::sync::watch;
+
+const STARTUP_LIMIT: Duration = Duration::from_secs(20);
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DiscordSettings {
+    // Strings preserve Discord snowflakes above JavaScript's safe integer range.
+    pub owner: String,
+    pub guilds: Vec<String>,
+    pub rooms: Vec<DiscordRoom>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DiscordRoom { pub guild: String, pub channel: String }
+
+struct Approved { gateway: GatewayConfig, voice: VoiceConfig }
+
+fn snowflake(id: &str) -> Option<u64> {
+    if id.is_empty() || id.len() > 20 || id.starts_with('0') || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok().filter(|id| *id != 0)
+}
+impl DiscordSettings {
+    fn validated(&self) -> Option<Approved> {
+        if self.guilds.is_empty() || self.guilds.len() > 32 || self.rooms.is_empty() || self.rooms.len() > 64 { return None; }
+        let owner = snowflake(&self.owner)?;
+        let guilds = self.guilds.iter().map(|id| snowflake(id)).collect::<Option<BTreeSet<_>>>()?;
+        let channels = self.rooms.iter().map(|room| {
+            let guild = snowflake(&room.guild)?;
+            let channel = snowflake(&room.channel)?;
+            guilds.contains(&guild).then_some(Channel {guild,channel})
+        }).collect::<Option<BTreeSet<_>>>()?;
+        Some(Approved {gateway:GatewayConfig {owner,guilds},voice:VoiceConfig {channels}})
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DiscordPhase { #[default] Off, Starting, GatewayTaskRunning, Stopping, Error }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DiscordFailure {
+    InvalidSettings, AlreadyRunning, WindowsCredentialManagerUnavailable, MissingToken,
+    RejectedCredential, CredentialOperationFailed, GatewayUnavailable, GatewayStopped, Internal,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DiscordStatus { pub phase: DiscordPhase, pub error: Option<DiscordFailure> }
+
+#[derive(Default)]
+struct State { status: DiscordStatus, stop: Option<watch::Sender<bool>>, credential_busy: bool }
+#[derive(Default)]
+pub(crate) struct DiscordService {state:Arc<Mutex<State>>}
+
+impl DiscordService {
+    pub fn snapshot(&self) -> DiscordStatus {
+        self.state.lock().map(|state| state.status).unwrap_or(DiscordStatus {
+            phase:DiscordPhase::Error,error:Some(DiscordFailure::Internal),
+        })
+    }
+    fn reserve_credentials(&self) -> Result<CredentialReservation<'_>, DiscordFailure> {
+        let mut state = self.state.lock().map_err(|_| DiscordFailure::Internal)?;
+        if state.stop.is_some() || state.credential_busy { return Err(DiscordFailure::AlreadyRunning); }
+        state.credential_busy=true;
+        Ok(CredentialReservation(&self.state))
+    }
+    pub fn configure_native(&self) -> Result<bool, DiscordFailure> {
+        let _reservation=self.reserve_credentials()?;
+        native::prompt_and_save()
+    }
+    pub fn forget_credential(&self) -> Result<(), DiscordFailure> {
+        let _reservation=self.reserve_credentials()?;
+        native::remove()
+    }
+    pub fn start(&self, settings: DiscordSettings, runtime: Arc<dyn TalkRuntime>,
+        character: VoiceTurnConfig, events: Arc<dyn VoiceTurnEvents>) -> Result<(),DiscordFailure>
+    {
+        let approved=settings.validated().ok_or(DiscordFailure::InvalidSettings)?;
+        if character.character_name.trim().is_empty() { return Err(DiscordFailure::InvalidSettings); }
+        let executor=tokio::runtime::Handle::try_current().map_err(|_|DiscordFailure::Internal)?;
+        let (stop, listen)=watch::channel(false);
+        let mut state=self.state.lock().map_err(|_|DiscordFailure::Internal)?;
+        if state.stop.is_some() || state.credential_busy { return Err(DiscordFailure::AlreadyRunning); }
+        state.status=DiscordStatus {phase:DiscordPhase::Starting,error:None};
+        state.stop=Some(stop);
+        let store=Arc::clone(&self.state);
+        executor.spawn(async move {
+            let result=run(approved,runtime,character,events,listen,&store).await;
+            if let Ok(mut state)=store.lock(){
+                let stopping=state.status.phase==DiscordPhase::Stopping;
+                state.stop.take();
+                state.status=match result {
+                    Err(error) if !stopping=>DiscordStatus {phase:DiscordPhase::Error,error:Some(error)},
+                    _=>DiscordStatus::default(),
+                };
+            }
+        });
+        Ok(())
+    }
+    pub fn stop(&self) {
+        if let Ok(mut state)=self.state.lock() {
+            if let Some(task)=&state.stop {
+                let _=task.send(true);
+                state.status=DiscordStatus {phase:DiscordPhase::Stopping,error:None};
+            } else {state.status=DiscordStatus::default();}
+        }
+    }
+}
+impl Drop for DiscordService {fn drop(&mut self){self.stop();}}
+struct CredentialReservation<'a>(&'a Mutex<State>);
+impl Drop for CredentialReservation<'_>{
+    fn drop(&mut self){if let Ok(mut s)=self.0.lock(){s.credential_busy=false;}}
+}
+struct Interrupt(Arc<AtomicBool>);
+impl Drop for Interrupt {fn drop(&mut self){self.0.store(true,Ordering::Release);}}
+struct LocalText {runtime:Arc<dyn TalkRuntime>,soul:Arc<str>}
+#[async_trait::async_trait]
+impl ReplyEngine for LocalText {
+    async fn respond(&self, ask: Ask) -> Option<String> {
+        let runtime=Arc::clone(&self.runtime);
+        let soul=Arc::clone(&self.soul);
+        let cancel=Interrupt(Arc::new(AtomicBool::new(false)));
+        let signal=Arc::clone(&cancel.0);
+        tokio::task::spawn_blocking(move||runtime.reply(&[
+            ChatMessage {role:"system",content:soul.chars().take(8000).collect()},
+            ChatMessage {role:"user",content:ask.prompt.chars().take(8000).collect()},
+        ],&signal)).await.ok()?.ok()
+    }
+}
+async fn run(approved:Approved,runtime:Arc<dyn TalkRuntime>,character:VoiceTurnConfig,
+    events:Arc<dyn VoiceTurnEvents>,mut stop:watch::Receiver<bool>,status:&Mutex<State>) -> Result<(),DiscordFailure>
+{
+    let token=tokio::select!{
+        biased;
+        _=stop.changed()=>return Ok(()),
+        result=tokio::task::spawn_blocking(native::read)=>result.map_err(|_|DiscordFailure::Internal)??,
+    };
+    let engine=Arc::new(LocalText {runtime:Arc::clone(&runtime),soul:Arc::from(character.soul.as_str())});
+    let (mut client,endpoint,frames)=tokio::select!{
+        biased;
+        _=stop.changed()=>return Ok(()),
+        result=tokio::time::timeout(STARTUP_LIMIT,build_client_with_voice_token(approved.gateway,approved.voice,engine,token.as_str()))=>{
+            result.map_err(|_|DiscordFailure::GatewayUnavailable)?.map_err(|_|DiscordFailure::GatewayUnavailable)?
+        }
+    };
+    drop(token); // Serenity owns a separate in-memory secret for the connection.
+    {
+        let mut state=status.lock().map_err(|_|DiscordFailure::Internal)?;
+        if state.status.phase==DiscordPhase::Stopping { return Ok(()); }
+        state.status.phase=DiscordPhase::GatewayTaskRunning;
+    }
+    let shutdown=endpoint.clone();
+    let shards=client.shard_manager.clone();
+    let mut gateway=tokio::spawn(async move{client.start().await});
+    let mut bridge=tokio::spawn(turn_bridge::run(frames,endpoint,runtime,events,character));
+    let reason=tokio::select!{
+        biased;
+        _=stop.changed()=>Ok(()),
+        _=&mut gateway=>Err(DiscordFailure::GatewayStopped),
+        _=&mut bridge=>Err(DiscordFailure::GatewayStopped),
+    };
+    // Permanently revoke capture before attempting graceful disconnect.
+    let _=tokio::time::timeout(STOP_LIMIT,shutdown.shutdown()).await;
+    bridge.abort();
+    let _=tokio::time::timeout(STOP_LIMIT,shards.shutdown_all()).await;
+    if !gateway.is_finished() && tokio::time::timeout(STOP_LIMIT,&mut gateway).await.is_err(){gateway.abort();}
+    reason
+}
+fn valid_token(token:&str)->bool{
+    (16..=256).contains(&token.len())&&token.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'))
+}
+#[cfg(windows)]
+mod native {
+    use super::{DiscordFailure,valid_token};
+    use std::{mem::size_of,ptr,slice,str};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError,ERROR_CANCELLED,ERROR_NOT_FOUND},
+        Security::Credentials::{
+            CredDeleteW,CredFree,CredReadW,CredUIPromptForCredentialsW,CredWriteW,CREDENTIALW,CREDUI_INFOW,
+            CREDUI_FLAGS_ALWAYS_SHOW_UI,CREDUI_FLAGS_DO_NOT_PERSIST,CREDUI_FLAGS_GENERIC_CREDENTIALS,
+            CREDUI_FLAGS_KEEP_USERNAME,CRED_PERSIST_LOCAL_MACHINE,CRED_TYPE_GENERIC,
+        },
+    };
+    use zeroize::{Zeroize,Zeroizing};
+    const TARGET:&str="Soulbot/DiscordBot";
+    const USER:&str="Soulbot Discord bot";
+    fn wide(text:&str)->Vec<u16>{text.encode_utf16().chain([0]).collect()}
+    struct NativeCredential(*mut CREDENTIALW);
+    impl Drop for NativeCredential {
+        fn drop(&mut self){
+            // SAFETY: this wrapper owns the allocation returned by CredReadW.
+            unsafe{
+                let row=&mut *self.0;
+                if !row.CredentialBlob.is_null()&&row.CredentialBlobSize!=0 {
+                    slice::from_raw_parts_mut(row.CredentialBlob,row.CredentialBlobSize as usize).zeroize();
+                }
+                CredFree(self.0.cast());
+            }
+        }
+    }
+    pub(super) fn read()->Result<Zeroizing<String>,DiscordFailure>{
+        let target=wide(TARGET);
+        let mut allocation=ptr::null_mut();
+        // SAFETY: target is NUL terminated and allocation is a valid out pointer.
+        if unsafe{CredReadW(target.as_ptr(),CRED_TYPE_GENERIC,0,&mut allocation)}==0 {
+            return Err(if unsafe{GetLastError()}==ERROR_NOT_FOUND{DiscordFailure::MissingToken}else{DiscordFailure::CredentialOperationFailed});
+        }
+        if allocation.is_null(){return Err(DiscordFailure::CredentialOperationFailed);}
+        let owner=NativeCredential(allocation);
+        // SAFETY: owner keeps the CredReadW allocation live.
+        let row=unsafe{&*owner.0};
+        if row.CredentialBlob.is_null()||row.CredentialBlobSize==0||row.CredentialBlobSize>256{return Err(DiscordFailure::RejectedCredential);}
+        let bytes=unsafe{slice::from_raw_parts(row.CredentialBlob,row.CredentialBlobSize as usize)};
+        let text=str::from_utf8(bytes).map_err(|_|DiscordFailure::RejectedCredential)?;
+        if !valid_token(text){return Err(DiscordFailure::RejectedCredential);}
+        Ok(Zeroizing::new(text.to_owned()))
+    }
+    pub(super) fn prompt_and_save()->Result<bool,DiscordFailure>{
+        let target=wide(TARGET);
+        let caption=wide("Soulbot | Connect your Discord bot");
+        let text=wide("Enter only your Discord application bot token. Do not enter your Discord account password. Windows stores the token for your local account.");
+        let mut user=wide(USER);user.resize(257,0);
+        let mut password=Zeroizing::new(vec![0_u16;257]);
+        let mut save=0;
+        let info=CREDUI_INFOW {
+            cbSize:size_of::<CREDUI_INFOW>() as u32,pszMessageText:text.as_ptr(),pszCaptionText:caption.as_ptr(),..Default::default()
+        };
+        // SAFETY: buffers remain valid for the duration of the blocking native modal.
+        let result=unsafe{CredUIPromptForCredentialsW(&info,target.as_ptr(),ptr::null(),0,
+            user.as_mut_ptr(),user.len() as u32,password.as_mut_ptr(),password.len() as u32,&mut save,
+            CREDUI_FLAGS_GENERIC_CREDENTIALS|CREDUI_FLAGS_DO_NOT_PERSIST|CREDUI_FLAGS_ALWAYS_SHOW_UI|CREDUI_FLAGS_KEEP_USERNAME)};
+        if result==ERROR_CANCELLED {return Ok(false);}
+        if result!=0{return Err(DiscordFailure::CredentialOperationFailed);}
+        let end=password.iter().position(|&n|n==0).ok_or(DiscordFailure::RejectedCredential)?;
+        let mut ascii=Zeroizing::new(Vec::with_capacity(end));
+        for &n in &password[..end] {ascii.push(u8::try_from(n).map_err(|_|DiscordFailure::RejectedCredential)?);}
+        if !str::from_utf8(&ascii).is_ok_and(valid_token){return Err(DiscordFailure::RejectedCredential);}
+        let mut target=target;
+        let row=CREDENTIALW{
+            Type:CRED_TYPE_GENERIC,TargetName:target.as_mut_ptr(),CredentialBlobSize:ascii.len() as u32,
+            CredentialBlob:ascii.as_mut_ptr(),Persist:CRED_PERSIST_LOCAL_MACHINE,UserName:user.as_mut_ptr(),..Default::default()
+        };
+        // SAFETY: all buffers remain valid and Windows copies them into local user credential storage.
+        if unsafe{CredWriteW(&row,0)}==0{return Err(DiscordFailure::CredentialOperationFailed);}
+        Ok(true)
+    }
+    pub(super) fn remove()->Result<(),DiscordFailure>{
+        let target=wide(TARGET);
+        // SAFETY: target is a live NUL-terminated UTF-16 string.
+        if unsafe{CredDeleteW(target.as_ptr(),CRED_TYPE_GENERIC,0)}==0&&unsafe{GetLastError()}!=ERROR_NOT_FOUND{
+            return Err(DiscordFailure::CredentialOperationFailed);
+        }
+        Ok(())
+    }
+}
+#[cfg(not(windows))]
+mod native {
+    use super::DiscordFailure;
+    use zeroize::Zeroizing;
+    pub(super) fn read()->Result<Zeroizing<String>,DiscordFailure>{Err(DiscordFailure::WindowsCredentialManagerUnavailable)}
+    pub(super) fn prompt_and_save()->Result<bool,DiscordFailure>{Err(DiscordFailure::WindowsCredentialManagerUnavailable)}
+    pub(super) fn remove()->Result<(),DiscordFailure>{Err(DiscordFailure::WindowsCredentialManagerUnavailable)}
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test] fn exact_ids_and_allowlist(){
+        let settings=DiscordSettings {owner:"175928847299117063".into(),guilds:vec!["10".into()],rooms:vec![DiscordRoom{guild:"10".into(),channel:"100".into()}]};
+        assert_eq!(settings.validated().unwrap().gateway.owner,175928847299117063);
+        assert!(DiscordSettings{guilds:vec!["20".into()],..settings}.validated().is_none());
+        for malformed in [" 100","01","0","1e2","18446744073709551616"]{assert_eq!(snowflake(malformed),None);}
+    }
+    #[test] fn defaults_off(){
+        let service=DiscordService::default();
+        assert_eq!(service.snapshot().phase,DiscordPhase::Off);
+        service.stop();
+        assert_eq!(service.snapshot().phase,DiscordPhase::Off);
+        assert!(!valid_token("fake token with spaces"));
+        assert!(!valid_token("a.b.c"));
+        assert!(valid_token("FakeTestSegment1.Second_2.Third-3"));
+    }
+}

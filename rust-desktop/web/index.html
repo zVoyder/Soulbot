@@ -10,6 +10,7 @@
   <script defer src="./renderer.js"></script>
   <script defer src="./library.js"></script>
   <script defer src="./archive.js"></script>
+  <script defer src="./discord.js"></script>
 </head>
 <body>
   <main class="shell">
@@ -31,6 +32,7 @@
       <button type="button" class="nav-button" data-screen="characters" aria-controls="screen-characters">Characters</button>
       <button type="button" class="nav-button" data-screen="models" aria-controls="screen-models">Models</button>
       <button type="button" class="nav-button" data-screen="history" aria-controls="screen-history">History</button>
+      <button type="button" class="nav-button" data-screen="discord" aria-controls="screen-discord" hidden>Discord</button>
     </nav>
 
     <div id="screen-talk" class="workspace-pane" aria-label="Talk">
@@ -41,7 +43,7 @@
           <p class="eyebrow">MICROPHONE SESSION</p>
           <h2 id="voice-title">Talk to your character</h2>
           <p id="talk-character" class="talk-character" hidden></p>
-          <p class="detail">Uses configured local engines. This desktop preview does not connect to Discord.</p>
+          <p class="detail">Uses configured local engines. A Discord account is not needed for Talk.</p>
         </div>
         <span class="status" id="status-pill" data-stage="idle"><span class="status-dot" aria-hidden="true"></span><span id="status-label">Idle</span></span>
       </div>
@@ -183,6 +185,41 @@
       <p class="feedback" id="history-feedback" role="status"></p>
       <p class="empty" id="history-empty">Open History to see local saved captions.</p>
       <ul class="history-entries" id="history-entries" aria-label="Saved captions"></ul>
+    </section>
+
+    <section id="screen-discord" class="workspace-pane" aria-labelledby="discord-title" hidden>
+      <div class="page-heading"><div>
+        <p class="eyebrow">OPTIONAL INTEGRATION</p><h2 id="discord-title">Discord</h2>
+        <p class="detail">Use your own Discord application bot. Hosting starts only when you press Start.</p>
+      </div></div>
+      <div class="card history-controls">
+        <p class="detail">Store your bot token in Windows Credential Manager. Enter it only in the Windows Security dialog, never in Soulbot's workspace.</p>
+        <div class="actions">
+          <button type="button" id="discord-configure" class="button button-secondary">Configure bot token</button>
+          <button type="button" id="discord-forget" class="button button-secondary">Forget bot token</button>
+        </div>
+      </div>
+      <form class="card history-controls" id="discord-config">
+        <label for="discord-owner">Discord host account ID
+          <input id="discord-owner" type="text" inputmode="numeric" maxlength="20" required>
+        </label>
+        <label for="discord-guilds">Allowed server IDs, one per line
+          <textarea id="discord-guilds" rows="3" maxlength="672" required></textarea>
+        </label>
+        <label for="discord-rooms">Allowed voice rooms, one server ID:channel ID pair per line
+          <textarea id="discord-rooms" rows="3" maxlength="2688" required></textarea>
+        </label>
+        <div class="actions">
+          <button type="submit" id="discord-start" class="button">Start Discord</button>
+          <button type="button" id="discord-stop" class="button button-secondary" disabled>Stop Discord</button>
+        </div>
+      </form>
+      <p class="feedback" id="discord-status" role="status">Discord hosting is off.</p>
+      <div class="card history-controls">
+        <h3>Live transcript</h3>
+        <p class="detail">Only speech from people who opt in with /voice-consent appears here. This panel is temporary; it does not save to History.</p>
+        <ul class="history-entries" id="discord-captions" aria-label="Recent consented Discord captions"></ul>
+      </div>
     </section>
 
   </main>

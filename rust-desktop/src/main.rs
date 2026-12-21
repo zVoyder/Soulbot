@@ -2,6 +2,8 @@
 
 mod archive;
 mod library;
+#[cfg(feature = "discord")]
+mod discord_service;
 
 use archive::{ArchiveTicket, DesktopArchive, DesktopPersona, HistorySnapshot};
 
@@ -39,6 +41,8 @@ struct Desktop {
     runtime: Mutex<Option<ActiveRuntime>>,
     library: Arc<Library>,
     archive: Arc<DesktopArchive>,
+    #[cfg(feature = "discord")]
+    discord: Arc<discord_service::DiscordService>,
 }
 
 struct ActiveRuntime { engine: Arc<DesktopVoiceRuntime>, soul: Arc<str>, archive_ticket: Option<ArchiveTicket> }
@@ -54,6 +58,8 @@ impl Desktop {
             runtime: Mutex::new(None),
             library: Arc::new(library),
             archive: Arc::new(archive),
+            #[cfg(feature = "discord")]
+            discord: Arc::new(discord_service::DiscordService::default()),
         }
     }
 
@@ -586,6 +592,110 @@ fn archive_clear(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:Strin
     desktop.archive.clear(&persona)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscordSurface {available:bool,phase:&'static str,error:Option<&'static str>}
+
+#[tauri::command]
+fn discord_status(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<DiscordSurface,String>{
+    require_main(&window)?;
+    #[cfg(all(feature="discord",windows))]
+    {
+        use discord_service::DiscordPhase::*;
+        let s=desktop.discord.snapshot();
+        let phase=match s.phase {
+            Off=>"off",Starting=>"starting",GatewayTaskRunning=>"gatewayTaskRunning",Stopping=>"stopping",Error=>"error",
+        };
+        Ok(DiscordSurface{available:true,phase,error:s.error.map(discord_error)})
+    }
+    #[cfg(not(all(feature="discord",windows)))]
+    {let _=desktop;Ok(DiscordSurface{available:false,phase:"off",error:None})}
+}
+#[cfg(all(feature="discord",windows))]
+fn discord_error(error:discord_service::DiscordFailure)->&'static str{
+    use discord_service::DiscordFailure::*;
+    match error{
+        InvalidSettings=>"Enter an owner ID and exact approved server and voice channel IDs.",
+        AlreadyRunning=>"Stop the Discord host before starting again or changing credentials.",
+        MissingToken=>"Configure your Discord bot token through Windows Security first.",
+        RejectedCredential=>"The saved credential does not look like a Discord bot token.",
+        WindowsCredentialManagerUnavailable|CredentialOperationFailed=>"Windows Security could not access the local Discord credential.",
+        GatewayUnavailable=>"Could not initialize the Discord gateway. Check the bot token and your connection.",
+        GatewayStopped=>"The Discord gateway stopped. Check the connection and restart when ready.",
+        Internal=>"Discord hosting could not start.",
+    }
+}
+#[tauri::command]
+async fn discord_configure(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<bool,String>{
+    require_main(&window)?;
+    #[cfg(all(feature="discord",windows))]
+    {
+        let service=Arc::clone(&desktop.discord);
+        tauri::async_runtime::spawn_blocking(move||service.configure_native()).await
+            .map_err(|_|"Could not open Windows Security.".to_owned())?.map_err(|e|discord_error(e).to_owned())
+    }
+    #[cfg(not(all(feature="discord",windows)))]
+    {let _=desktop;Err("Discord hosting is not included in this build.".into())}
+}
+#[tauri::command]
+async fn discord_forget(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<(),String>{
+    require_main(&window)?;
+    #[cfg(all(feature="discord",windows))]
+    {
+        let service=Arc::clone(&desktop.discord);
+        tauri::async_runtime::spawn_blocking(move||service.forget_credential()).await
+            .map_err(|_|"Could not open Windows Credential Manager.".to_owned())?.map_err(|e|discord_error(e).to_owned())
+    }
+    #[cfg(not(all(feature="discord",windows)))]
+    {let _=desktop;Err("Discord hosting is not included in this build.".into())}
+}
+#[cfg(all(feature="discord",windows))]
+struct DiscordEvents(AppHandle);
+#[cfg(all(feature="discord",windows))]
+#[derive(Clone,Serialize)]
+struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,text:&'a str}
+#[cfg(all(feature="discord",windows))]
+impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
+    fn transcript(&self,frame:&soulbot_discord::voice::VoiceFrame,text:&str){
+        if frame.consent_now()==soulbot_core::discord::VoiceConsent::None{return;}
+        // This live-caption callback does not archive text or retain raw audio.
+        let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
+            guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),text,
+        });
+    }
+}
+#[tauri::command]
+async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desktop>,
+    owner:String,guilds:Vec<String>,rooms:Vec<(String,String)>)->Result<(),String>{
+    require_main(&window)?;
+    #[cfg(all(feature="discord",windows))]
+    {
+        let profile=desktop.library.active();
+        let character_name=profile.as_ref().map(Profile::name_for_talk).unwrap_or_else(||"Soulbot".into());
+        let library=Arc::clone(&desktop.library);
+        let service=Arc::clone(&desktop.discord);
+        let engine=tauri::async_runtime::spawn_blocking(move||configured_runtime(library,profile,&AtomicBool::new(false))).await
+            .map_err(|_|"Could not prepare the local voice engines.".to_owned())??;
+        service.start(
+            discord_service::DiscordSettings{owner,guilds,rooms:rooms.into_iter().map(|(guild,channel)|discord_service::DiscordRoom{guild,channel}).collect()},
+            engine.engine,
+            soulbot_discord::turn_bridge::VoiceTurnConfig{character_name,soul:engine.soul.to_string()},
+            Arc::new(DiscordEvents(app)),
+        ).map_err(|err|discord_error(err).to_owned())
+    }
+    #[cfg(not(all(feature="discord",windows)))]
+    {let _=(app,desktop,owner,guilds,rooms);Err("Discord hosting is not included in this build.".into())}
+}
+#[tauri::command]
+fn discord_stop(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<(),String>{
+    require_main(&window)?;
+    #[cfg(all(feature="discord",windows))]
+    desktop.discord.stop();
+    #[cfg(not(all(feature="discord",windows)))]
+    let _=desktop;
+    Ok(())
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -594,7 +704,8 @@ fn main() {
             capture_end,
             talk_interrupt,
             talk, characters, save_character, activate_character, pick_avatar, remove_avatar, models, download_model, cancel_model,
-            archive_history, archive_set_consent, archive_delete, archive_clear
+            archive_history, archive_set_consent, archive_delete, archive_clear,
+            discord_status, discord_configure, discord_forget, discord_start, discord_stop
         ])
         .setup(|app| {
             let root=app.path().app_data_dir()?;
@@ -619,9 +730,15 @@ fn main() {
                             let _ = window.close();
                         }
                     }
-                    "stop" => stop_capture(app),
+                    "stop" => {
+                        stop_capture(app);
+                        #[cfg(feature = "discord")]
+                        app.state::<Desktop>().discord.stop();
+                    }
                     "quit" => {
                         stop_capture(app);
+                        #[cfg(feature = "discord")]
+                        app.state::<Desktop>().discord.stop();
                         app.state::<Desktop>().library.stop_downloads();
                         app.exit(0);
                     }

@@ -78,6 +78,17 @@ pub async fn build_client_with_voice(
     ),
     StartupError,
 > {
+    let token = token(&config)?;
+    build_client_with_voice_token(config, voice_config, engine, &token).await
+}
+
+/// Native hosts pass locally fetched secrets directly, never through an environment mutation.
+#[cfg(feature = "voice")]
+pub async fn build_client_with_voice_token(
+    config: GatewayConfig, voice_config: VoiceConfig, engine: Arc<dyn ReplyEngine>, token: &str,
+) -> Result<(Client, VoiceEndpoint, tokio::sync::mpsc::Receiver<VoiceFrame>), StartupError> {
+    validate_config(&config)?;
+    if token.trim().is_empty() { return Err(StartupError::MissingToken); }
     if voice_config.channels.is_empty()
         || voice_config
             .channels
@@ -86,7 +97,6 @@ pub async fn build_client_with_voice(
     {
         return Err(StartupError::EmptyConfiguration);
     }
-    let token = token(&config)?;
     let (voice, endpoint, frames) = VoiceRuntime::new(config.owner, &config.guilds, voice_config);
     let manager = voice.manager();
     let mut handler = Handler::new(config, engine);
@@ -104,10 +114,14 @@ pub async fn build_client_with_voice(
     Ok((client, endpoint, frames))
 }
 
-fn token(config: &GatewayConfig) -> Result<String, StartupError> {
+fn validate_config(config: &GatewayConfig) -> Result<(), StartupError> {
     if config.owner == 0 || config.guilds.is_empty() || config.guilds.contains(&0) {
         return Err(StartupError::EmptyConfiguration);
     }
+    Ok(())
+}
+fn token(config: &GatewayConfig) -> Result<String, StartupError> {
+    validate_config(config)?;
     env::var("SOULBOT_DISCORD_TOKEN")
         .ok()
         .filter(|value| !value.trim().is_empty())
