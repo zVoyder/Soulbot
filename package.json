@@ -6,10 +6,18 @@
     "node": ">=24.17.0"
   },
   "scripts": {
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "build:desktop": "node scripts/build-desktop.mjs",
+    "dev:desktop": "npm run build:desktop && electron ."
   },
   "dependencies": {
     "discord.js": "14.25.1",
     "@discordjs/voice": "0.19.2"
-  }
+  },
+  "main": "dist/main.mjs",
+  "devDependencies": {
+    "electron": "45.8.2",
+    "esbuild": "0.28.2"
+  },
+  "version": "0.0.0-dev"
 }

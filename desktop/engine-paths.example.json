@@ -1,0 +1,23 @@
+{
+  "soul": "You are Soulbot. Answer the newest request briefly and in the speaker's language.",
+  "runtime": {
+    "whisper": {
+      "executable": "C:/SoulbotEngines/whisper/whisper-cli.exe",
+      "model": "C:/SoulbotModels/whisper/ggml-base.bin",
+      "language": "auto"
+    },
+    "llama": {
+      "executable": "C:/SoulbotEngines/llama/llama-server.exe",
+      "model": "C:/SoulbotModels/qwen/Qwen3.5-4B-Q4_K_M.gguf",
+      "modelId": "soulbot-local",
+      "contextSize": 4096,
+      "thinking": false
+    },
+    "piper": {
+      "driver": "python-module",
+      "executable": "C:/SoulbotEngines/piper-venv/Scripts/python.exe",
+      "model": "C:/SoulbotModels/piper/it_IT-paola-medium.onnx",
+      "config": "C:/SoulbotModels/piper/it_IT-paola-medium.onnx.json"
+    }
+  }
+}
