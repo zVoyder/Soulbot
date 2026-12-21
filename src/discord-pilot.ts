@@ -1,6 +1,6 @@
 import {
   ChannelType, Client, Events, GatewayIntentBits, PermissionFlagsBits,
-  type ChatInputCommandInteraction, type Guild, type VoiceState,
+  MessageType, type ChatInputCommandInteraction, type Guild, type Message, type VoiceState,
 } from 'discord.js';
 import {
   AudioPlayerStatus, createAudioPlayer, createAudioResource, EndBehaviorType, entersState,
@@ -9,11 +9,14 @@ import {
 } from '@discordjs/voice';
 import type { Readable } from 'node:stream';
 import {postToDiscord, type PostRequest, type TextDestination} from './discord-actions.ts';
+import {acceptMention, type MentionTurn} from './discord-mentions.ts';
 
 type Config = { token: string; ownerId: string; guildId: string; channels: Set<string> };
 export type PilotSpeaker = Readonly<{ id: string; displayName: string; guildId: string; channelId: string }>;
 export type PilotInput = {
   onSpeechStart?(speaker: PilotSpeaker): void;
+  // Conversation-only callback, not an operator authorization.
+  onMention?(turn: MentionTurn, signal: AbortSignal): Promise<string|undefined>;
   // Discord Opus packet, ephemeral. Consumers must not retain audio beyond the current turn.
   onPacket?(speaker: PilotSpeaker, opus: Buffer): void;
   onSpeechEnd?(speaker: PilotSpeaker, cancelled: boolean): void;
@@ -41,7 +44,7 @@ const commands = [
 
 export async function startDiscordPilot(input: PilotInput = {}, env = process.env) {
   const config = configuration(env);
-  const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates] });
+  const client = new Client({ intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, ...(input.onMention ? [GatewayIntentBits.GuildMessages] : [])] });
   const player = createAudioPlayer({ behaviors: { noSubscriber: NoSubscriberBehavior.Stop } });
   const consent = new Map<string, PilotSpeaker>();
   const streams = new Map<string, { stream: AudioReceiveStream; finish(cancelled: boolean): void }>();
@@ -49,6 +52,39 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
   let follow = false;
   let queue = Promise.resolve();
   let closed = false;
+  const mentionSessions = new Map<string,AbortController>();
+  const mentionGuilds = new Set([config.guildId]);
+  function mayReply(message:Message) {
+    if(!message.inGuild()||!message.channel.isSendable()||message.channel.isThread()&&(message.channel.locked||message.channel.archived))return false;
+    const bot=message.guild.members.me;
+    const permission=message.channel.isThread()?PermissionFlagsBits.SendMessagesInThreads:PermissionFlagsBits.SendMessages;
+    return !!bot&&!!message.channel.permissionsFor(bot)?.has([PermissionFlagsBits.ViewChannel,PermissionFlagsBits.ReadMessageHistory,permission]);
+  }
+  async function handleMention(message:Message) {
+    const bot=client.user;
+    if(closed||!input.onMention||!bot||message.guildId!==config.guildId||
+       (message.type!==MessageType.Default&&message.type!==MessageType.Reply)||!message.mentions.users.has(bot.id))return;
+    const turn=acceptMention(mentionGuilds,{botId:bot.id,guildId:message.guildId,channelId:message.channelId,
+      authorId:message.author.id,messageId:message.id,authorIsBot:message.author.bot,isWebhook:!!message.webhookId,
+      mentionIds:[bot.id],content:message.content,canReply:mayReply(message)});
+    if(!turn)return;
+    const key=`${turn.guildId}:${turn.channelId}:${turn.authorId}`;
+    const prior=mentionSessions.get(key);
+    if(!prior&&mentionSessions.size>=16)return;
+    prior?.abort();
+    const controller=new AbortController();
+    mentionSessions.set(key,controller);
+    const timeout=setTimeout(()=>controller.abort(),30_000);
+    timeout.unref();
+    try {
+      const result=turn.text ? await input.onMention(turn,controller.signal) : 'What can I help with?';
+      if(closed||controller.signal.aborted||mentionSessions.get(key)!==controller||!result?.trim()||!mayReply(message))return;
+      await message.reply({content:result.trim().slice(0,2000),allowedMentions:{parse:[],repliedUser:false},failIfNotExists:true});
+    } finally {
+      clearTimeout(timeout);
+      if(mentionSessions.get(key)===controller)mentionSessions.delete(key);
+    }
+  }
 
   function forget(id: string) {
     consent.delete(id);
@@ -195,6 +231,7 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
     });
   }
 
+  if(input.onMention) client.on(Events.MessageCreate, message=>{void handleMention(message).catch(()=>undefined);});
   client.on(Events.InteractionCreate, it => {
     if (it.isChatInputCommand()) void handle(it).catch(() => undefined);
   });
@@ -252,7 +289,7 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
     pause() { if (player.state.status === AudioPlayerStatus.Playing) player.pause(); },
     resume() { if (player.state.status === AudioPlayerStatus.Paused) player.unpause(); },
     stop() { player.stop(true); },
-    close() { closed = true; follow = false; leave(); client.destroy(); },
+    close() { closed = true; follow = false; for(const job of mentionSessions.values()) job.abort(); mentionSessions.clear(); leave(); client.destroy(); },
   };
 }
 
