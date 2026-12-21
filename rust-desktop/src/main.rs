@@ -3,13 +3,17 @@
 mod update_service;
 use update_service::{ActivityLease, UpdateGate};
 mod archive;
+mod bundled_engines;
+use bundled_engines::EnginePaths;
 mod library;
+mod desktop_memory;
 #[cfg(feature = "discord")]
 mod discord_service;
 
 use archive::{ArchiveTicket, DesktopArchive, DesktopPersona, HistorySnapshot};
 
 use library::{Library, ModelView};
+use desktop_memory::{DesktopMemory, DesktopMemoryIdentity, DesktopMemorySnapshot, DesktopRecall};
 use serde::Serialize;
 use soulbot_core::{
     ChatMessage, TalkCoordinator, TalkRuntime,
@@ -18,8 +22,7 @@ use soulbot_core::{
     engines::{LlamaConfig, LlamaRouter, PiperConfig, RoutingCandidate, WhisperConfig},
 };
 use std::{
-    env,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -37,6 +40,7 @@ const FRAME_LIMIT: usize = 44 + 12 * 16_000 * 2;
 
 struct Desktop {
     update_gate: UpdateGate,
+    engine_resources: Option<PathBuf>,
     coordinator: Arc<TalkCoordinator>,
     active_capture: Arc<AtomicU64>,
     next_capture: AtomicU64,
@@ -44,19 +48,25 @@ struct Desktop {
     runtime: Mutex<Option<ActiveRuntime>>,
     library: Arc<Library>,
     archive: Arc<DesktopArchive>,
+    memory: Arc<DesktopMemory>,
     #[cfg(feature = "discord")]
     discord: Arc<discord_service::DiscordService>,
-    #[cfg(feature = "discord")]
-    discord_persona_epoch: Mutex<u64>,
+    character_epoch: Mutex<u64>,
 }
 
-struct ActiveRuntime { engine: Arc<DesktopVoiceRuntime>, soul: Arc<str>, archive_ticket: Option<ArchiveTicket> }
+struct ActiveRuntime {
+    engine: Arc<DesktopVoiceRuntime>,
+    soul: Arc<str>,
+    archive_ticket: Option<ArchiveTicket>,
+    memory_recall: Option<Arc<DesktopRecall>>,
+}
 struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
 
 impl Desktop {
-    fn new(library: Library, archive: DesktopArchive) -> Self {
+    fn new(library: Library, archive: DesktopArchive, memory: DesktopMemory, engine_resources: Option<PathBuf>) -> Self {
         Self {
             update_gate: UpdateGate::default(),
+            engine_resources,
             coordinator: Arc::new(TalkCoordinator::new()),
             active_capture: Arc::new(AtomicU64::new(0)),
             next_capture: AtomicU64::new(1),
@@ -64,10 +74,10 @@ impl Desktop {
             runtime: Mutex::new(None),
             library: Arc::new(library),
             archive: Arc::new(archive),
+            memory: Arc::new(memory),
             #[cfg(feature = "discord")]
             discord: Arc::new(discord_service::DiscordService::default()),
-            #[cfg(feature = "discord")]
-            discord_persona_epoch: Mutex::new(0),
+            character_epoch: Mutex::new(0),
         }
     }
 
@@ -112,22 +122,54 @@ struct Reply {
     wav: Vec<u8>,
 }
 
-fn configured_file(key: &str, required: bool) -> Result<Option<PathBuf>, String> {
-    let path = env::var_os(key)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
-    match path {
-        Some(path) if path.is_absolute() && path.is_file() => Ok(Some(path)),
-        Some(_) => Err(format!("{key} must name an absolute path to a local file.")),
-        None if required => Err(format!(
-            "Set {key} before starting desktop Talk; no audio was collected."
-        )),
-        None => Ok(None),
+#[cfg(debug_assertions)]
+fn development_setting(key: &str) -> Option<std::ffi::OsString> {
+    if std::env::var_os("SOULBOT_ALLOW_DEV_OVERRIDES").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    std::env::var_os(key).filter(|value| !value.is_empty())
+}
+
+#[cfg(not(debug_assertions))]
+fn development_setting(_: &str) -> Option<std::ffi::OsString> { None }
+
+fn development_text(key: &str) -> Option<String> {
+    development_setting(key).and_then(|value| value.into_string().ok())
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn development_file(key: &str) -> Result<Option<PathBuf>, String> {
+    let Some(path) = development_setting(key).map(PathBuf::from) else { return Ok(None); };
+    if path.is_absolute() && path.is_file() {
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
+                return Err(format!("{key} must name an absolute file on a local disk."));
+            }
+        }
+        Ok(Some(path))
+    } else {
+        Err(format!("{key} must name an absolute file on a local disk."))
     }
 }
 
-fn required_file(key: &str) -> Result<PathBuf, String> {
-    configured_file(key, true)?.ok_or_else(|| format!("{key} is missing."))
+fn configured_engines(resources: Option<&Path>) -> Result<EnginePaths, String> {
+    let whisper = development_file("SOULBOT_WHISPER_BIN")?;
+    let llama = development_file("SOULBOT_LLAMA_BIN")?;
+    let piper = development_file("SOULBOT_PIPER_BIN")?;
+    if let (Some(whisper), Some(llama), Some(piper)) = (&whisper, &llama, &piper) {
+        return Ok(EnginePaths { whisper: whisper.clone(), llama: llama.clone(), piper: piper.clone() });
+    }
+    let packaged = EnginePaths::from_resources(resources.ok_or(
+        "The Soulbot engine resources could not be located. Repair the installation."
+    )?).map_err(|error| error.to_string())?;
+    Ok(EnginePaths {
+        whisper: whisper.unwrap_or(packaged.whisper),
+        llama: llama.unwrap_or(packaged.llama),
+        piper: piper.unwrap_or(packaged.piper),
+    })
 }
 
 const LEGACY_MODEL: &str = "soulbot-local";
@@ -189,7 +231,17 @@ impl TalkRuntime for DesktopVoiceRuntime {
     fn reply(&self, messages: &[ChatMessage], cancel: &AtomicBool) -> Result<String, String> {
         let prompt = messages.iter().rev().find(|msg| msg.role == "user")
             .ok_or("Talk could not find the current user turn.")?;
-        let tier = requested_tier(&prompt.content, Mode::Auto, false);
+        self.reply_for_request(messages, &prompt.content, cancel)
+    }
+
+    fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+        self.piper.synthesize(text, cancel).map_err(|error| error.to_string())
+    }
+}
+
+impl DesktopVoiceRuntime {
+    fn reply_for_request(&self, messages:&[ChatMessage], request:&str, cancel:&AtomicBool)->Result<String,String> {
+        let tier = requested_tier(request, Mode::Auto, false);
         self.router.reply(tier, &self.candidates, available_memory, |id, cancel| {
             let model = if id == LEGACY_MODEL {
                 self.legacy_model.clone().ok_or("Missing manually configured local model.")?
@@ -202,19 +254,12 @@ impl TalkRuntime for DesktopVoiceRuntime {
             })
         }, messages, cancel)
     }
-
-    fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
-        self.piper.synthesize(text, cancel).map_err(|error| error.to_string())
-    }
 }
 
-fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:&AtomicBool, activity:Arc<ActivityLease>) -> Result<ActiveRuntime, String> {
-    let whisper_executable = required_file("SOULBOT_WHISPER_BIN")?;
-    let llama_executable = required_file("SOULBOT_LLAMA_BIN")?;
-    let piper_executable = required_file("SOULBOT_PIPER_BIN")?;
-    let whisper_model = match configured_file("SOULBOT_WHISPER_MODEL", false)? {
+fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:&AtomicBool, activity:Arc<ActivityLease>, engine_resources: Option<PathBuf>) -> Result<ActiveRuntime, String> {
+    let whisper_model = match development_file("SOULBOT_WHISPER_MODEL")? {
         Some(path) => path,
-        None => library.installed_stt(cancel)?.ok_or("Download a transcription model in Models before starting Talk.")?.primary_model,
+        None => library.installed_default(ModelKind::Stt,cancel)?.ok_or("Download a transcription model in Models before starting Talk.")?.primary_model,
     };
     let preferred = character.as_ref().and_then(|p| p.model_id.as_deref());
     let mut packs = library.installed_llms().collect::<Vec<_>>();
@@ -231,7 +276,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
             minimum_available_bytes: bytes.saturating_add(bytes / 2).saturating_add(GIB),
         }
     }).collect::<Vec<_>>();
-    let legacy_model = configured_file("SOULBOT_LLAMA_MODEL", false)?;
+    let legacy_model = development_file("SOULBOT_LLAMA_MODEL")?;
     if let Some(path) = &legacy_model {
         let bytes = std::fs::metadata(path).map_err(|_| "Cannot read the configured GGUF model.")?.len();
         candidates.push(RoutingCandidate {
@@ -248,36 +293,48 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
             let voice=library.resolve(id, ModelKind::Tts, cancel)?;
             (voice.primary_model, voice.config_file)
         },
-        None => (required_file("SOULBOT_PIPER_MODEL")?, configured_file("SOULBOT_PIPER_CONFIG", false)?),
+        None => match development_file("SOULBOT_PIPER_MODEL")? {
+            Some(model) => (model, development_file("SOULBOT_PIPER_CONFIG")?),
+            None => {
+                let voice=library.installed_default(ModelKind::Tts,cancel)?
+                    .ok_or("Download a voice in Models before starting Talk.")?;
+                (voice.primary_model, voice.config_file)
+            }
+        },
     };
+    let EnginePaths { whisper: whisper_executable, llama: llama_executable, piper: piper_executable } =
+        configured_engines(engine_resources.as_deref())?;
     let engine = DesktopVoiceRuntime {
         _activity: activity,
         whisper: WhisperConfig {
             executable: whisper_executable, model: whisper_model,
-            language: env::var("SOULBOT_WHISPER_LANGUAGE").ok().filter(|v| !v.is_empty()),
+            language: development_text("SOULBOT_WHISPER_LANGUAGE"),
         },
         piper: PiperConfig { executable: piper_executable, model: piper_model, config: piper_config },
         llama_path: llama_executable, legacy_model, candidates, library, router: LlamaRouter::default(),
     };
     let soul = match character {
         Some(character) => format!("You are {}. Answer in the speaker’s language. Character guidance: {}", character.name_for_talk(), character.soul),
-        None => env::var("SOULBOT_SOUL").ok().filter(|value| !value.trim().is_empty())
+        None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
     };
-    Ok(ActiveRuntime { engine: Arc::new(engine), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None })
+    Ok(ActiveRuntime { engine: Arc::new(engine), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None })
 }
 
 struct CaptureRuntime<'a> {
     runtime: &'a DesktopVoiceRuntime,
     capture: &'a AtomicU64,
     id: u64,
+    memory: Option<(&'a DesktopMemory, &'a DesktopRecall)>,
 }
 
 impl CaptureRuntime<'_> {
     fn check(&self) -> Result<(), String> {
-        (self.capture.load(Ordering::SeqCst) == self.id)
-            .then_some(())
-            .ok_or_else(|| "Talk was stopped.".into())
+        if self.capture.load(Ordering::SeqCst) != self.id {return Err("Talk was stopped.".into());}
+        if self.memory.is_some_and(|(memory, recall)| !memory.still_authorized(recall)) {
+            return Err("Character Memory changed. Start Talk again to use the current notes.".into());
+        }
+        Ok(())
     }
 }
 
@@ -289,7 +346,14 @@ impl TalkRuntime for CaptureRuntime<'_> {
 
     fn reply(&self, messages: &[ChatMessage], cancel: &AtomicBool) -> Result<String, String> {
         self.check()?;
-        self.runtime.reply(messages, cancel)
+        if let Some((_,recall))=self.memory {
+            let request=messages.iter().rev().find(|msg|msg.role=="user")
+                .ok_or("Talk could not find the current user turn.")?;
+            let scoped=recall.augment(messages)?;
+            self.runtime.reply_for_request(&scoped,&request.content,cancel)
+        } else {
+            self.runtime.reply(messages, cancel)
+        }
     }
 
     fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
@@ -307,7 +371,7 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String) -> Result<u64, String> {
+async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String, use_memory:Option<bool>) -> Result<u64, String> {
     require_main(&window)?;
     if !valid_request_id(&nonce){return Err("Invalid Talk start request.".into());}
     let activity = Arc::new(desktop.protect_activity()?);
@@ -330,7 +394,15 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
             None
         }
     };
-    let result=tauri::async_runtime::spawn_blocking(move || configured_runtime(library, character, &cancel, activity))
+    let engine_resources = desktop.engine_resources.clone();
+    let memory=Arc::clone(&desktop.memory);
+    let memory_identity=DesktopMemoryIdentity::from_profile(character.as_ref());
+    let result=tauri::async_runtime::spawn_blocking(move || {
+        let notes=memory.recall(memory_identity,use_memory.unwrap_or(false))?;
+        let mut runtime=configured_runtime(library, character, &cancel, activity, engine_resources)?;
+        runtime.memory_recall=notes.map(Arc::new);
+        Ok(runtime)
+    })
         .await.map_err(|_|"The local engine check stopped.".to_string()).and_then(|value| value);
     let mut slot=desktop.runtime_slot();
     let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
@@ -402,27 +474,28 @@ async fn talk(
         return Err("Invalid Talk request or audio length.".into());
     }
     let coordinator = Arc::clone(&desktop.coordinator);
-    let (runtime, soul, archive_ticket) = {
+    let (runtime, soul, archive_ticket, memory_recall) = {
         let slot = desktop.runtime_slot();
         if desktop.active_capture.load(Ordering::SeqCst) != capture_id {
             return Err("Talk was stopped.".into());
         }
         let live=slot.as_ref().ok_or_else(|| "No local Talk runtime is active.".to_string())?;
-        (Arc::clone(&live.engine), Arc::clone(&live.soul), live.archive_ticket.clone())
+        (Arc::clone(&live.engine), Arc::clone(&live.soul), live.archive_ticket.clone(), live.memory_recall.clone())
     };
     let active = Arc::clone(&desktop.active_capture);
     let archive=Arc::clone(&desktop.archive);
+    let memory=Arc::clone(&desktop.memory);
     tauri::async_runtime::spawn_blocking(move || {
         if active.load(Ordering::SeqCst) != capture_id {
             return Err("Talk was stopped.".into());
         }
+        let scoped_runtime=CaptureRuntime {
+            runtime:&runtime,capture:&active,id:capture_id,
+            memory:memory_recall.as_deref().map(|recall|(memory.as_ref(),recall)),
+        };
         let reply = coordinator
             .talk(
-                &CaptureRuntime {
-                    runtime: &runtime,
-                    capture: &active,
-                    id: capture_id,
-                },
+                &scoped_runtime,
                 &request_id,
                 &wav,
                 &soul,
@@ -455,9 +528,7 @@ async fn talk(
                 },
             )
             .map_err(|error| error.to_string())?;
-        if active.load(Ordering::SeqCst) != capture_id {
-            return Err("Talk was stopped.".into());
-        }
+        scoped_runtime.check()?;
         Ok(Reply {
             transcript: reply.transcript,
             reply: reply.reply,
@@ -548,18 +619,15 @@ fn characters(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<ProfileSna
 fn save_character(window:WebviewWindow,desktop:State<'_,Desktop>,draft:ProfileDraft)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity = desktop.protect_activity()?;
-    #[cfg(feature="discord")]
-    let mut discord_epoch=desktop.discord_persona_epoch.lock().map_err(|_|"Discord character state is unavailable.".to_owned())?;
+    let mut character_epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
     let current=desktop.library.active().map(|p|p.id);
     let editing_active=current.is_some()&&current==draft.id;
     let snapshot=desktop.library.save(draft)?;
     if editing_active||current!=snapshot.active_id {
         stop_capture(window.app_handle());
+        *character_epoch=character_epoch.wrapping_add(1);
         #[cfg(feature="discord")]
-        {
-            *discord_epoch=discord_epoch.wrapping_add(1);
-            desktop.discord.stop();
-        }
+        desktop.discord.stop();
     }
     Ok(snapshot)
 }
@@ -567,17 +635,14 @@ fn save_character(window:WebviewWindow,desktop:State<'_,Desktop>,draft:ProfileDr
 fn activate_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity = desktop.protect_activity()?;
-    #[cfg(feature="discord")]
-    let mut discord_epoch=desktop.discord_persona_epoch.lock().map_err(|_|"Discord character state is unavailable.".to_owned())?;
+    let mut character_epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
     let current=desktop.library.active().map(|p|p.id);
     let snapshot=desktop.library.activate(&id)?;
     if current!=snapshot.active_id {
         stop_capture(window.app_handle());
+        *character_epoch=character_epoch.wrapping_add(1);
         #[cfg(feature="discord")]
-        {
-            *discord_epoch=discord_epoch.wrapping_add(1);
-            desktop.discord.stop();
-        }
+        desktop.discord.stop();
     }
     Ok(snapshot)
 }
@@ -607,6 +672,45 @@ fn download_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Res
 fn cancel_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<(),String>{
     require_main(&window)?;
     desktop.library.cancel(&id)
+}
+
+#[tauri::command]
+fn memory_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<DesktopMemorySnapshot,String>{
+    require_main(&window)?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    desktop.memory.snapshot(&DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref()))
+}
+#[tauri::command]
+fn memory_set_consent(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,enabled:bool)->Result<DesktopMemorySnapshot,String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let identity=DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref());
+    identity.check(&persona_id)?;
+    desktop.memory.set_consent(&identity,enabled)?;
+    stop_capture(window.app_handle());
+    desktop.memory.snapshot(&identity)
+}
+#[tauri::command]
+fn memory_save_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,label:String,summary:String)->Result<DesktopMemorySnapshot,String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let identity=DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref());
+    identity.check(&persona_id)?;
+    desktop.memory.save(&identity,&label,&summary)?;
+    stop_capture(window.app_handle());
+    desktop.memory.snapshot(&identity)
+}
+#[tauri::command]
+fn memory_forget_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,label:String)->Result<DesktopMemorySnapshot,String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let identity=DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref());
+    identity.check(&persona_id)?;
+    if desktop.memory.forget(&identity,&label)? {stop_capture(window.app_handle());}
+    desktop.memory.snapshot(&identity)
 }
 
 #[tauri::command]
@@ -721,7 +825,7 @@ async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Deskt
     #[cfg(all(feature="discord",windows))]
     {
         let (profile,expected_epoch)={
-            let epoch=desktop.discord_persona_epoch.lock().map_err(|_|"Discord character state is unavailable.".to_owned())?;
+            let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
             (desktop.library.active(),*epoch)
         };
         let persona=profile.as_ref().map(|p|p.id.clone()).unwrap_or_else(||"desktop-default".into());
@@ -732,9 +836,10 @@ async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Deskt
         let service=Arc::clone(&desktop.discord);
         let activity = Arc::new(desktop.protect_activity()?);
         let runtime_activity = Arc::clone(&activity);
-        let engine=tauri::async_runtime::spawn_blocking(move||configured_runtime(library,profile,&AtomicBool::new(false),runtime_activity)).await
+        let engine_resources = desktop.engine_resources.clone();
+        let engine=tauri::async_runtime::spawn_blocking(move||configured_runtime(library,profile,&AtomicBool::new(false),runtime_activity,engine_resources)).await
             .map_err(|_|"Could not prepare the local voice engines.".to_owned())??;
-        let epoch=desktop.discord_persona_epoch.lock().map_err(|_|"Discord character state is unavailable.".to_owned())?;
+        let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
         if *epoch!=expected_epoch {return Err("The active character changed. Start Discord again for the current character.".into());}
         service.start(
             discord_service::DiscordSettings{owner,guilds,rooms:rooms.into_iter().map(|(guild,channel)|discord_service::DiscordRoom{guild,channel}).collect()},
@@ -784,12 +889,14 @@ fn main() {
             talk_interrupt,
             talk, characters, save_character, activate_character, pick_avatar, remove_avatar, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
+            memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note,
             discord_status, discord_configure, discord_forget, discord_start, discord_stop
         ])
         .setup(|app| {
             let root=app.path().app_data_dir()?;
             let library=Library::open(root.clone()).map_err(std::io::Error::other)?;
-            app.manage(Desktop::new(library, DesktopArchive::new(root.join("transcripts.sqlite3"))));
+            let engine_resources = app.path().resource_dir().ok();
+            app.manage(Desktop::new(library, DesktopArchive::new(root.join("transcripts.sqlite3")), DesktopMemory::new(root.join("character-memory.sqlite3")), engine_resources));
             let open = MenuItem::with_id(app, "open", "Open Soulbot", true, None::<&str>)?;
             let hide = MenuItem::with_id(app, "hide", "Close workspace", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop", "Stop listening", true, None::<&str>)?;

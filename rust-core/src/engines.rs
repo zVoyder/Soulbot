@@ -252,23 +252,51 @@ impl Drop for Scratch {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn system_windows_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetWindowsDirectoryW(buffer: *mut u16, capacity: u32) -> u32;
+    }
+    let mut buffer = vec![0u16; 32_768];
+    // The Win32 API writes at most the supplied number of UTF-16 code units.
+    let length = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    if length == 0 || length as usize >= buffer.len() { return None; }
+    let dir = PathBuf::from(OsString::from_wide(&buffer[..length as usize]));
+    local_absolute(&dir).then_some(dir)
+}
+
 fn command(binary: &Path, scratch: &Path) -> Command {
     let mut command = Command::new(binary);
     command.current_dir(scratch).env_clear().stdout(Stdio::null()).stderr(Stdio::null());
-    // Tokens, proxy URLs, arbitrary PYTHONPATH and engine tool/tunnel flags must not be inherited.
-    const ALLOWED: &[&str] = &[
-        "PATH","PATHEXT","SYSTEMROOT","WINDIR","SYSTEMDRIVE","COMSPEC","HOME","USERPROFILE",
-        "APPDATA","LOCALAPPDATA","PROGRAMDATA","PROGRAMFILES","PROGRAMFILES(X86)","TEMP","TMP",
-        "TMPDIR","LANG","LC_ALL","LD_LIBRARY_PATH","DYLD_LIBRARY_PATH","CUDA_PATH",
-        "CUDA_VISIBLE_DEVICES","HIP_VISIBLE_DEVICES","ROCR_VISIBLE_DEVICES","GPU_DEVICE_ORDINAL",
-    ];
-    for (name, value) in env::vars_os() {
-        if name.to_str().is_some_and(|s|ALLOWED.iter().any(|key|s.eq_ignore_ascii_case(key))) {
-            command.env(name, value);
+    #[cfg(any(not(windows), debug_assertions))]
+    {
+        // Tokens, proxy URLs, arbitrary PYTHONPATH and engine tool/tunnel flags must not be inherited.
+        const ALLOWED: &[&str] = &[
+            "PATH","PATHEXT","SYSTEMROOT","WINDIR","SYSTEMDRIVE","COMSPEC","HOME","USERPROFILE",
+            "APPDATA","LOCALAPPDATA","PROGRAMDATA","PROGRAMFILES","PROGRAMFILES(X86)","TEMP","TMP",
+            "TMPDIR","LANG","LC_ALL","LD_LIBRARY_PATH","DYLD_LIBRARY_PATH","CUDA_PATH",
+            "CUDA_VISIBLE_DEVICES","HIP_VISIBLE_DEVICES","ROCR_VISIBLE_DEVICES","GPU_DEVICE_ORDINAL",
+        ];
+        for (name, value) in env::vars_os() {
+            if name.to_str().is_some_and(|s|ALLOWED.iter().any(|key|s.eq_ignore_ascii_case(key))) {
+                command.env(name, value);
+            }
+        }
+        // Piper packaged via Python console entry-points must decode stdin as UTF-8 on Windows.
+        command.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    }
+    #[cfg(all(windows, not(debug_assertions)))]
+    {
+        // Release child processes never inherit user PATH, loader variables, tokens,
+        // CUDA overrides or Python settings. Windows DLL discovery uses the EXE's
+        // own reviewed directory and the OS. Give tools only private scratch space.
+        command.env("TEMP", scratch).env("TMP", scratch);
+        if let Some(dir) = system_windows_directory() {
+            command.env("SystemRoot", &dir).env("WINDIR", &dir);
         }
     }
-    // Piper packaged via Python console entry-points must decode stdin as UTF-8 on Windows.
-    command.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

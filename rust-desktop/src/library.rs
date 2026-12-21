@@ -194,10 +194,10 @@ impl Library {
         })
     }
 
-    pub fn installed_stt(&self,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
-        if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==ModelKind::Stt
+    pub fn installed_default(&self,kind:ModelKind,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
+        if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==kind
             &&matches!(self.catalogue.status(&self.models_dir,&p.id),Ok(InstallStatus::Installed))){
-            self.resolve(&pkg.id,ModelKind::Stt,cancel).map(Some)
+            self.resolve(&pkg.id,kind,cancel).map(Some)
         }else{Ok(None)}
     }
 }

@@ -254,7 +254,8 @@ async function start() {
     const audio = { echoCancellation:true, noiseSuppression:true, autoGainControl:false, channelCount:1 };
     const mic = ui.microphone.value !== 'default' ? ui.microphone.value : getSelection('microphone');
     if (mic !== 'default') audio.deviceId = { exact:mic };
-    await api.armCapture?.();
+    const memory=document.getElementById('talk-use-memory');
+    await api.armCapture?.({useMemory:memory?.checked===true&&!memory.disabled});
     if (token !== generation) { void context.close().catch(() => undefined); return; }
     stream = await media.getUserMedia({ audio, video:false });
     if (token !== generation) { dispose({context,stream}); return; }

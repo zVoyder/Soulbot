@@ -10,12 +10,12 @@
     return () => { disposed = true; if (detach) detach(); };
   }
   window.soulbot = Object.freeze({
-    async armCapture() {
+    async armCapture({useMemory=false}={}) {
       const current = ++version;
       const nonce = 'capture-' + current;
       pendingNonce = nonce;
       let id;
-      try { id = await app.core.invoke('capture_begin',{nonce}); }
+      try { id = await app.core.invoke('capture_begin',useMemory===true?{nonce,useMemory:true}:{nonce}); }
       finally { if (pendingNonce === nonce) pendingNonce=null; }
       if (current !== version) {
         await app.core.invoke('capture_end',{captureId:id});
@@ -56,6 +56,10 @@
       return app.core.invoke('pick_avatar',{id,bytes:Array.from(data)});
     },
     removeAvatar({id}) { return app.core.invoke('remove_avatar',{id}); },
+    memorySnapshot() { return app.core.invoke('memory_snapshot'); },
+    memoryConsent({personaId,enabled}) { return app.core.invoke('memory_set_consent',{personaId,enabled}); },
+    memorySave({personaId,label,summary}) { return app.core.invoke('memory_save_note',{personaId,label,summary}); },
+    memoryForget({personaId,label}) { return app.core.invoke('memory_forget_note',{personaId,label}); },
     archiveHistory({query}) { return app.core.invoke('archive_history',{query}); },
     archiveSetConsent({personaId,enabled}) { return app.core.invoke('archive_set_consent',{personaId,enabled}); },
     archiveDelete({personaId,id}) { return app.core.invoke('archive_delete',{personaId,id}); },

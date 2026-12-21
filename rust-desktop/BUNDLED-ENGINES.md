@@ -1,12 +1,12 @@
 # Windows x64 engine resources
 
-This is the release resource contract, not a published installer. The resolver is independent until its Tauri integration is verified on a freshly installed build. It never searches PATH, working directories, downloads, user profiles, or webview input for executables.
+This is the release resource contract, not a published installer. Tauri native Talk and Discord resolve their packaged engine paths through this resolver; an installed-build verification is still required. It never searches PATH, working directories, downloads, user profiles, or webview input for executables.
 
 Read [the pinned engine staging notes](../tools/WINDOWS-CPU-ENGINES.md) and [the resource manifest](../tools/windows-engine-layout.json). The two ggml distributions have separate DLLs and must never be merged. Build the Piper native executable from its pinned official source, not a Python wheel renamed as an executable. Preserve each complete engine directory, including transitive dependencies. Move its verified executable directory as a unit into the canonical directory in the manifest, not just its EXE.
 
 ## Release-only bundle layout
 
-Keep the base Tauri configuration suitable for unsigned development; do not make a clone need binaries. After approved runtime artifacts are staged into provisioned/engines/ beside Cargo.toml, apply a Windows release-only overlay with this [Tauri resources map](https://v2.tauri.app/develop/resources/):
+Keep the base Tauri configuration suitable for unsigned development; do not make a clone need binaries. After approved runtime artifacts are staged into provisioned/engines/ beside Cargo.toml, apply the checked-in tauri.bundled-engines.conf.json overlay using the Tauri CLI build --config option. It uses this [Tauri resources map](https://v2.tauri.app/develop/resources/):
 
     {
       "bundle": {
@@ -20,7 +20,7 @@ The installer must include the complete staged engine trees. SHA-256-pin the rev
 
 ## Native setup wiring
 
-Take app.path().resource_dir() from the Tauri app and call EnginePaths::from_resources(&dir) lazily when preparing Talk or Discord. Pass its exact canonical paths to the existing native process adapter. Use no user-controlled directory in release, including a fallback. Only an explicitly opted-in cfg(debug_assertions) development branch should honor SOULBOT_*_BIN or model override paths. Fail closed if official bundled contents are missing or unsafe. The bundled process adapter should clear user-provided library/PATH overrides and use the explicit executable plus its own DLL siblings. Never make the model directory an executable search directory.
+Take app.path().resource_dir() from the Tauri app and call EnginePaths::from_resources(&dir) lazily when preparing Talk or Discord. Pass its exact canonical paths to the existing native process adapter. Use no user-controlled directory in release, including a fallback. Only debug builds with SOULBOT_ALLOW_DEV_OVERRIDES=1 honor SOULBOT_*_BIN, model overrides, or development-only text settings. For an unstaged debug workspace specify all three binary overrides; partial debug overrides need the remaining bundled engine paths. Fail closed if official bundled contents are missing or unsafe. The Windows release process adapter clears inherited PATH and loader variables and uses the explicit executable, sibling DLLs, private scratch TEMP/TMP, and Windows system directory obtained from Win32. Never make the model directory an executable search directory.
 
 Windows reparse points, traversal, missing binaries and wrong PE header shape fail the provided layout check. The trusted installer and OS permissions are the trust boundary: PE structure is not an authenticity signal, it does not prevent post-install tampering by a user who can modify the app installation, and runtime checks do not replace the packaging digest inventory and installer verification. This intentionally does not copy files to a writable model location.
 

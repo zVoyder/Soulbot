@@ -11,6 +11,7 @@
   <script defer src="./library.js"></script>
   <script defer src="./archive.js"></script>
   <script defer src="./discord.js"></script>
+  <script defer src="./memory.js"></script>
 </head>
 <body>
   <main class="shell">
@@ -63,6 +64,9 @@
         <button id="stop" class="button button-secondary" type="button" disabled>Stop</button>
         <p id="status-message" role="status" aria-live="polite">Microphone off.</p>
       </div>
+      <label class="history-opt-in" for="talk-use-memory">
+        <input id="talk-use-memory" type="checkbox" disabled> Use this character's approved local Memory for this Talk session
+      </label>
     </section>
 
     <section class="transcript" aria-labelledby="transcript-title">
@@ -143,6 +147,26 @@
           </fieldset>
         </form>
       </div>
+      <section id="desktop-memory-panel" class="card history-controls" aria-labelledby="desktop-memory-title" hidden>
+        <h3 id="desktop-memory-title">Local Character Memory</h3>
+        <p id="memory-persona" class="detail"></p>
+        <p class="detail">Save short notes you approve for the active character. Notes are not automatically learned from speech and are separate from Discord and Conversation History.</p>
+        <button type="button" class="button button-secondary" id="memory-consent" disabled>Enable Memory</button>
+        <p class="feedback" id="memory-feedback" role="status"></p>
+        <form id="memory-form" class="character-form" autocomplete="off">
+          <label for="memory-label">Note label
+            <input id="memory-label" type="text" maxlength="80" placeholder="reply-style" required disabled>
+          </label>
+          <label for="memory-summary">Approved note
+            <input id="memory-summary" type="text" maxlength="480" placeholder="Prefer brief responses." required disabled>
+          </label>
+          <div class="button-group">
+            <button type="submit" class="button button-primary" id="memory-save" disabled>Save note</button>
+            <button type="button" class="button button-secondary" id="memory-cancel" hidden>Cancel edit</button>
+          </div>
+        </form>
+        <ul class="history-entries" id="memory-notes" aria-label="Saved local character notes"></ul>
+      </section>
     </section>
 
     <section id="screen-models" class="workspace-pane" aria-labelledby="model-title" hidden>

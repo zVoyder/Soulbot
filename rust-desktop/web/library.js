@@ -128,6 +128,7 @@
     snapshot={activeId:typeof next.activeId==='string'?next.activeId:null,
       items:next.items.filter(item=>item&&typeof item.id==='string'&&typeof item.name==='string')};
     if(prior&&prior!==snapshot.activeId)pauseTalk();
+    if(prior!==snapshot.activeId)window.dispatchEvent(new Event('soulbot:characters-updated'));
   }
   async function loadCharacters() {
     if(loadingCharacters)return loadingCharacters;
