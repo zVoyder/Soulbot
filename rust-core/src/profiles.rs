@@ -1,0 +1,184 @@
+use base64::{Engine as _, engine::general_purpose};
+use image::{ImageFormat, ImageReader, Limits};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+
+const MAX_PROFILES:usize=96;
+const MAX_STORE_BYTES:u64=32*1024*1024;
+const MAX_AVATAR_BYTES:usize=3*1024*1024;
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all="camelCase", deny_unknown_fields)]
+pub struct ProfileDraft {
+    pub id:Option<String>,
+    pub name:String,
+    pub family_name:Option<String>,
+    pub display_name:Option<String>,
+    pub soul:String,
+    pub model_id:Option<String>,
+    pub voice_id:Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all="camelCase")]
+pub struct Profile {
+    pub id:String,
+    pub name:String,
+    pub family_name:Option<String>,
+    pub display_name:Option<String>,
+    pub soul:String,
+    pub model_id:Option<String>,
+    pub voice_id:Option<String>,
+    pub avatar_data_url:Option<String>,
+}
+impl Profile {
+    pub fn name_for_talk(&self) -> String {
+        self.display_name.clone().unwrap_or_else(||match &self.family_name {
+            Some(family)=>format!("{} {}",self.name,family),None=>self.name.clone()
+        })
+    }
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all="camelCase", default)]
+pub struct ProfileSnapshot { pub active_id:Option<String>, pub items:Vec<Profile> }
+pub struct ProfileStore { path:PathBuf, snapshot:ProfileSnapshot }
+
+fn field(value:&str, maximum:usize, allow_lines:bool)->Result<String,String>{
+    let s=value.trim();
+    if s.chars().count()>maximum||s.chars().any(|c|c.is_control()&&!(allow_lines&&matches!(c,'\n'|'\r'|'\t'))){
+        return Err("A character field is too long or contains unsupported characters.".into());
+    }
+    Ok(s.to_owned())
+}
+fn optional(value:Option<String>,n:usize)->Result<Option<String>,String>{
+    match value {
+        Some(s)=>Ok(Some(field(&s,n,false)?).filter(|s|!s.is_empty())),
+        None=>Ok(None),
+    }
+}
+fn stable_id()->Result<String,String>{
+    let mut random=[0_u8;16];getrandom::fill(&mut random).map_err(|_|"Could not create a character ID.")?;
+    Ok(random.iter().map(|b|format!("{b:02x}")).collect())
+}
+fn avatar_data_url(input:&[u8])->Result<String,String>{
+    if input.is_empty()||input.len()>MAX_AVATAR_BYTES {return Err("Choose a PNG or JPEG under 3 MB.".into());}
+    let format=image::guess_format(input).map_err(|_|"Choose a valid PNG or JPEG.")?;
+    if !matches!(format,ImageFormat::Png|ImageFormat::Jpeg){return Err("Choose a PNG or JPEG.".into());}
+    let mut reader=ImageReader::with_format(Cursor::new(input),format);
+    let mut limits=Limits::default();
+    limits.max_image_width=Some(4096);
+    limits.max_image_height=Some(4096);
+    limits.max_alloc=Some(96*1024*1024);
+    reader.limits(limits);
+    let image=reader.decode().map_err(|_|"Could not decode the avatar, or it exceeds the image limits.")?;
+    let image=image.thumbnail(192,192);
+    let mut png=Cursor::new(Vec::new());
+    image.write_to(&mut png,ImageFormat::Png).map_err(|_|"Could not encode the avatar.")?;
+    Ok(format!("data:image/png;base64,{}",general_purpose::STANDARD.encode(png.into_inner())))
+}
+impl ProfileStore {
+    pub fn open(path:impl AsRef<Path>)->Result<Self,String>{
+        let path=path.as_ref().to_owned();
+        if path.file_name().is_none(){return Err("Invalid local character data path.".into());}
+        let snapshot=match fs::File::open(&path) {
+            Ok(f)=>{
+                let mut data=Vec::new();f.take(MAX_STORE_BYTES+1).read_to_end(&mut data).map_err(|_|"Could not read the character library.")?;
+                if data.len() as u64>MAX_STORE_BYTES{return Err("Character library exceeds its size limit.".into());}
+                serde_json::from_slice::<ProfileSnapshot>(&data).map_err(|_|"The character library could not be decoded.")?
+            },
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>ProfileSnapshot::default(),
+            Err(_)=>return Err("Could not open the character library.".into()),
+        };
+        if snapshot.items.len()>MAX_PROFILES ||
+           snapshot.active_id.as_ref().is_some_and(|id|!snapshot.items.iter().any(|p|&p.id==id)){
+            return Err("Invalid character library metadata.".into());
+        }
+        Ok(Self{path,snapshot})
+    }
+    pub fn snapshot(&self)->ProfileSnapshot{self.snapshot.clone()}
+    pub fn active(&self)->Option<&Profile>{
+        self.snapshot.active_id.as_ref().and_then(|id|self.snapshot.items.iter().find(|p|&p.id==id))
+    }
+    fn persist(&mut self, next:ProfileSnapshot)->Result<ProfileSnapshot,String>{
+        let parent=self.path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+        fs::create_dir_all(parent).map_err(|_|"Could not create the character library folder.")?;
+        let bytes=serde_json::to_vec(&next).map_err(|_|"Could not encode the character library.")?;
+        if bytes.len() as u64>MAX_STORE_BYTES{return Err("Character library exceeds its size limit.".into());}
+        let mut temporary=tempfile::NamedTempFile::new_in(parent).map_err(|_|"Could not stage the character library.")?;
+        temporary.write_all(&bytes).and_then(|_|temporary.as_file().sync_all()).map_err(|_|"Could not write the character library.")?;
+        temporary.persist(&self.path).map_err(|_|"Could not replace the character library.")?;
+        self.snapshot=next;
+        Ok(self.snapshot())
+    }
+    pub fn save(&mut self,draft:ProfileDraft)->Result<ProfileSnapshot,String>{
+        let mut next=self.snapshot();
+        let name=field(&draft.name,100,false)?;
+        if name.is_empty(){return Err("Enter a character name.".into());}
+        let old_index=match draft.id {
+            Some(id)=>Some(next.items.iter().position(|p|p.id==id).ok_or("Character not found.")?),
+            None=>None,
+        };
+        if old_index.is_none()&&next.items.len()>=MAX_PROFILES{return Err("The character library is full.".into());}
+        let profile=Profile{
+            id:if let Some(i)=old_index{next.items[i].id.clone()}else{stable_id()?},
+            name,family_name:optional(draft.family_name,100)?,display_name:optional(draft.display_name,100)?,
+            soul:field(&draft.soul,8_000,true)?,model_id:optional(draft.model_id,120)?,voice_id:optional(draft.voice_id,120)?,
+            avatar_data_url:old_index.and_then(|i|next.items[i].avatar_data_url.clone()),
+        };
+        if let Some(i)=old_index {next.items[i]=profile;} else {
+            if next.items.is_empty(){next.active_id=Some(profile.id.clone());}
+            next.items.push(profile);
+        }
+        self.persist(next)
+    }
+    pub fn activate(&mut self,id:&str)->Result<ProfileSnapshot,String>{
+        let mut next=self.snapshot();
+        if !next.items.iter().any(|p|p.id==id){return Err("Character not found.".into());}
+        if next.active_id.as_deref()==Some(id){return Ok(next);}
+        next.active_id=Some(id.to_owned());
+        self.persist(next)
+    }
+    pub fn avatar(&mut self,id:&str,input:Option<&[u8]>)->Result<ProfileSnapshot,String>{
+        let mut next=self.snapshot();
+        let profile=next.items.iter_mut().find(|p|p.id==id).ok_or("Character not found.")?;
+        profile.avatar_data_url=input.map(avatar_data_url).transpose()?;
+        self.persist(next)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn keeps_character_identity_and_selection_after_reopen(){
+        let folder=tempfile::tempdir().unwrap();
+        let p=folder.path().join("characters.json");
+        let mut s=ProfileStore::open(&p).unwrap();
+        let a=s.save(ProfileDraft{name:"Mario".into(),soul:"Warm but honest".into(),..Default::default()}).unwrap();
+        let id=a.active_id.unwrap();
+        s.save(ProfileDraft{id:Some(id.clone()),name:"Mario".into(),family_name:Some("Rossi".into()),display_name:Some("Mario Rossi".into()),soul:"Warm but honest".into(),model_id:Some("model-a".into()),voice_id:Some("voice-it".into())}).unwrap();
+        let added=s.save(ProfileDraft{name:"Sera".into(),..Default::default()}).unwrap();
+        assert_eq!(added.active_id.as_deref(),Some(id.as_str()));
+        s.activate(&added.items[1].id).unwrap();
+        let reopened=ProfileStore::open(p).unwrap();
+        assert_eq!(reopened.active().unwrap().name,"Sera");
+        assert_eq!(reopened.snapshot().items[0].name_for_talk(),"Mario Rossi");
+        assert_eq!(reopened.snapshot().items[0].id,id);
+    }
+    #[test]
+    fn reencodes_only_supported_bounded_avatars_and_can_remove_them(){
+        let folder=tempfile::tempdir().unwrap();
+        let mut s=ProfileStore::open(folder.path().join("characters.json")).unwrap();
+        let id=s.save(ProfileDraft{name:"Mario".into(),..Default::default()}).unwrap().active_id.unwrap();
+        assert!(s.avatar(&id,Some(b"<svg/onload=bad>")).is_err());
+        let img=image::DynamicImage::new_rgba8(230,110);
+        let mut buffer=Cursor::new(Vec::new());
+        img.write_to(&mut buffer,ImageFormat::Png).unwrap();
+        let stored=s.avatar(&id,Some(&buffer.into_inner())).unwrap();
+        let uri=stored.items[0].avatar_data_url.as_ref().unwrap();
+        let image=image::load_from_memory(&general_purpose::STANDARD.decode(uri.split_once(',').unwrap().1).unwrap()).unwrap();
+        assert_eq!(image.width(),192);assert!(image.height()<110);
+        assert!(s.avatar(&id,None).unwrap().items[0].avatar_data_url.is_none());
+    }
+}

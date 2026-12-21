@@ -4,12 +4,12 @@ Soulbot is a local voice companion for Windows. Press **Talk** to speak to a cha
 
 ## Development status
 
-**The first release is now targeting Rust + Tauri.** The Rust core owns cancellable local voice turns, audio validation, and session boundaries. The Tauri desktop shell is wired to local Whisper, llama-server and Piper. The Rust suite and simulated WebView bridge pass, and the shell passes a Windows MSVC-target code check. The app still needs physical Windows audio, release packaging, live Discord, and update verification. No Windows release is available.
+**The first release is now targeting Rust + Tauri.** The Rust core owns cancellable local voice turns, audio validation, and session boundaries. The Tauri desktop shell is wired to local Whisper, llama-server and Piper. The Rust suite and simulated WebView bridge pass, and the shell passes a Windows MSVC-target code check. The desktop Character Library persists the selected character, Soul and avatar locally, and Models & Voices supports verified downloads of bundled catalogue data. Selected installed character models and voices are used by desktop Talk. A temporary development check downloaded the pinned Italian Paola pack over HTTPS and independently reverified all three files. The Rust Discord policy enforces guild, actor and voice-session boundaries; it is not connected to Discord yet. The app still needs physical Windows audio, release packaging, live Discord, and update verification. No Windows release is available.
 
-- Rust core, including local process fixtures: `cargo test --locked --manifest-path rust-core/Cargo.toml --features native-http`.
-- Rust desktop: see the [Tauri development setup](rust-desktop/README.md). Run simulated bridge checks with `node --test rust-desktop/test/bridge.test.cjs`.
+- Rust core, including local process fixtures: `cargo test --locked --manifest-path rust-core/Cargo.toml --all-features`.
+- Rust desktop: see the [Tauri development setup](rust-desktop/README.md). Run simulated bridge checks with `node --test rust-desktop/test/*.test.cjs`.
 - The TypeScript/Electron files in this repository are an earlier reference prototype, not the release target. Its earlier checks can be run with `npm ci` and `npm test`. They do not prove Rust feature parity.
-- Current gates: real local Whisper/LLM/Piper engines, persistent characters and model catalogue in the Rust application, approved Discord voice integration, and the signed update path.
+- Current gates: physical Windows audio with the real local engines, transcript/consent-scoped Memory parity, approved Discord voice integration, and the signed update path.
 
 Use the [official Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows), including WebView2 and the Microsoft C++ Build Tools, for desktop development. Engine tests need licensed local assets from the [pinned catalogue](models/catalog.json) and trusted upstream binaries. No Discord credential is needed for desktop Talk, and credentials must never be committed.
 

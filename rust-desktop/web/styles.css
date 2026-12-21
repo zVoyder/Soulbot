@@ -55,3 +55,49 @@ select { width: 100%; color: #ecf1f3; background: #11151b; font: inherit; paddin
 @media (max-width: 480px) { .devices { grid-template-columns: 1fr; gap: 10px; } .controls { flex-wrap: wrap; } #status-message { flex-basis: 100%; padding: 2px 0; } .preview { font-size: .68rem; } .status { padding: 4px 7px; } }
 
 
+
+/* Desktop workspace and editor. */
+[hidden] { display: none !important; }
+.workspace-nav { display: flex; flex-wrap: wrap; gap: 7px; padding: 5px; background: #13171e; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 16px; }
+.nav-button { border: 1px solid transparent; background: transparent; color: var(--secondary); border-radius: 6px; font: inherit; font-weight: 650; font-size: .87rem; padding: 7px 13px; cursor: pointer; }
+.nav-button[aria-current="page"] { color: #b6f3d9; background: #1d3832; border-color: #3b685a; }
+.nav-button:not([aria-current]):hover { color: #eef5f2; background: #202630; }
+.talk-character { color: var(--accent); margin-top: 5px; font-size: .85rem; }
+.page-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin: 3px 0 11px; }
+.page-heading .button { flex-shrink: 0; }
+.feedback { min-height: 1.65rem; color: var(--secondary); font-size: .84rem; line-height: 1.4; overflow-wrap: anywhere; }
+.feedback[data-error="true"] { color: #ffaba5; }
+.card { border: 1px solid var(--line); border-radius: 11px; background: var(--card); padding: 15px; min-width: 0; }
+.character-grid { display: grid; grid-template-columns: minmax(150px, .75fr) minmax(0, 1.75fr); gap: 12px; align-items: start; }
+.card h3, .card legend { margin: 0 0 11px; padding: 0; font-size: .96rem; font-weight: 690; }
+.character-list, .model-list { margin: 0; padding: 0; list-style: none; }
+.character-list li + li { margin-top: 6px; }
+.character-list button { width: 100%; min-width: 0; display: flex; align-items: center; gap: 9px; text-align: left; font: inherit; color: inherit; background: #141920; border: 1px solid #2b333d; padding: 5px 7px; border-radius: 8px; cursor: pointer; }
+.character-list button[aria-pressed="true"] { border-color: #68a58d; background: #20302b; }
+.character-list button:hover { border-color: #68a58d; }
+.character-label { min-width: 0; font-size: .84rem; overflow-wrap: anywhere; }
+.character-label small { color: var(--accent); display: block; font-size: .69rem; }
+.character-form fieldset { display: grid; gap: 12px; width: 100%; min-inline-size: 0; margin: 0; padding: 0; border: 0; }
+.character-form input, .character-form textarea { width: 100%; min-width: 0; background: #11151b; color: #ecf1f3; font: inherit; font-weight: 450; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; }
+.character-form textarea { min-height: 91px; resize: vertical; }
+.character-form fieldset:disabled { opacity: .73; }
+.avatar-line, .button-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.avatar-line { gap: 11px; }
+.avatar { display: grid; place-items: center; flex-shrink: 0; overflow: hidden; width: 33px; height: 33px; border-radius: 8px; color: var(--accent); background: #1d3832; border: 1px solid #355b4e; font-weight: 620; font-size: .8rem; }
+.avatar img { width: 100%; height: 100%; object-fit: cover; }
+.avatar-large { width: 60px; height: 60px; font-size: 1.1rem; }
+.field-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 9px; }
+.optional { color: var(--secondary); font-size: .69rem; margin-top: -3px; font-weight: 400; }
+.editor-actions { justify-content: flex-start; }
+.model-list { display: grid; gap: 9px; }
+.model-card { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: start; column-gap: 12px; }
+.model-title { overflow-wrap: anywhere; }
+.model-meta { color: var(--secondary); font-size: .77rem; overflow-wrap: anywhere; }
+.model-status { font-size: .78rem; color: var(--secondary); margin-top: 7px; overflow-wrap: anywhere; }
+.model-card[data-status="installed"] .model-status { color: var(--accent); }
+.model-card[data-status="error"] .model-status { color: #ffaba5; }
+.model-progress { grid-column: 1/-1; width: 100%; height: 8px; accent-color: var(--accent); margin: 9px 0 0; }
+.model-card .button { align-self: center; }
+@media (max-width: 540px) { .character-grid { grid-template-columns: 1fr; } }
+@media (max-width: 380px) { .field-grid { grid-template-columns: 1fr; } .page-heading { flex-wrap: wrap; } }
+

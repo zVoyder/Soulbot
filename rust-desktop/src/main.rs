@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod library;
+
+use library::{Library, ModelView};
 use serde::Serialize;
 use soulbot_core::{
     ChatMessage, TalkCoordinator, TalkRuntime,
+    catalogue::ModelKind,
+    profiles::{Profile, ProfileDraft, ProfileSnapshot},
     engines::{LlamaConfig, LocalVoiceRuntime, PiperConfig, WhisperConfig},
 };
 use std::{
@@ -27,26 +32,27 @@ struct Desktop {
     coordinator: Arc<TalkCoordinator>,
     active_capture: Arc<AtomicU64>,
     next_capture: AtomicU64,
-    runtime: Mutex<Option<Arc<LocalVoiceRuntime>>>,
-    soul: Arc<str>,
+    pending_capture: Mutex<Option<PendingCapture>>,
+    runtime: Mutex<Option<ActiveRuntime>>,
+    library: Arc<Library>,
 }
 
+struct ActiveRuntime { engine: Arc<LocalVoiceRuntime>, soul: Arc<str> }
+struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
+
 impl Desktop {
-    fn new() -> Self {
+    fn new(library: Library) -> Self {
         Self {
             coordinator: Arc::new(TalkCoordinator::new()),
             active_capture: Arc::new(AtomicU64::new(0)),
             next_capture: AtomicU64::new(1),
+            pending_capture: Mutex::new(None),
             runtime: Mutex::new(None),
-            soul: env::var("SOULBOT_SOUL")
-                .ok()
-                .filter(|value| !value.trim().is_empty())
-                .map(|value| value.chars().take(8_000).collect::<String>().into())
-                .unwrap_or_else(|| Arc::from("You are Soulbot, a local voice assistant.")),
+            library: Arc::new(library),
         }
     }
 
-    fn runtime_slot(&self) -> MutexGuard<'_, Option<Arc<LocalVoiceRuntime>>> {
+    fn runtime_slot(&self) -> MutexGuard<'_, Option<ActiveRuntime>> {
         self.runtime
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -56,6 +62,9 @@ impl Desktop {
         let mut runtime = self.runtime_slot();
         if lease.is_some_and(|id| id == 0 || id != self.active_capture.load(Ordering::SeqCst)) {
             return;
+        }
+        if let Some(pending)=self.pending_capture.lock().unwrap_or_else(|e|e.into_inner()).take(){
+            pending.cancel.store(true,Ordering::Release);
         }
         self.active_capture.store(0, Ordering::SeqCst);
         self.coordinator.stop();
@@ -98,29 +107,40 @@ fn required_file(key: &str) -> Result<PathBuf, String> {
     configured_file(key, true)?.ok_or_else(|| format!("{key} is missing."))
 }
 
-fn configured_runtime() -> Result<LocalVoiceRuntime, String> {
-    LocalVoiceRuntime::new(
+fn configured_runtime(library: &Library, character: Option<Profile>, cancel:&AtomicBool) -> Result<ActiveRuntime, String> {
+    let whisper_executable = required_file("SOULBOT_WHISPER_BIN")?;
+    let llama_executable = required_file("SOULBOT_LLAMA_BIN")?;
+    let piper_executable = required_file("SOULBOT_PIPER_BIN")?;
+    let whisper_model = match configured_file("SOULBOT_WHISPER_MODEL", false)? {
+        Some(path) => path,
+        None => library.installed_stt(cancel)?.ok_or("Download a transcription model in Models before starting Talk.")?.primary_model,
+    };
+    let llama_model = match character.as_ref().and_then(|p| p.model_id.as_deref()) {
+        Some(id) => library.resolve(id, ModelKind::Llm, cancel)?.primary_model,
+        None => required_file("SOULBOT_LLAMA_MODEL")?,
+    };
+    let (piper_model, piper_config) = match character.as_ref().and_then(|p| p.voice_id.as_deref()) {
+        Some(id) => {
+            let voice=library.resolve(id, ModelKind::Tts, cancel)?;
+            (voice.primary_model, voice.config_file)
+        },
+        None => (required_file("SOULBOT_PIPER_MODEL")?, configured_file("SOULBOT_PIPER_CONFIG", false)?),
+    };
+    let engine = LocalVoiceRuntime::new(
         WhisperConfig {
-            executable: required_file("SOULBOT_WHISPER_BIN")?,
-            model: required_file("SOULBOT_WHISPER_MODEL")?,
-            language: env::var("SOULBOT_WHISPER_LANGUAGE")
-                .ok()
-                .filter(|v| !v.is_empty()),
+            executable: whisper_executable,
+            model: whisper_model,
+            language: env::var("SOULBOT_WHISPER_LANGUAGE").ok().filter(|v| !v.is_empty()),
         },
-        LlamaConfig {
-            executable: required_file("SOULBOT_LLAMA_BIN")?,
-            model: required_file("SOULBOT_LLAMA_MODEL")?,
-            model_id: "soulbot-local".into(),
-            context_size: Some(4096),
-            thinking: false,
-        },
-        PiperConfig {
-            executable: required_file("SOULBOT_PIPER_BIN")?,
-            model: required_file("SOULBOT_PIPER_MODEL")?,
-            config: configured_file("SOULBOT_PIPER_CONFIG", false)?,
-        },
-    )
-    .map_err(|error| error.to_string())
+        LlamaConfig { executable: llama_executable, model: llama_model, model_id: "soulbot-local".into(), context_size: Some(4096), thinking: false },
+        PiperConfig { executable: piper_executable, model: piper_model, config: piper_config },
+    ).map_err(|error| error.to_string())?;
+    let soul = match character {
+        Some(character) => format!("You are {}. Answer in the speaker’s language. Character guidance: {}", character.name_for_talk(), character.soul),
+        None => env::var("SOULBOT_SOUL").ok().filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
+    };
+    Ok(ActiveRuntime { engine: Arc::new(engine), soul: Arc::from(soul.chars().take(8_000).collect::<String>()) })
 }
 
 struct CaptureRuntime<'a> {
@@ -163,17 +183,41 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>) -> Result<u64, String> {
+async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String) -> Result<u64, String> {
     require_main(&window)?;
-    let mut slot = desktop.runtime_slot();
-    if slot.is_some() {
-        return Err("A desktop microphone session is already active.".into());
-    }
-    let runtime = Arc::new(configured_runtime()?);
+    if !valid_request_id(&nonce){return Err("Invalid Talk start request.".into());}
     let id = desktop.next_capture.fetch_add(1, Ordering::SeqCst);
-    *slot = Some(runtime);
-    desktop.active_capture.store(id, Ordering::SeqCst);
+    let cancel=Arc::new(AtomicBool::new(false));
+    {
+        let slot=desktop.runtime_slot();
+        let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
+        if slot.is_some() || pending.is_some() {
+            return Err("A desktop microphone session is already starting or active.".into());
+        }
+        *pending=Some(PendingCapture{id,nonce,cancel:cancel.clone()});
+    }
+    let library=Arc::clone(&desktop.library);
+    let character=library.active();
+    let result=tauri::async_runtime::spawn_blocking(move || configured_runtime(&library, character, &cancel))
+        .await.map_err(|_|"The local engine check stopped.".to_string()).and_then(|value| value);
+    let mut slot=desktop.runtime_slot();
+    let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
+    if !pending.as_ref().is_some_and(|p|p.id==id){return Err("Talk was stopped.".into());}
+    pending.take();
+    let runtime=result?;
+    *slot=Some(runtime);
+    desktop.active_capture.store(id,Ordering::SeqCst);
     Ok(id)
+}
+
+#[tauri::command]
+fn capture_cancel_pending(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String)->Result<(),String>{
+    require_main(&window)?;
+    let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
+    if pending.as_ref().is_some_and(|p|p.nonce==nonce){
+        if let Some(p)=pending.take(){p.cancel.store(true,Ordering::Release);}
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -225,16 +269,14 @@ async fn talk(
         return Err("Invalid Talk request or audio length.".into());
     }
     let coordinator = Arc::clone(&desktop.coordinator);
-    let runtime = {
+    let (runtime, soul) = {
         let slot = desktop.runtime_slot();
         if desktop.active_capture.load(Ordering::SeqCst) != capture_id {
             return Err("Talk was stopped.".into());
         }
-        slot.as_ref()
-            .cloned()
-            .ok_or_else(|| "No local Talk runtime is active.".to_string())?
+        let live=slot.as_ref().ok_or_else(|| "No local Talk runtime is active.".to_string())?;
+        (Arc::clone(&live.engine), Arc::clone(&live.soul))
     };
-    let soul = Arc::clone(&desktop.soul);
     let active = Arc::clone(&desktop.active_capture);
     tauri::async_runtime::spawn_blocking(move || {
         if active.load(Ordering::SeqCst) != capture_id {
@@ -348,16 +390,66 @@ fn stop_capture(app: &AppHandle) {
     }
 }
 
+#[tauri::command]
+fn characters(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<ProfileSnapshot,String>{
+    require_main(&window)?;
+    Ok(desktop.library.characters())
+}
+#[tauri::command]
+fn save_character(window:WebviewWindow,desktop:State<'_,Desktop>,draft:ProfileDraft)->Result<ProfileSnapshot,String>{
+    require_main(&window)?;
+    let current=desktop.library.active().map(|p|p.id);
+    let editing_active=current.is_some()&&current==draft.id;
+    let snapshot=desktop.library.save(draft)?;
+    if editing_active||current!=snapshot.active_id {stop_capture(window.app_handle());}
+    Ok(snapshot)
+}
+#[tauri::command]
+fn activate_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<ProfileSnapshot,String>{
+    require_main(&window)?;
+    let current=desktop.library.active().map(|p|p.id);
+    let snapshot=desktop.library.activate(&id)?;
+    if current!=snapshot.active_id{stop_capture(window.app_handle());}
+    Ok(snapshot)
+}
+#[tauri::command]
+fn pick_avatar(window:WebviewWindow,desktop:State<'_,Desktop>,id:String,bytes:Vec<u8>)->Result<ProfileSnapshot,String>{
+    require_main(&window)?;
+    desktop.library.avatar(&id,Some(&bytes))
+}
+#[tauri::command]
+fn remove_avatar(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<ProfileSnapshot,String>{
+    require_main(&window)?;
+    desktop.library.avatar(&id,None)
+}
+#[tauri::command]
+fn models(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Vec<ModelView>,String>{
+    require_main(&window)?;
+    Ok(desktop.library.models())
+}
+#[tauri::command]
+fn download_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<(),String>{
+    require_main(&window)?;
+    desktop.library.start(window,id)
+}
+#[tauri::command]
+fn cancel_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<(),String>{
+    require_main(&window)?;
+    desktop.library.cancel(&id)
+}
+
 fn main() {
     let app = tauri::Builder::default()
-        .manage(Desktop::new())
         .invoke_handler(tauri::generate_handler![
             capture_begin,
+            capture_cancel_pending,
             capture_end,
             talk_interrupt,
-            talk
+            talk, characters, save_character, activate_character, pick_avatar, remove_avatar, models, download_model, cancel_model
         ])
         .setup(|app| {
+            let library=Library::open(app.path().app_data_dir()?).map_err(std::io::Error::other)?;
+            app.manage(Desktop::new(library));
             let open = MenuItem::with_id(app, "open", "Open Soulbot", true, None::<&str>)?;
             let hide = MenuItem::with_id(app, "hide", "Close workspace", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop", "Stop listening", true, None::<&str>)?;
@@ -380,6 +472,7 @@ fn main() {
                     "stop" => stop_capture(app),
                     "quit" => {
                         stop_capture(app);
+                        app.state::<Desktop>().library.stop_downloads();
                         app.exit(0);
                     }
                     _ => {}

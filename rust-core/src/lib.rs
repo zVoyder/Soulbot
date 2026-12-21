@@ -5,3 +5,10 @@ mod wave;
 
 pub use talk::{ChatMessage, TalkCoordinator, TalkError, TalkReply, TalkRuntime, TalkStage};
 pub use wave::{validate_wave, WaveFormat};
+
+#[cfg(feature="profiles")]
+pub mod profiles;
+#[cfg(feature="catalogue")]
+pub mod catalogue;
+
+pub mod discord;

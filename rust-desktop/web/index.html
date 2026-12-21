@@ -3,11 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; media-src blob:; connect-src ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; media-src blob:; img-src data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; form-action 'none'">
   <title>Soulbot · Desktop</title>
   <link rel="stylesheet" href="./styles.css">
   <script defer src="./tauri-bridge.js"></script>
   <script defer src="./renderer.js"></script>
+  <script defer src="./library.js"></script>
 </head>
 <body>
   <main class="shell">
@@ -18,6 +19,14 @@
       </div>
       <span class="preview">Rust development preview</span>
     </header>
+
+    <nav id="workspace-nav" class="workspace-nav" aria-label="Workspace">
+      <button type="button" class="nav-button" data-screen="talk" aria-controls="screen-talk" aria-current="page">Talk</button>
+      <button type="button" class="nav-button" data-screen="characters" aria-controls="screen-characters">Characters</button>
+      <button type="button" class="nav-button" data-screen="models" aria-controls="screen-models">Models</button>
+    </nav>
+
+    <div id="screen-talk" class="workspace-pane" aria-label="Talk">
 
     <section class="console" aria-labelledby="voice-title">
       <div class="voice-heading">
@@ -61,6 +70,85 @@
       </div>
       <p class="device-note">This view clears on close and does not archive audio.</p>
     </section>
+    </div>
+
+    <section id="screen-characters" class="workspace-pane" aria-labelledby="library-title" hidden>
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">PERSONA STUDIO</p>
+          <h2 id="library-title">Character Library</h2>
+          <p class="detail">Choose who speaks and edit their Soul, voice, and appearance.</p>
+        </div>
+        <button id="new-character" type="button" class="button button-primary">New character</button>
+      </div>
+      <p class="feedback" id="character-feedback" role="status"></p>
+      <div class="character-grid">
+        <aside class="card character-list-panel" aria-label="Saved characters">
+          <h3>Saved characters</h3>
+          <ul id="character-list" class="character-list"></ul>
+          <p id="characters-empty" class="detail">Loading characters…</p>
+        </aside>
+        <form id="character-form" class="card character-form" autocomplete="off">
+          <fieldset id="character-fields" disabled>
+            <legend id="character-editor-title">Character details</legend>
+            <div class="avatar-line">
+              <div id="avatar-preview" class="avatar avatar-large" aria-hidden="true"></div>
+              <div>
+                <input id="avatar-file" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg" aria-label="Character avatar file" hidden>
+                <div class="button-group">
+                  <button type="button" id="pick-avatar" class="button button-secondary button-small">Choose avatar</button>
+                  <button type="button" id="remove-avatar" class="button button-secondary button-small">Remove</button>
+                </div>
+                <p id="avatar-note" class="device-note">Save a new character before choosing an avatar.</p>
+              </div>
+            </div>
+            <label for="character-name">Name
+              <input id="character-name" name="name" type="text" maxlength="80" required>
+            </label>
+            <div class="field-grid">
+              <label for="character-family">Family name <span class="optional">Optional</span>
+                <input id="character-family" name="familyName" type="text" maxlength="80">
+              </label>
+              <label for="character-display">Display name <span class="optional">Optional</span>
+                <input id="character-display" name="displayName" type="text" maxlength="100">
+              </label>
+            </div>
+            <label for="character-soul">Soul
+              <textarea id="character-soul" name="soul" rows="6" maxlength="12000" required aria-describedby="soul-help" placeholder="How should this character think, speak, and behave?"></textarea>
+            </label>
+            <p id="soul-help" class="device-note">Soul describes personality and boundaries. It is not the character’s memory.</p>
+            <div class="field-grid">
+              <label for="character-model">Language model
+                <select id="character-model" name="modelId"><option value="">Host default</option></select>
+              </label>
+              <label for="character-voice">Voice
+                <select id="character-voice" name="voiceId"><option value="">Host default</option></select>
+              </label>
+            </div>
+            <p class="device-note">A catalog model must be installed before it can be used in Talk.</p>
+            <div class="button-group editor-actions">
+              <button type="submit" class="button button-primary" id="save-character">Save character</button>
+              <button type="button" class="button button-secondary" id="activate-character">Set active</button>
+            </div>
+          </fieldset>
+        </form>
+      </div>
+    </section>
+
+    <section id="screen-models" class="workspace-pane" aria-labelledby="model-title" hidden>
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">LOCAL RUNTIME</p>
+          <h2 id="model-title">Models &amp; Voices</h2>
+          <p class="detail">Download the language, speech recognition, and speech synthesis models you want to run locally.</p>
+        </div>
+        <button type="button" id="refresh-models" class="button button-secondary">Refresh</button>
+      </div>
+      <p class="feedback" id="models-feedback" role="status"></p>
+      <ul class="model-list" id="model-list" aria-label="Model catalog"></ul>
+      <p id="models-empty" class="detail">Loading the catalog…</p>
+    </section>
+
   </main>
 </body>
 </html>

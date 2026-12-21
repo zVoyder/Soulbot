@@ -2,9 +2,11 @@ fn main() {
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "capture_begin",
+            "capture_cancel_pending",
             "capture_end",
             "talk_interrupt",
             "talk",
+            "characters", "save_character", "activate_character", "pick_avatar", "remove_avatar", "models", "download_model", "cancel_model",
         ]),
     ))
     .expect("failed to generate Soulbot command ACL");

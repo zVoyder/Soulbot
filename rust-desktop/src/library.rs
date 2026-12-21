@@ -1,0 +1,194 @@
+use serde::Serialize;
+use soulbot_core::{
+    catalogue::{InstallStatus, InstalledModel, ModelCatalogue, ModelKind, ModelPackage},
+    profiles::{Profile, ProfileDraft, ProfileSnapshot, ProfileStore},
+};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tauri::{Emitter, WebviewWindow};
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelView {
+    id: String,
+    kind: &'static str,
+    title: String,
+    license: String,
+    bytes: u64,
+    status: &'static str,
+    received_bytes: Option<u64>,
+    message: Option<String>,
+    routing_preset: Option<String>,
+    languages: Vec<String>,
+}
+struct Download {
+    cancel: Arc<AtomicBool>,
+    received: u64,
+}
+pub struct Library {
+    profiles: Mutex<ProfileStore>,
+    catalogue: ModelCatalogue,
+    models_dir: PathBuf,
+    downloads: Mutex<HashMap<String, Download>>,
+    failures: Mutex<HashMap<String, String>>,
+}
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn kind_name(kind: ModelKind) -> &'static str {
+    match kind {
+        ModelKind::Llm => "llm",
+        ModelKind::Stt => "stt",
+        ModelKind::Tts => "tts",
+    }
+}
+impl Library {
+    pub fn open(root: PathBuf) -> Result<Self, String> {
+        Ok(Self {
+            profiles: Mutex::new(ProfileStore::open(root.join("characters.json"))?),
+            catalogue: ModelCatalogue::bundled().map_err(|e| e.to_string())?,
+            models_dir: root.join("models"),
+            downloads: Mutex::default(),
+            failures: Mutex::default(),
+        })
+    }
+    pub fn characters(&self) -> ProfileSnapshot {
+        locked(&self.profiles).snapshot()
+    }
+    pub fn active(&self) -> Option<Profile> {
+        locked(&self.profiles).active().cloned()
+    }
+    pub fn save(&self, draft: ProfileDraft) -> Result<ProfileSnapshot, String> {
+        for (requested, kind) in [(&draft.model_id, ModelKind::Llm), (&draft.voice_id, ModelKind::Tts)] {
+            if let Some(id) = requested.as_ref().filter(|v| !v.is_empty()) {
+                if !self.catalogue.package(id).is_some_and(|p| p.kind == kind) {
+                    return Err("Choose a model and a voice from the appropriate catalogue.".into());
+                }
+            }
+        }
+        locked(&self.profiles).save(draft)
+    }
+    pub fn activate(&self, id: &str) -> Result<ProfileSnapshot, String> {
+        locked(&self.profiles).activate(id)
+    }
+    pub fn avatar(&self, id: &str, data: Option<&[u8]>) -> Result<ProfileSnapshot, String> {
+        locked(&self.profiles).avatar(id, data)
+    }
+    pub fn models(&self) -> Vec<ModelView> {
+        self.catalogue
+            .packages()
+            .iter()
+            .map(|pkg| self.view(pkg))
+            .collect()
+    }
+    fn view(&self, pkg: &ModelPackage) -> ModelView {
+        let receipt = locked(&self.downloads)
+            .get(&pkg.id)
+            .map(|job| job.received);
+        let mut message = locked(&self.failures).get(&pkg.id).cloned();
+        let status = if receipt.is_some() {
+            "downloading"
+        } else {
+            match self.catalogue.status(&self.models_dir, &pkg.id) {
+                Ok(InstallStatus::Installed) => "installed",
+                Ok(InstallStatus::NotInstalled) if message.is_none() => "available",
+                _ => {
+                    if message.is_none() {
+                        message = Some("The installed pack is incomplete or inaccessible.".into());
+                    }
+                    "error"
+                }
+            }
+        };
+        ModelView {
+            id: pkg.id.clone(),
+            kind: kind_name(pkg.kind),
+            title: pkg.title.clone(),
+            license: pkg.license.clone(),
+            bytes: pkg.total_bytes(),
+            status,
+            received_bytes: receipt,
+            message,
+            routing_preset: pkg.routing_preset.clone(),
+            languages: pkg.languages.clone(),
+        }
+    }
+    fn publish(&self, window: &WebviewWindow, id: &str) {
+        if let Some(pkg) = self.catalogue.package(id) {
+            let _ = window.emit_to(
+                tauri::EventTarget::webview_window(super::MAIN_WINDOW),
+                "soulbot:model-update",
+                self.view(pkg),
+            );
+        }
+    }
+    pub fn start(self: &Arc<Self>, window: WebviewWindow, id: String) -> Result<(), String> {
+        if self.catalogue.package(&id).is_none() {
+            return Err("Choose a model from the Soulbot catalogue.".into());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut active = locked(&self.downloads);
+            if active.contains_key(&id) || matches!(self.catalogue.status(&self.models_dir, &id), Ok(InstallStatus::Installed)) {
+                return Ok(());
+            }
+            if active.len() >= 2 {
+                return Err("Wait for a download to finish or cancel one first.".into());
+            }
+            active.insert(id.clone(), Download {cancel: cancel.clone(), received: 0});
+        }
+        locked(&self.failures).remove(&id);
+        self.publish(&window, &id);
+        let library = self.clone();
+        let _worker = tauri::async_runtime::spawn_blocking(move || {
+            let mut last = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+            let result = library.catalogue.install(&library.models_dir, &id, &cancel, |progress| {
+                if let Some(job) = locked(&library.downloads).get_mut(&id) {
+                    job.received = progress.downloaded_bytes;
+                }
+                if last.elapsed() >= Duration::from_millis(160) {
+                    last = Instant::now();
+                    library.publish(&window, &id);
+                }
+            });
+            if result.is_err() && !cancel.load(Ordering::Acquire) {
+                locked(&library.failures).insert(id.clone(), "Download failed or could not be verified.".into());
+            }
+            locked(&library.downloads).remove(&id);
+            library.publish(&window, &id);
+        });
+        Ok(())
+    }
+    pub fn cancel(&self, id: &str) -> Result<(), String> {
+        if self.catalogue.package(id).is_none() {
+            return Err("Model is not in the catalogue.".into());
+        }
+        if let Some(job) = locked(&self.downloads).get(id) {
+            job.cancel.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    pub fn stop_downloads(&self) {
+        for job in locked(&self.downloads).values() {
+            job.cancel.store(true, Ordering::Release);
+        }
+    }
+    pub fn resolve(&self,id:&str,kind:ModelKind,cancel:&AtomicBool)->Result<InstalledModel,String>{
+        let package=self.catalogue.package(id).ok_or("The selected model is no longer in the catalogue.")?;
+        if package.kind!=kind{return Err("The selected model has the wrong type.".into());}
+        self.catalogue.resolve_cancellable(&self.models_dir,id,cancel).map_err(|_|format!("Install or repair {} from Models before starting Talk.", package.title))
+    }
+    pub fn installed_stt(&self,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
+        if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==ModelKind::Stt
+            &&matches!(self.catalogue.status(&self.models_dir,&p.id),Ok(InstallStatus::Installed))){
+            self.resolve(&pkg.id,ModelKind::Stt,cancel).map(Some)
+        }else{Ok(None)}
+    }
+}
