@@ -108,11 +108,11 @@ mod release {
                 Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
     }
 
-    /// Call from a trusted native action. Feed contents, URLs and signatures never
-    /// come from the webview. Hold the gate until Tauri launches the installer.
-    pub async fn check_and_apply<R: Runtime>(
-        app: &AppHandle<R>, gate: &UpdateGate,
-    ) -> Result<Outcome, &'static str> {
+    pub fn configured<R: Runtime>(app: &AppHandle<R>) -> bool {
+        !cfg!(debug_assertions) && release_settings(app).is_ok()
+    }
+
+    fn release_settings<R: Runtime>(app: &AppHandle<R>) -> Result<Url, &'static str> {
         let settings = app.config().plugins.0.get("updater").ok_or("Updater is not configured.")?;
         if settings.get("requireSignedVersion").and_then(|v| v.as_bool()) != Some(true)
             || settings.get("pubkey").and_then(|v| v.as_str()).is_none_or(|key| key.trim().is_empty())
@@ -122,13 +122,25 @@ mod release {
         {
             return Err("Updater requires keys, signed versions, and safe HTTPS configuration.");
         }
+        endpoint()
+    }
+
+    /// Call from a trusted native action. Feed contents, URLs and signatures never
+    /// come from the webview. Hold the gate until Tauri launches the installer.
+    pub async fn check_and_apply<R: Runtime>(
+        app: &AppHandle<R>, gate: &UpdateGate,
+    ) -> Result<Outcome, &'static str> {
+        if cfg!(debug_assertions) {
+            return Err("The updater is disabled in development builds.");
+        }
+        let release_endpoint = release_settings(app)?;
         let preparation = match gate.prepare() {
             Ok(lease) => lease,
             Err(Blocked::Updating | Blocked::Busy) => return Ok(Outcome::Deferred),
             Err(Blocked::Unavailable) => return Err("Updater state is unavailable."),
         };
         let updater = app.updater_builder()
-            .endpoints(vec![endpoint()?]).map_err(|_| "Invalid updater configuration.")?
+            .endpoints(vec![release_endpoint]).map_err(|_| "Invalid updater configuration.")?
             .timeout(Duration::from_secs(90))
             .configure_client(|client| client.https_only(true).redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if public_github(attempt.url()) && attempt.previous().len() < 5 {
@@ -157,7 +169,7 @@ mod release {
 }
 
 #[cfg(all(windows, feature = "release-updater"))]
-pub use release::{Outcome, check_and_apply};
+pub use release::{Outcome, check_and_apply, configured};
 
 #[cfg(test)]
 mod tests {

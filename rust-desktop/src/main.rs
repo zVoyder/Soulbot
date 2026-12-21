@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod update_service;
+use update_service::{ActivityLease, UpdateGate};
 mod archive;
 mod library;
 #[cfg(feature = "discord")]
@@ -34,6 +36,7 @@ const MAIN_WINDOW: &str = "main";
 const FRAME_LIMIT: usize = 44 + 12 * 16_000 * 2;
 
 struct Desktop {
+    update_gate: UpdateGate,
     coordinator: Arc<TalkCoordinator>,
     active_capture: Arc<AtomicU64>,
     next_capture: AtomicU64,
@@ -51,6 +54,7 @@ struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
 impl Desktop {
     fn new(library: Library, archive: DesktopArchive) -> Self {
         Self {
+            update_gate: UpdateGate::default(),
             coordinator: Arc::new(TalkCoordinator::new()),
             active_capture: Arc::new(AtomicU64::new(0)),
             next_capture: AtomicU64::new(1),
@@ -61,6 +65,10 @@ impl Desktop {
             #[cfg(feature = "discord")]
             discord: Arc::new(discord_service::DiscordService::default()),
         }
+    }
+
+    fn protect_activity(&self) -> Result<ActivityLease, String> {
+        self.update_gate.activity().map_err(|_| "Soulbot is installing an update. Try again after it restarts.".into())
     }
 
     fn runtime_slot(&self) -> MutexGuard<'_, Option<ActiveRuntime>> {
@@ -159,6 +167,7 @@ fn available_memory() -> u64 {
 fn available_memory() -> u64 { 0 }
 
 struct DesktopVoiceRuntime {
+    _activity: Arc<ActivityLease>,
     whisper: WhisperConfig,
     piper: PiperConfig,
     llama_path: PathBuf,
@@ -195,7 +204,7 @@ impl TalkRuntime for DesktopVoiceRuntime {
     }
 }
 
-fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:&AtomicBool) -> Result<ActiveRuntime, String> {
+fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:&AtomicBool, activity:Arc<ActivityLease>) -> Result<ActiveRuntime, String> {
     let whisper_executable = required_file("SOULBOT_WHISPER_BIN")?;
     let llama_executable = required_file("SOULBOT_LLAMA_BIN")?;
     let piper_executable = required_file("SOULBOT_PIPER_BIN")?;
@@ -238,6 +247,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
         None => (required_file("SOULBOT_PIPER_MODEL")?, configured_file("SOULBOT_PIPER_CONFIG", false)?),
     };
     let engine = DesktopVoiceRuntime {
+        _activity: activity,
         whisper: WhisperConfig {
             executable: whisper_executable, model: whisper_model,
             language: env::var("SOULBOT_WHISPER_LANGUAGE").ok().filter(|v| !v.is_empty()),
@@ -296,6 +306,7 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
 async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String) -> Result<u64, String> {
     require_main(&window)?;
     if !valid_request_id(&nonce){return Err("Invalid Talk start request.".into());}
+    let activity = Arc::new(desktop.protect_activity()?);
     let id = desktop.next_capture.fetch_add(1, Ordering::SeqCst);
     let cancel=Arc::new(AtomicBool::new(false));
     {
@@ -315,7 +326,7 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
             None
         }
     };
-    let result=tauri::async_runtime::spawn_blocking(move || configured_runtime(library, character, &cancel))
+    let result=tauri::async_runtime::spawn_blocking(move || configured_runtime(library, character, &cancel, activity))
         .await.map_err(|_|"The local engine check stopped.".to_string()).and_then(|value| value);
     let mut slot=desktop.runtime_slot();
     let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
@@ -454,6 +465,10 @@ async fn talk(
 }
 
 fn workspace(app: &AppHandle) -> tauri::Result<()> {
+    // Conservatively require a closed webview before self-replacing. This also covers
+    // renderer audio playback and unresolved native microphone permission prompts.
+    let workspace_activity = app.state::<Desktop>().protect_activity()
+        .map_err(|error| tauri::Error::Io(std::io::Error::other(error)))?;
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         window.show()?;
         window.unminimize()?;
@@ -494,12 +509,16 @@ fn workspace(app: &AppHandle) -> tauri::Result<()> {
         })
         .build()?;
     let teardown = app.clone();
+    let workspace_activity = Mutex::new(Some(workspace_activity));
     window.on_window_event(move |event| {
         if matches!(
             event,
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
         ) {
             teardown.state::<Desktop>().disarm(None);
+        }
+        if matches!(event, WindowEvent::Destroyed) {
+            workspace_activity.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     });
     Ok(())
@@ -524,6 +543,7 @@ fn characters(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<ProfileSna
 #[tauri::command]
 fn save_character(window:WebviewWindow,desktop:State<'_,Desktop>,draft:ProfileDraft)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
+    let _activity = desktop.protect_activity()?;
     let current=desktop.library.active().map(|p|p.id);
     let editing_active=current.is_some()&&current==draft.id;
     let snapshot=desktop.library.save(draft)?;
@@ -533,6 +553,7 @@ fn save_character(window:WebviewWindow,desktop:State<'_,Desktop>,draft:ProfileDr
 #[tauri::command]
 fn activate_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
+    let _activity = desktop.protect_activity()?;
     let current=desktop.library.active().map(|p|p.id);
     let snapshot=desktop.library.activate(&id)?;
     if current!=snapshot.active_id{stop_capture(window.app_handle());}
@@ -541,11 +562,13 @@ fn activate_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)-
 #[tauri::command]
 fn pick_avatar(window:WebviewWindow,desktop:State<'_,Desktop>,id:String,bytes:Vec<u8>)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
+    let _activity = desktop.protect_activity()?;
     desktop.library.avatar(&id,Some(&bytes))
 }
 #[tauri::command]
 fn remove_avatar(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
+    let _activity = desktop.protect_activity()?;
     desktop.library.avatar(&id,None)
 }
 #[tauri::command]
@@ -556,7 +579,7 @@ fn models(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Vec<ModelView>
 #[tauri::command]
 fn download_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<(),String>{
     require_main(&window)?;
-    desktop.library.start(window,id)
+    desktop.library.start(window,id,desktop.protect_activity()?)
 }
 #[tauri::command]
 fn cancel_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<(),String>{
@@ -573,6 +596,7 @@ fn archive_history(window:WebviewWindow,desktop:State<'_,Desktop>,query:Option<S
 #[tauri::command]
 fn archive_set_consent(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,enabled:bool)->Result<(),String>{
     require_main(&window)?;
+    let _activity = desktop.protect_activity()?;
     let persona=DesktopPersona::from_library(&desktop.library);
     persona.check(&persona_id)?;
     desktop.archive.set_consent(&persona,enabled)
@@ -580,6 +604,7 @@ fn archive_set_consent(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id
 #[tauri::command]
 fn archive_delete(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,id:String)->Result<bool,String>{
     require_main(&window)?;
+    let _activity = desktop.protect_activity()?;
     let persona=DesktopPersona::from_library(&desktop.library);
     persona.check(&persona_id)?;
     desktop.archive.delete(&persona,&id)
@@ -587,6 +612,7 @@ fn archive_delete(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:Stri
 #[tauri::command]
 fn archive_clear(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String)->Result<usize,String>{
     require_main(&window)?;
+    let _activity = desktop.protect_activity()?;
     let persona=DesktopPersona::from_library(&desktop.library);
     persona.check(&persona_id)?;
     desktop.archive.clear(&persona)
@@ -631,7 +657,8 @@ async fn discord_configure(window:WebviewWindow,desktop:State<'_,Desktop>)->Resu
     #[cfg(all(feature="discord",windows))]
     {
         let service=Arc::clone(&desktop.discord);
-        tauri::async_runtime::spawn_blocking(move||service.configure_native()).await
+        let activity = desktop.protect_activity()?;
+        tauri::async_runtime::spawn_blocking(move||{ let _activity = activity; service.configure_native() }).await
             .map_err(|_|"Could not open Windows Security.".to_owned())?.map_err(|e|discord_error(e).to_owned())
     }
     #[cfg(not(all(feature="discord",windows)))]
@@ -643,7 +670,8 @@ async fn discord_forget(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<
     #[cfg(all(feature="discord",windows))]
     {
         let service=Arc::clone(&desktop.discord);
-        tauri::async_runtime::spawn_blocking(move||service.forget_credential()).await
+        let activity = desktop.protect_activity()?;
+        tauri::async_runtime::spawn_blocking(move||{ let _activity = activity; service.forget_credential() }).await
             .map_err(|_|"Could not open Windows Credential Manager.".to_owned())?.map_err(|e|discord_error(e).to_owned())
     }
     #[cfg(not(all(feature="discord",windows)))]
@@ -674,13 +702,16 @@ async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Deskt
         let character_name=profile.as_ref().map(Profile::name_for_talk).unwrap_or_else(||"Soulbot".into());
         let library=Arc::clone(&desktop.library);
         let service=Arc::clone(&desktop.discord);
-        let engine=tauri::async_runtime::spawn_blocking(move||configured_runtime(library,profile,&AtomicBool::new(false))).await
+        let activity = Arc::new(desktop.protect_activity()?);
+        let runtime_activity = Arc::clone(&activity);
+        let engine=tauri::async_runtime::spawn_blocking(move||configured_runtime(library,profile,&AtomicBool::new(false),runtime_activity)).await
             .map_err(|_|"Could not prepare the local voice engines.".to_owned())??;
         service.start(
             discord_service::DiscordSettings{owner,guilds,rooms:rooms.into_iter().map(|(guild,channel)|discord_service::DiscordRoom{guild,channel}).collect()},
             engine.engine,
             soulbot_discord::turn_bridge::VoiceTurnConfig{character_name,soul:engine.soul.to_string()},
             Arc::new(DiscordEvents(app)),
+            activity,
         ).map_err(|err|discord_error(err).to_owned())
     }
     #[cfg(not(all(feature="discord",windows)))]
@@ -696,9 +727,26 @@ fn discord_stop(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<(),Strin
     Ok(())
 }
 
+#[cfg(all(windows, feature = "release-updater"))]
+async fn update_from_native(app: AppHandle) {
+    use update_service::Outcome;
+    let gate = app.state::<Desktop>().update_gate.clone();
+    let message = match update_service::check_and_apply(&app, &gate).await {
+        Ok(Outcome::Current) => "Soulbot is up to date.",
+        Ok(Outcome::Deferred) => "Update deferred. Close the workspace and stop active work, then try again.",
+        Ok(Outcome::InstallerLaunched) => "Installing a signed Soulbot update…",
+        Err(message) => message,
+    };
+    if let Some(tray) = app.tray_by_id("soulbot") {
+        let _ = tray.set_tooltip(Some(message));
+    }
+}
+
 fn main() {
-    let app = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![
+    let builder = tauri::Builder::default();
+    #[cfg(all(windows, feature = "release-updater"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder.invoke_handler(tauri::generate_handler![
             capture_begin,
             capture_cancel_pending,
             capture_end,
@@ -715,8 +763,18 @@ fn main() {
             let hide = MenuItem::with_id(app, "hide", "Close workspace", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop", "Stop listening", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Soulbot", true, None::<&str>)?;
+            #[cfg(all(windows, feature = "release-updater"))]
+            let menu = {
+                if update_service::configured(app.handle()) {
+                    let updates = MenuItem::with_id(app, "updates", "Check for updates", true, None::<&str>)?;
+                    Menu::with_items(app, &[&open, &hide, &stop, &updates, &quit])?
+                } else {
+                    Menu::with_items(app, &[&open, &hide, &stop, &quit])?
+                }
+            };
+            #[cfg(not(all(windows, feature = "release-updater")))]
             let menu = Menu::with_items(app, &[&open, &hide, &stop, &quit])?;
-            let mut tray = TrayIconBuilder::new()
+            let mut tray = TrayIconBuilder::with_id("soulbot")
                 .tooltip("Soulbot")
                 .show_menu_on_left_click(false)
                 .menu(&menu)
@@ -735,6 +793,8 @@ fn main() {
                         #[cfg(feature = "discord")]
                         app.state::<Desktop>().discord.stop();
                     }
+                    #[cfg(all(windows, feature = "release-updater"))]
+                    "updates" => { tauri::async_runtime::spawn(update_from_native(app.clone())); }
                     "quit" => {
                         stop_capture(app);
                         #[cfg(feature = "discord")]
@@ -761,6 +821,18 @@ fn main() {
             }
             tray.build(app)?;
             workspace(app.handle())?;
+            #[cfg(all(windows, feature = "release-updater"))]
+            if update_service::configured(app.handle()) {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    use std::time::Duration;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    loop {
+                        update_from_native(handle.clone()).await;
+                        tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                    }
+                });
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

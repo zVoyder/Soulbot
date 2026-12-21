@@ -1,27 +1,13 @@
 # Release updater integration candidate
 
-The native Rust updater in `src/update_service.rs` is intentionally **not wired into existing application files** until the Windows runtime and release workflows are coordinated. Preview/default builds have no updater dependency, feed, key, webview permission, or claimed automatic update.
+The native Rust updater is wired behind the **opt-in** Windows Cargo feature `release-updater`. Default builds have no updater dependency, feed, key, webview permission, or update menu. Even when the feature is present, debug or nonconfigured builds cannot poll for or install updates.
 
 ## Release-only changes
 
-1. Declare optional dependencies/features in the desktop manifest (verified against Tauri's public Rust API for the pinned updater):
-   ```toml
-   [features]
-   release-updater = ["dep:reqwest", "dep:tauri-plugin-updater"]
-
-   [target.'cfg(windows)'.dependencies]
-   reqwest = { version = "0.13", default-features = false, optional = true }
-   tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["native-tls"], optional = true }
-   ```
-   Use Tauri CLI 2.12 or newer so the official bundler includes the version in the signed comment.
-2. Keep Cargo's default features unchanged. Import `mod update_service`. On Windows release builds, register the official `tauri_plugin_updater::Builder::new().build()` with the native builder. Do **not** add updater permissions to the webview capability: only native code should check/download/install. Do not expose a caller-controlled URL, key, signature, shell command or path.
-3. Manage a single shared `UpdateGate`. Acquire and retain the activity lease across each running instance of:
-   - desktop capture **starting** → Talk active → late local worker unwound,
-   - optional Discord service **connecting** → online → transport and tasks stopped,
-   - model installation **staging** → committed/cancelled and cleaned,
-   - any other long native write that cannot be interrupted.
-   Acquire each lease before allocating or starting the protected operation; retain it across any asynchronous handoffs. Release when the operation truly ends. A check of a boolean or of the tray label instead does not close the race. For profile/history mutations, hold the gate through each write as well.
-4. Trigger `check_and_apply(app.handle(), &gate)` through the trusted native tray update action or a native startup/idle timer. Use a single non-blocking task; report current/deferred/error states without releasing user activity. Do not spin on deferred or network failure. The code only launches the installer after it obtains the exclusive install lease. On Windows the plugin exits the app after launching the updater installer.
+1. Build on Windows with Rust 1.94 or newer and Tauri CLI 2.12 or newer so the official bundler includes the version in the signed comment. Keep Cargo's default features unchanged. The signed release may explicitly turn on `release-updater`, with optional `discord` kept independent.
+2. Keep the updater native-only. Do not add updater permissions to the webview capability or expose caller-controlled URLs, keys, signatures, executables, or file paths.
+3. The open workspace (including any pending browser microphone prompt), desktop capture and pending engine workers, Discord service and detached engine workers, model downloads, native credential dialogs, and profile/history mutations already share an activity gate. Any future operation that cannot survive a restart must hold an activity lease as well.
+4. A configured signed build checks automatically 30 seconds after launch and every six hours thereafter. The native tray also offers "Check for updates"; it is absent in unsigned or debug builds. The workspace must be closed to the tray and other work must be idle. If deferred, close the workspace, stop active work, and use the tray action again or wait for the next automatic check. Windows exits the app only after the updater launches the installer.
 5. The release builder must supply the **confirmed, public release owner/repo slug** in compile-time `SOULBOT_RELEASE_REPOSITORY`. Never insert a sample/default owner's repo. Set `bundle.createUpdaterArtifacts = true` only in the signed release config. Supply the actual release Tauri **public** key to `plugins.updater.pubkey`, set `plugins.updater.requireSignedVersion = true`, leave `allowDowngrades` and every dangerous TLS option off, and use `plugins.updater.windows.installMode = "passive"`. The backend constructs the public GitHub Releases URL from the slug; no runtime feed override. Private signing material goes only in the authorized CI secret store (not in code, logs, setup UI, or chat). Tauri package signatures and Windows Authenticode are distinct.
 6. Generate `latest.json` with official tooling, publishing it alongside the matching stable NSIS asset and signature only after all assets are ready. Validate correct artifacts, public URLs and asserted signed versions before making latest. Staging and prerelease must use an isolated authorized feed before enabling stable. The official download API buffers the installer; keep release payload size controlled in CI and keep large engines/models in separate packages.
 

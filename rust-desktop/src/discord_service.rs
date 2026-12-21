@@ -1,4 +1,5 @@
 //! Optional native Discord lifecycle. Credentials never cross the renderer boundary.
+use crate::update_service::ActivityLease;
 use serde::{Deserialize, Serialize};
 use soulbot_core::{ChatMessage, TalkRuntime, discord::{Ask, Channel}};
 use soulbot_discord::{
@@ -89,7 +90,7 @@ impl DiscordService {
         native::remove()
     }
     pub fn start(&self, settings: DiscordSettings, runtime: Arc<dyn TalkRuntime>,
-        character: VoiceTurnConfig, events: Arc<dyn VoiceTurnEvents>) -> Result<(),DiscordFailure>
+        character: VoiceTurnConfig, events: Arc<dyn VoiceTurnEvents>, activity: Arc<ActivityLease>) -> Result<(),DiscordFailure>
     {
         let approved=settings.validated().ok_or(DiscordFailure::InvalidSettings)?;
         if character.character_name.trim().is_empty() { return Err(DiscordFailure::InvalidSettings); }
@@ -101,6 +102,7 @@ impl DiscordService {
         state.stop=Some(stop);
         let store=Arc::clone(&self.state);
         executor.spawn(async move {
+            let _activity = activity;
             let result=run(approved,runtime,character,events,listen,&store).await;
             if let Ok(mut state)=store.lock(){
                 let stopping=state.status.phase==DiscordPhase::Stopping;

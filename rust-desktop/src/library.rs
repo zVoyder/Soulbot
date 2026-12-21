@@ -1,3 +1,4 @@
+use crate::update_service::ActivityLease;
 use serde::Serialize;
 use soulbot_core::{
     catalogue::{InstallStatus, InstalledModel, ModelCatalogue, ModelKind, ModelPackage},
@@ -129,7 +130,7 @@ impl Library {
             );
         }
     }
-    pub fn start(self: &Arc<Self>, window: WebviewWindow, id: String) -> Result<(), String> {
+    pub fn start(self: &Arc<Self>, window: WebviewWindow, id: String, activity: ActivityLease) -> Result<(), String> {
         if self.catalogue.package(&id).is_none() {
             return Err("Choose a model from the Soulbot catalogue.".into());
         }
@@ -148,6 +149,7 @@ impl Library {
         self.publish(&window, &id);
         let library = self.clone();
         let _worker = tauri::async_runtime::spawn_blocking(move || {
+            let _activity = activity;
             let mut last = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
             let result = library.catalogue.install(&library.models_dir, &id, &cancel, |progress| {
                 if let Some(job) = locked(&library.downloads).get_mut(&id) {

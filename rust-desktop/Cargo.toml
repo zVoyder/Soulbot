@@ -11,6 +11,8 @@ tauri-build = { version = "2", features = [] }
 [features]
 discord = ["dep:soulbot-discord", "dep:tokio", "dep:zeroize", "dep:async-trait", "dep:windows-sys"]
 
+release-updater = ["dep:reqwest", "dep:tauri-plugin-updater", "dep:tokio"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 soulbot-core = { path = "../rust-core", features = ["native-http", "profiles", "catalogue", "archive"] }
@@ -24,3 +26,5 @@ async-trait = { version = "0.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials"], optional = true }
+reqwest = { version = "0.13", default-features = false, optional = true }
+tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["native-tls"], optional = true }
