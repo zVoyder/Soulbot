@@ -335,6 +335,92 @@ impl TalkRuntime for LocalVoiceRuntime {
     }
 }
 
+/// A catalogue entry already restricted to an installed, local model.
+pub struct RoutingCandidate {
+    pub id: String,
+    pub tier: crate::routing::Tier,
+    pub minimum_available_bytes: u64,
+}
+
+pub struct LlamaRouter {
+    active: Mutex<Option<(String, LlamaRuntime)>>,
+}
+
+impl Default for LlamaRouter {
+    fn default() -> Self {
+        Self { active: Mutex::new(None) }
+    }
+}
+
+impl LlamaRouter {
+    pub fn reply(
+        &self,
+        requested: crate::routing::Tier,
+        candidates: &[RoutingCandidate],
+        available_bytes: impl Fn() -> u64,
+        resolve: impl Fn(&str, &AtomicBool) -> Result<LlamaConfig, String>,
+        messages: &[ChatMessage],
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        use crate::routing::{Decision, Model, Tier, route};
+        let stopped = || check_cancel(cancel).map_err(|error| error.to_string());
+        let mut active = loop {
+            stopped()?;
+            match self.active.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::WouldBlock) => thread::sleep(POLL_INTERVAL),
+                Err(TryLockError::Poisoned(_)) => return Err("Local routing must be restarted.".into()),
+            }
+        };
+        let mut failed = Vec::new();
+        let mut last_error = None;
+        loop {
+            let memory = available_bytes();
+            stopped()?;
+            let models = candidates.iter().map(|candidate| Model {
+                id: &candidate.id,
+                tier: candidate.tier,
+                installed: !failed.contains(&candidate.id.as_str()),
+                fits_budget: active.as_ref().is_some_and(|(id, _)| id == &candidate.id)
+                    || candidate.minimum_available_bytes <= memory,
+            }).collect::<Vec<_>>();
+            let Decision::Model { id, tier, .. } = route(requested, &models) else {
+                return Err(last_error.unwrap_or_else(||
+                    "No installed local model fits this turn and the available RAM. Check Models for a compatible Fast or Light pack.".into()
+                ));
+            };
+            let candidate = candidates.iter().find(|candidate| candidate.id == id).expect("known model");
+            let result = (|| {
+                if active.as_ref().is_none_or(|(current, _)| current != id) {
+                    // Never start two local model workers at once. Release the old address space first.
+                    active.take();
+                    if candidate.minimum_available_bytes > available_bytes() {
+                        return Err("Not enough available RAM for this model.".into());
+                    }
+                    let mut config = resolve(id, cancel)?;
+                    stopped()?;
+                    config.thinking = tier == Tier::Deep;
+                    let model = LlamaRuntime::new(config).map_err(|error| error.to_string())?;
+                    *active = Some((id.into(), model));
+                }
+                active.as_ref().expect("local model selected").1.reply(messages, cancel)
+                    .map_err(|error| error.to_string())
+            })();
+            stopped()?;
+            match result {
+                Ok(text) => return Ok(text),
+                Err(error) => {
+                    last_error = Some(error);
+                    // A broken pack or local engine response does not trigger a cloud call,
+                    // download or promotion to Deep. The next eligible candidate is local.
+                    active.take();
+                    failed.push(id);
+                }
+            }
+        }
+    }
+}
+
 pub struct LlamaRuntime {
     config:LlamaConfig,
     client:Client,
@@ -417,7 +503,8 @@ impl LlamaRuntime {
         if server.is_none(){*server=Some(self.start(cancel)?);}
         let live=server.as_ref().expect("llama server started");
         let messages:Vec<_>=messages.iter().map(|m|json!({"role":m.role,"content":m.content})).collect();
-        let body=json!({"model":self.config.model_id,"messages":messages,"stream":false,"max_tokens":512,
+        let output_budget = if self.config.thinking { 1536 } else { 512 };
+        let body=json!({"model":self.config.model_id,"messages":messages,"stream":false,"max_tokens":output_budget,
             "chat_template_kwargs":{"enable_thinking":self.config.thinking}});
         let endpoint=live.endpoint.clone();
         let api_key=live.api_key.clone();
@@ -465,5 +552,5 @@ fn bounded_json(response:Response)->Result<Value,EngineError>{
 
 }
 #[cfg(feature = "native-http")]
-pub use native_http::{LlamaConfig, LlamaRuntime, LocalVoiceRuntime};
+pub use native_http::{LlamaConfig, LlamaRouter, LlamaRuntime, LocalVoiceRuntime, RoutingCandidate};
 

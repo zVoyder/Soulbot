@@ -185,6 +185,13 @@ impl Library {
         if package.kind!=kind{return Err("The selected model has the wrong type.".into());}
         self.catalogue.resolve_cancellable(&self.models_dir,id,cancel).map_err(|_|format!("Install or repair {} from Models before starting Talk.", package.title))
     }
+    pub fn installed_llms(&self) -> impl Iterator<Item = &ModelPackage> {
+        self.catalogue.packages().iter().filter(|package| {
+            package.kind == ModelKind::Llm
+                && matches!(self.catalogue.status(&self.models_dir, &package.id), Ok(InstallStatus::Installed))
+        })
+    }
+
     pub fn installed_stt(&self,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
         if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==ModelKind::Stt
             &&matches!(self.catalogue.status(&self.models_dir,&p.id),Ok(InstallStatus::Installed))){

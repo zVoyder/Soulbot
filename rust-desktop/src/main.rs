@@ -11,7 +11,7 @@ use soulbot_core::{
     ChatMessage, TalkCoordinator, TalkRuntime,
     catalogue::ModelKind,
     profiles::{Profile, ProfileDraft, ProfileSnapshot},
-    engines::{LlamaConfig, LocalVoiceRuntime, PiperConfig, WhisperConfig},
+    engines::{LlamaConfig, LlamaRouter, PiperConfig, RoutingCandidate, WhisperConfig},
 };
 use std::{
     env,
@@ -41,7 +41,7 @@ struct Desktop {
     archive: Arc<DesktopArchive>,
 }
 
-struct ActiveRuntime { engine: Arc<LocalVoiceRuntime>, soul: Arc<str>, archive_ticket: Option<ArchiveTicket> }
+struct ActiveRuntime { engine: Arc<DesktopVoiceRuntime>, soul: Arc<str>, archive_ticket: Option<ArchiveTicket> }
 struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
 
 impl Desktop {
@@ -112,7 +112,84 @@ fn required_file(key: &str) -> Result<PathBuf, String> {
     configured_file(key, true)?.ok_or_else(|| format!("{key} is missing."))
 }
 
-fn configured_runtime(library: &Library, character: Option<Profile>, cancel:&AtomicBool) -> Result<ActiveRuntime, String> {
+const LEGACY_MODEL: &str = "soulbot-local";
+const GIB: u64 = 1024 * 1024 * 1024;
+use soulbot_core::routing::{Mode, Tier, requested_tier};
+
+#[cfg(windows)]
+fn available_memory() -> u64 {
+    #[repr(C)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total_phys: u64,
+        available_phys: u64,
+        remaining: [u64; 5],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status = MemoryStatus {
+        length: size_of::<MemoryStatus>() as u32,
+        load: 0,
+        total_phys: 0,
+        available_phys: 0,
+        remaining: [0; 5],
+    };
+    // Writable repr(C) MEMORYSTATUSEX including the required dwLength.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 { status.available_phys } else { 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn available_memory() -> u64 {
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|contents|
+        contents.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?
+            .split_whitespace().next()?.parse::<u64>().ok()
+    ).unwrap_or(0).saturating_mul(1024)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn available_memory() -> u64 { 0 }
+
+struct DesktopVoiceRuntime {
+    whisper: WhisperConfig,
+    piper: PiperConfig,
+    llama_path: PathBuf,
+    legacy_model: Option<PathBuf>,
+    candidates: Vec<RoutingCandidate>,
+    library: Arc<Library>,
+    router: LlamaRouter,
+}
+
+impl TalkRuntime for DesktopVoiceRuntime {
+    fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, String> {
+        self.whisper.transcribe(wav, cancel).map_err(|error| error.to_string())
+    }
+
+    fn reply(&self, messages: &[ChatMessage], cancel: &AtomicBool) -> Result<String, String> {
+        let prompt = messages.iter().rev().find(|msg| msg.role == "user")
+            .ok_or("Talk could not find the current user turn.")?;
+        let tier = requested_tier(&prompt.content, Mode::Auto, false);
+        self.router.reply(tier, &self.candidates, available_memory, |id, cancel| {
+            let model = if id == LEGACY_MODEL {
+                self.legacy_model.clone().ok_or("Missing manually configured local model.")?
+            } else {
+                self.library.resolve(id, ModelKind::Llm, cancel)?.primary_model
+            };
+            Ok(LlamaConfig {
+                executable: self.llama_path.clone(), model, model_id: id.into(),
+                context_size: Some(4096), thinking: false,
+            })
+        }, messages, cancel)
+    }
+
+    fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+        self.piper.synthesize(text, cancel).map_err(|error| error.to_string())
+    }
+}
+
+fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:&AtomicBool) -> Result<ActiveRuntime, String> {
     let whisper_executable = required_file("SOULBOT_WHISPER_BIN")?;
     let llama_executable = required_file("SOULBOT_LLAMA_BIN")?;
     let piper_executable = required_file("SOULBOT_PIPER_BIN")?;
@@ -120,10 +197,33 @@ fn configured_runtime(library: &Library, character: Option<Profile>, cancel:&Ato
         Some(path) => path,
         None => library.installed_stt(cancel)?.ok_or("Download a transcription model in Models before starting Talk.")?.primary_model,
     };
-    let llama_model = match character.as_ref().and_then(|p| p.model_id.as_deref()) {
-        Some(id) => library.resolve(id, ModelKind::Llm, cancel)?.primary_model,
-        None => required_file("SOULBOT_LLAMA_MODEL")?,
-    };
+    let preferred = character.as_ref().and_then(|p| p.model_id.as_deref());
+    let mut packs = library.installed_llms().collect::<Vec<_>>();
+    packs.sort_by_key(|pack| (
+        preferred != Some(pack.id.as_str()),
+        match pack.routing_preset.as_deref() { Some("fast") => 0, Some("light") => 2, _ => 1 },
+    ));
+    let mut candidates = packs.into_iter().map(|pack| {
+        let bytes = pack.total_bytes();
+        RoutingCandidate {
+            id: pack.id.clone(),
+            tier: if pack.routing_preset.as_deref() == Some("deep") { Tier::Deep } else { Tier::Fast },
+            // Conservative CPU estimate for 4K context, temporary buffers and OS headroom.
+            minimum_available_bytes: bytes.saturating_add(bytes / 2).saturating_add(GIB),
+        }
+    }).collect::<Vec<_>>();
+    let legacy_model = configured_file("SOULBOT_LLAMA_MODEL", false)?;
+    if let Some(path) = &legacy_model {
+        let bytes = std::fs::metadata(path).map_err(|_| "Cannot read the configured GGUF model.")?.len();
+        candidates.push(RoutingCandidate {
+            id: LEGACY_MODEL.into(), tier: Tier::Fast,
+            minimum_available_bytes: bytes.saturating_add(bytes / 2).saturating_add(GIB),
+        });
+    }
+    let memory = available_memory();
+    if !candidates.iter().any(|candidate| candidate.minimum_available_bytes <= memory) {
+        return Err("Install a local model that fits the currently available RAM in Models before starting Talk.".into());
+    }
     let (piper_model, piper_config) = match character.as_ref().and_then(|p| p.voice_id.as_deref()) {
         Some(id) => {
             let voice=library.resolve(id, ModelKind::Tts, cancel)?;
@@ -131,15 +231,14 @@ fn configured_runtime(library: &Library, character: Option<Profile>, cancel:&Ato
         },
         None => (required_file("SOULBOT_PIPER_MODEL")?, configured_file("SOULBOT_PIPER_CONFIG", false)?),
     };
-    let engine = LocalVoiceRuntime::new(
-        WhisperConfig {
-            executable: whisper_executable,
-            model: whisper_model,
+    let engine = DesktopVoiceRuntime {
+        whisper: WhisperConfig {
+            executable: whisper_executable, model: whisper_model,
             language: env::var("SOULBOT_WHISPER_LANGUAGE").ok().filter(|v| !v.is_empty()),
         },
-        LlamaConfig { executable: llama_executable, model: llama_model, model_id: "soulbot-local".into(), context_size: Some(4096), thinking: false },
-        PiperConfig { executable: piper_executable, model: piper_model, config: piper_config },
-    ).map_err(|error| error.to_string())?;
+        piper: PiperConfig { executable: piper_executable, model: piper_model, config: piper_config },
+        llama_path: llama_executable, legacy_model, candidates, library, router: LlamaRouter::default(),
+    };
     let soul = match character {
         Some(character) => format!("You are {}. Answer in the speaker’s language. Character guidance: {}", character.name_for_talk(), character.soul),
         None => env::var("SOULBOT_SOUL").ok().filter(|value| !value.trim().is_empty())
@@ -149,7 +248,7 @@ fn configured_runtime(library: &Library, character: Option<Profile>, cancel:&Ato
 }
 
 struct CaptureRuntime<'a> {
-    runtime: &'a LocalVoiceRuntime,
+    runtime: &'a DesktopVoiceRuntime,
     capture: &'a AtomicU64,
     id: u64,
 }
@@ -210,7 +309,7 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
             None
         }
     };
-    let result=tauri::async_runtime::spawn_blocking(move || configured_runtime(&library, character, &cancel))
+    let result=tauri::async_runtime::spawn_blocking(move || configured_runtime(library, character, &cancel))
         .await.map_err(|_|"The local engine check stopped.".to_string()).and_then(|value| value);
     let mut slot=desktop.runtime_slot();
     let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());

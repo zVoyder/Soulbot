@@ -28,7 +28,16 @@ pub fn requested_tier(query: &str, mode: Mode, needs_multi_step: bool) -> Tier {
         return Tier::Fast;
     }
     let deep = ["think carefully", "think this through", "step by step", "analyze in detail", "analyse in detail", "analizza nel dettaglio", "passo per passo", "ragiona a fondo", "confronta nel dettaglio"];
-    if needs_multi_step || deep.iter().any(|phrase| direct.contains(phrase)){Tier::Deep}else{Tier::Fast}
+    let compare = ["compare ", "confronta ", "valuta ", "evaluate ", "analizza ", "analyse ", "analyze "];
+    let multiple_clauses = [" and then ", " poi ", " e poi ", " prima ", " trade-offs", " pro e contro", " pros and cons"];
+    let likely_multi_step = direct.split_whitespace().count() >= 8
+        && compare.iter().any(|prefix| direct.starts_with(prefix))
+        && multiple_clauses.iter().any(|part| direct.contains(part));
+    if needs_multi_step || likely_multi_step || deep.iter().any(|phrase| direct.contains(phrase)) {
+        Tier::Deep
+    } else {
+        Tier::Fast
+    }
 }
 pub fn route<'a>(requested:Tier, models:&[Model<'a>])->Decision<'a>{
     let find=|tier|models.iter().find(|m|m.tier==tier&&m.installed&&m.fits_budget);
@@ -47,6 +56,8 @@ mod tests{
         assert_eq!(requested_tier("Confronta nel dettaglio tre modelli",Mode::Auto,false),Tier::Deep);
         assert_eq!(requested_tier("In breve, passa in rassegna",Mode::Auto,true),Tier::Fast);
         assert_eq!(requested_tier("Quick answer",Mode::Deep,false),Tier::Deep);
+        assert_eq!(requested_tier("Valuta le due opzioni e poi proponi una soluzione migliore",Mode::Auto,false),Tier::Deep);
+        assert_eq!(requested_tier("Confronta Roma e Milano",Mode::Auto,false),Tier::Fast);
     }
     #[test]
     fn never_downloads_or_escalates_to_answer_a_quick_turn(){

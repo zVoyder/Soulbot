@@ -135,3 +135,63 @@ http.server.HTTPServer(('127.0.0.1', int(arg('--port'))), Handler).serve_forever
  assert_ne!(first,reply("restart").unwrap());
 }
 
+
+#[cfg(feature="native-http")]
+#[test]
+fn desktop_router_uses_local_fast_deep_and_fallback_engines_with_same_messages() {
+    use soulbot_core::ChatMessage;
+    use soulbot_core::engines::{LlamaConfig, LlamaRouter, RoutingCandidate};
+    use soulbot_core::routing::{Mode, Tier, requested_tier};
+    use std::cell::RefCell;
+    let f = Fixture::new();
+    let model = f.write("local.gguf", b"fixture");
+    let executable = f.executable("router-llama", r#"#!/usr/bin/env python3
+import http.server, json, os, sys
+args=sys.argv[1:]
+def arg(name): return args[args.index(name)+1]
+alias=arg('--alias')
+class Handler(http.server.BaseHTTPRequestHandler):
+ def output(self,status,value):
+  data=json.dumps(value).encode()
+  self.send_response(status);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+ def do_GET(self):
+  self.output(200,{'data':[{'id':alias}]})
+ def do_POST(self):
+  body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  assert body['messages'][0] == {'role':'system','content':'Soul of Teren'}
+  assert body['messages'][1] == {'role':'assistant','content':'Prior session reply'}
+  assert body['chat_template_kwargs']['enable_thinking'] == (alias in ('deep','broken'))
+  assert body['max_tokens'] == (1536 if alias in ('deep','broken') else 512)
+  if alias == 'broken': return self.output(503,{})
+  self.output(200,{'choices':[{'message':{'content':f'{alias}:{os.getpid()}'}}]})
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
+"#);
+    let cancel = AtomicBool::new(false);
+    let router = LlamaRouter::default();
+    let candidate = |id:&str, tier, minimum_available_bytes| RoutingCandidate { id:id.into(), tier, minimum_available_bytes };
+    let pool = [candidate("deep",Tier::Deep,200),candidate("fast",Tier::Fast,100)];
+    let resolutions = RefCell::new(Vec::new());
+    let ask = |text:&str, candidates:&[RoutingCandidate], memory:u64| {
+        let messages = [
+            ChatMessage{role:"system",content:"Soul of Teren".into()},
+            ChatMessage{role:"assistant",content:"Prior session reply".into()},
+            ChatMessage{role:"user",content:text.into()},
+        ];
+        router.reply(requested_tier(text,Mode::Auto,false),candidates,||memory,|id,_|{
+            resolutions.borrow_mut().push(id.to_string());
+            Ok(LlamaConfig{executable:executable.clone(),model:model.clone(),model_id:id.into(),context_size:None,thinking:false})
+        },&messages,&cancel)
+    };
+    let fast = ask("Ciao!",&pool,250).unwrap();
+    assert!(fast.starts_with("fast:"));
+    assert_eq!(fast, ask("Come va?",&pool,250).unwrap());
+    assert!(ask("Ragiona a fondo", &pool,250).unwrap().starts_with("deep:"));
+    let broken = [candidate("broken",Tier::Deep,200),candidate("fast",Tier::Fast,100)];
+    assert!(ask("Ragiona a fondo", &broken,250).unwrap().starts_with("fast:"));
+    assert!(ask("Ragiona a fondo", &pool,150).unwrap().starts_with("fast:"));
+    assert_eq!(&*resolutions.borrow(),&["fast","deep","broken","fast"]);
+    assert!(ask("Ciao!",&pool[..1],250).is_err());
+    cancel.store(true,Ordering::Release);
+    assert!(ask("Ragiona a fondo",&pool,250).is_err());
+    assert_eq!(resolutions.borrow().len(),4);
+}
