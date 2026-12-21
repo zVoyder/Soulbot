@@ -8,6 +8,7 @@ import {
   type AudioReceiveStream, type VoiceConnection,
 } from '@discordjs/voice';
 import type { Readable } from 'node:stream';
+import {postToDiscord, type PostRequest, type TextDestination} from './discord-actions.ts';
 
 type Config = { token: string; ownerId: string; guildId: string; channels: Set<string> };
 export type PilotSpeaker = Readonly<{ id: string; displayName: string; guildId: string; channelId: string }>;
@@ -210,6 +211,39 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
   }
 
   return {
+    // Call only for an explicitly addressed post request, never ambient speech.
+    async postFromVoice(speaker: PilotSpeaker, request: PostRequest) {
+      const session = live;
+      if (closed || !session || speaker.id !== config.ownerId || !isPresent(speaker)) return {kind:'denied'} as const;
+      const guild = session.guild;
+      const owner = await guild.members.fetch(config.ownerId);
+      const bot = guild.members.me;
+      if (!bot || live !== session || !isPresent(speaker)) return {kind:'denied'} as const;
+      const writable=(channel: NonNullable<ReturnType<typeof guild.channels.cache.get>>) => {
+        if(channel.isThread()&&(channel.type===ChannelType.PrivateThread||channel.archived||channel.locked)) return false;
+        const permission=channel.isThread()?PermissionFlagsBits.SendMessagesInThreads:PermissionFlagsBits.SendMessages;
+        return [owner,bot].every(member=>channel.permissionsFor(member)?.has([PermissionFlagsBits.ViewChannel,permission]));
+      };
+      return postToDiscord(config.ownerId,new Set([config.guildId]),{actorId:speaker.id,guildId:guild.id},request, async ()=>{
+        await guild.channels.fetch();
+        const channels:TextDestination[]=[];
+        for (const channel of guild.channels.cache.values()) {
+          const kind = channel.type===ChannelType.GuildText ? 'text'
+            : channel.type===ChannelType.GuildAnnouncement ? 'announcement'
+            : channel.type===ChannelType.PublicThread || channel.type===ChannelType.AnnouncementThread ? 'thread' : 'unavailable';
+          if(kind==='unavailable') continue;
+          const readable=[owner,bot].every(member=>channel.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel));
+          channels.push({guildId:guild.id,id:channel.id,name:channel.name,kind,readable,writable:writable(channel)});
+        }
+        return channels;
+      },async(channelId,message)=>{
+        const channel=await guild.channels.fetch(channelId,{force:true});
+        if(closed||live!==session||!isPresent(speaker)||!channel?.isSendable()||!writable(channel)) {
+          throw new Error('Channel or permission changed before the message could be sent.');
+        }
+        return channel.send(message);
+      });
+    },
     playOpus(packets: Readable) {
       if (closed || live?.connection.state.status !== VoiceConnectionStatus.Ready) { packets.destroy(); return false; }
       player.play(createAudioResource(packets, { inputType: StreamType.Opus }));
