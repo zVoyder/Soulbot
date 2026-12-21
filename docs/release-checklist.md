@@ -13,7 +13,7 @@ Do not publish an incomplete placeholder as Soulbot's first release. The request
 ## Packaging and updates
 
 - Build the Windows installer on a Windows runner. Do a clean install and uninstall and test file/credential handling. No API credentials, personal memory, model weights, or developer files in the installer or distribution repository.
-- Prefer the established [Electron NSIS updater](https://www.electron.build/docs/features/auto-update/). Use HTTPS, signed update metadata and signed Windows artifacts with publisher verification. Keep private signing keys in protected build secrets, not the repo or installer. Do not waive signing or offer a bypass. No paid certificates or services without the owner's authorization.
+- Prefer the established [Tauri 2 updater](https://v2.tauri.app/plugin/updater/) with the static GitHub distribution feed. Use HTTPS and signature verification with a pinned updater public key. Keep Windows Authenticode signing/publisher checks separate from the updater signature. Keep private signing keys in protected build secrets, not the repo or installer. Do not waive signing or offer a bypass. No paid certificates or services without the owner's authorization.
 - Update within the same channel, reject corrupted or unexpected packages, and never install while the microphone or a Discord session is active. Notify that a verified update is ready and install on exit/when idle, with an explicit restart option. Test N -> N+1, an offline check, a failed download, integrity rejection and no update during a conversation.
 
 ## GitHub distribution and Pages

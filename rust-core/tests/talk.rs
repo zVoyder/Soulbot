@@ -1,0 +1,64 @@
+use soulbot_core::{ChatMessage,TalkCoordinator,TalkError,TalkRuntime,TalkStage,validate_wave};
+use std::sync::{Barrier, Mutex, atomic::{AtomicBool,Ordering}};
+
+fn wave()->Vec<u8>{
+    let mut out=Vec::new();out.extend(b"RIFF");out.extend(38u32.to_le_bytes());out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(1u16.to_le_bytes());
+    out.extend(16_000u32.to_le_bytes());out.extend(32_000u32.to_le_bytes());out.extend(2u16.to_le_bytes());
+    out.extend(16u16.to_le_bytes());out.extend(b"data");out.extend(2u32.to_le_bytes());out.extend([0,0]);out
+}
+#[derive(Default)]
+struct LocalFixture(Mutex<Vec<ChatMessage>>);
+impl TalkRuntime for LocalFixture {
+    fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok("Ciao Mario".into())}
+    fn reply(&self,prompt:&[ChatMessage],_:&AtomicBool)->Result<String,String>{
+        *self.0.lock().unwrap()=prompt.to_vec();Ok("Ciao".into())
+    }
+    fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{Ok(wave())}
+}
+
+#[test]
+fn rejects_malformed_audio_and_accepts_real_pcm_shape(){
+    assert_eq!(validate_wave(&wave()).unwrap().frames,1);
+    let mut malformed=wave();malformed[34]=8;
+    assert_eq!(validate_wave(&malformed),Err(TalkError::InvalidAudio));
+    let mut truncated=wave();truncated.pop();
+    assert_eq!(validate_wave(&truncated),Err(TalkError::InvalidAudio));
+}
+
+#[test]
+fn talks_through_local_stages_and_uses_the_chosen_soul(){
+    let c=TalkCoordinator::new();
+    let runtime=LocalFixture::default();let stages=Mutex::new(Vec::new());
+    let result=c.talk(&runtime,"first",&wave(),"You are Mario.",|stage,_|stages.lock().unwrap().push(stage)).unwrap();
+    assert_eq!(result.transcript,"Ciao Mario");assert_eq!(result.reply,"Ciao");assert_eq!(result.wav,wave());
+    assert_eq!(*stages.lock().unwrap(),vec![TalkStage::Transcribing,TalkStage::Thinking,TalkStage::Speaking]);
+    assert_eq!(runtime.0.lock().unwrap()[0].content,"You are Mario.");
+    c.talk(&runtime,"second",&wave(),"You are Mario.",|_,_|{}).unwrap();
+    assert_eq!(runtime.0.lock().unwrap().len(),4);
+    c.stop();
+    c.talk(&runtime,"third",&wave(),"You are Paula.",|_,_|{}).unwrap();
+    assert_eq!(runtime.0.lock().unwrap().len(),2);
+}
+
+#[test]
+fn late_result_cannot_escape_after_interruption(){
+    struct Blocking { entered:Barrier, release:Barrier }
+    impl TalkRuntime for Blocking {
+        fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok("First".into())}
+        fn reply(&self,_:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
+            self.entered.wait(); self.release.wait();
+            assert!(cancel.load(Ordering::Acquire)); Ok("Late".into())
+        }
+        fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{panic!("cancelled answer spoke")}
+    }
+    let c=TalkCoordinator::new();let blocked=Blocking{entered:Barrier::new(2),release:Barrier::new(2)};
+    std::thread::scope(|s|{
+        let first=s.spawn(||c.talk(&blocked,"first",&wave(),"",|_,_|{}));
+        blocked.entered.wait();
+        c.interrupt("first");
+        assert_eq!(c.talk(&LocalFixture::default(),"second",&wave(),"",|_,_|{}).unwrap().reply,"Ciao");
+        blocked.release.wait();
+        assert_eq!(first.join().unwrap(),Err(TalkError::Cancelled));
+    });
+}

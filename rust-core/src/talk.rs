@@ -1,0 +1,129 @@
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, Ordering}};
+use crate::validate_wave;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChatMessage {
+    pub role: &'static str,
+    pub content: String,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TalkStage { Transcribing, Thinking, Speaking, Idle }
+impl TalkStage {
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Transcribing => "transcribing", Self::Thinking => "thinking",
+          Self::Speaking => "speaking", Self::Idle => "idle" }
+    }
+}
+#[derive(Debug, Eq, PartialEq)]
+pub enum TalkError { InvalidRequest, InvalidAudio, Cancelled, Engine(String) }
+impl fmt::Display for TalkError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self { Self::InvalidRequest=>out.write_str("Invalid request ID"),
+          Self::InvalidAudio=>out.write_str("Expected bounded 16-bit PCM WAV"),
+          Self::Cancelled=>out.write_str("Turn cancelled"),
+          Self::Engine(message)=>out.write_str(message) }
+    }
+}
+impl std::error::Error for TalkError {}
+pub trait TalkRuntime: Send+Sync {
+    fn transcribe(&self, wav:&[u8], cancel:&AtomicBool)->Result<String,String>;
+    fn reply(&self, messages:&[ChatMessage], cancel:&AtomicBool)->Result<String,String>;
+    fn synthesize(&self, text:&str, cancel:&AtomicBool)->Result<Vec<u8>,String>;
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub struct TalkReply { pub transcript: String, pub reply: String, pub wav: Vec<u8> }
+#[derive(Default)]
+struct State { active:Option<Job>, history:Vec<ChatMessage> }
+#[derive(Clone)]
+struct Job { id:String, cancelled:Arc<AtomicBool> }
+impl Job {
+    fn cancel(&self) { self.cancelled.store(true,Ordering::Release); }
+    fn flags(&self)->&AtomicBool { &self.cancelled }
+}
+#[derive(Default)]
+pub struct TalkCoordinator { state: Mutex<State> }
+impl TalkCoordinator {
+    pub fn new() -> Self { Self::default() }
+    fn state(&self) -> MutexGuard<'_,State> { self.state.lock().unwrap_or_else(|e|e.into_inner()) }
+    fn is_current(state:&State,job:&Job)->bool {
+        !job.cancelled.load(Ordering::Acquire) && state.active.as_ref().map(|active|
+            Arc::ptr_eq(&active.cancelled,&job.cancelled)).unwrap_or(false)
+    }
+    fn verify(&self,job:&Job)->Result<(),TalkError>{
+        if Self::is_current(&self.state(),job) { Ok(()) } else { Err(TalkError::Cancelled) }
+    }
+    pub fn talk(
+        &self, runtime:&impl TalkRuntime, request_id:&str, wave:&[u8], soul:&str,
+        notify:impl Fn(TalkStage,&str),
+    )->Result<TalkReply,TalkError>{
+        if request_id.is_empty() || request_id.len()>90 ||
+            !request_id.bytes().all(|b| b.is_ascii_alphanumeric()||b==b'-'||b==b'_') {
+            return Err(TalkError::InvalidRequest);
+        }
+        validate_wave(wave)?;
+        let job=Job{id:request_id.to_owned(),cancelled:Arc::new(AtomicBool::new(false))};
+        {
+            let mut state=self.state();
+            if let Some(prior)=state.active.replace(job.clone()) {prior.cancel();}
+        }
+        let result=(||{
+            self.verify(&job)?;
+            notify(TalkStage::Transcribing,"");
+            let transcript=runtime.transcribe(wave,job.flags());
+            self.verify(&job)?;
+            let transcript:String=transcript.map_err(TalkError::Engine)?.trim().chars().take(8_000).collect();
+            if transcript.is_empty() {
+                notify(TalkStage::Idle,"");
+                return Ok(TalkReply{transcript,reply:String::new(),wav:Vec::new()});
+            }
+            let user=ChatMessage {role:"user",content:transcript.clone()};
+            let mut prompt=vec![ChatMessage {role:"system",content:soul.chars().take(8_000).collect()}];
+            {
+                let state=self.state();
+                if !Self::is_current(&state,&job) {return Err(TalkError::Cancelled);}
+                prompt.extend_from_slice(&state.history);
+            }
+            prompt.push(user.clone());
+            self.verify(&job)?;
+            notify(TalkStage::Thinking,&transcript);
+            let reply=runtime.reply(&prompt,job.flags());
+            self.verify(&job)?;
+            let reply:String=reply.map_err(TalkError::Engine)?.trim().chars().take(1_800).collect();
+            if reply.is_empty() {
+                notify(TalkStage::Idle,"");
+                return Ok(TalkReply{transcript,reply,wav:Vec::new()});
+            }
+            notify(TalkStage::Speaking,"");
+            let wav=runtime.synthesize(&reply,job.flags());
+            self.verify(&job)?;
+            let wav=wav.map_err(TalkError::Engine)?;
+            validate_wave(&wav)?;
+            let mut state=self.state();
+            if !Self::is_current(&state,&job) {return Err(TalkError::Cancelled);}
+            state.history.push(user);
+            state.history.push(ChatMessage{role:"assistant",content:reply.clone()});
+            let excess=state.history.len().saturating_sub(8);
+            state.history.drain(..excess);
+            Ok(TalkReply{transcript,reply,wav})
+        })();
+        let mut state=self.state();
+        if Self::is_current(&state,&job) {state.active=None;}
+        else if result.is_ok() {return Err(TalkError::Cancelled);}
+        result
+    }
+    /// Barge-in cancels the answer in progress without dropping completed conversation turns.
+    pub fn interrupt(&self,request_id:&str) {
+        let mut state=self.state();
+        if state.active.as_ref().map(|job|job.id==request_id).unwrap_or(false){
+            if let Some(job)=state.active.take(){job.cancel();}
+        }
+    }
+    /// End the current local conversation, cancel work and forget transient turns.
+    pub fn stop(&self) {
+        let mut state=self.state();
+        if let Some(job)=state.active.take(){job.cancel();}
+        state.history.clear();
+    }
+}

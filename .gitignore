@@ -6,3 +6,5 @@ dist/
 *.onnx
 *.sqlite*
 data/
+
+**/target/
