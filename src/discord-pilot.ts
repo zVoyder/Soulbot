@@ -1,6 +1,6 @@
 import {
   ChannelType, Client, Events, GatewayIntentBits, PermissionFlagsBits,
-  MessageType, type ChatInputCommandInteraction, type Guild, type Message, type VoiceState,
+  MessageType, ApplicationCommandOptionType, type ChatInputCommandInteraction, type Guild, type Message, type VoiceState,
 } from 'discord.js';
 import {
   AudioPlayerStatus, createAudioPlayer, createAudioResource, EndBehaviorType, entersState,
@@ -11,12 +11,16 @@ import type { Readable } from 'node:stream';
 import {postToDiscord, type PostRequest, type TextDestination} from './discord-actions.ts';
 import {acceptMention, type MentionTurn} from './discord-mentions.ts';
 
-type Config = { token: string; ownerId: string; guildId: string; channels: Set<string> };
+type Config = { token: string; ownerId: string; guildIds: ReadonlySet<string>; channels: Set<string> };
 export type PilotSpeaker = Readonly<{ id: string; displayName: string; guildId: string; channelId: string }>;
+export type PilotTextActions = {
+  // Consumers may call this capability only for an explicitly authorized post request.
+  postToCurrentGuild(request: PostRequest): ReturnType<typeof postToDiscord>;
+};
 export type PilotInput = {
   onSpeechStart?(speaker: PilotSpeaker): void;
   // Conversation-only callback, not an operator authorization.
-  onMention?(turn: MentionTurn, signal: AbortSignal): Promise<string|undefined>;
+  onMention?(turn: MentionTurn, signal: AbortSignal, actions: PilotTextActions): Promise<string|undefined>;
   // Discord Opus packet, ephemeral. Consumers must not retain audio beyond the current turn.
   onPacket?(speaker: PilotSpeaker, opus: Buffer): void;
   onSpeechEnd?(speaker: PilotSpeaker, cancelled: boolean): void;
@@ -25,13 +29,14 @@ function configuration(env: NodeJS.ProcessEnv): Config {
   const valid = (value: string | undefined) => typeof value === 'string' && /^\d{17,20}$/.test(value);
   const token = env.DISCORD_BOT_TOKEN?.trim();
   const ownerId = env.DISCORD_OWNER_ID;
-  const guildId = env.DISCORD_GUILD_ID;
+  const guildIds = new Set([env.DISCORD_GUILD_ID, ...(env.DISCORD_GUILD_IDS ?? '').split(',')]
+    .map(id => (id ?? '').trim()).filter(Boolean));
   const channels = new Set((env.DISCORD_VOICE_CHANNEL_IDS ?? '').split(',').map(s => s.trim()).filter(Boolean));
-  if (!token || !ownerId || !guildId || !valid(ownerId) || !valid(guildId)
-    || !channels.size || [...channels].some(c => !valid(c))) {
-    throw new Error('Configure DISCORD_BOT_TOKEN, DISCORD_OWNER_ID, DISCORD_GUILD_ID and DISCORD_VOICE_CHANNEL_IDS.');
+  if (!token || !ownerId || !valid(ownerId) || !guildIds.size
+    || [...guildIds].some(id => !valid(id)) || [...channels].some(c => !valid(c))) {
+    throw new Error('Configure DISCORD_BOT_TOKEN, DISCORD_OWNER_ID and DISCORD_GUILD_IDS; DISCORD_VOICE_CHANNEL_IDS optionally enables voice.');
   }
-  return { token, ownerId, guildId, channels };
+  return { token, ownerId, guildIds, channels };
 }
 
 const commands = [
@@ -41,6 +46,10 @@ const commands = [
   { name: 'voice-opt-in', description: 'Allow local processing of your voice for this session.' },
   { name: 'voice-opt-out', description: 'Stop processing your voice immediately.' },
 ];
+const askCommand = {
+  name: 'ask', description: 'Ask the active character from this server.',
+  options: [{name:'prompt', type:ApplicationCommandOptionType.String as const, description:'Your message', required:true, maxLength:2000}],
+};
 
 export async function startDiscordPilot(input: PilotInput = {}, env = process.env) {
   const config = configuration(env);
@@ -53,7 +62,78 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
   let queue = Promise.resolve();
   let closed = false;
   const mentionSessions = new Map<string,AbortController>();
-  const mentionGuilds = new Set([config.guildId]);
+  const configuredCommands = input.onMention ? [...commands, askCommand] : commands;
+  const commandRegistration = new Map<string, 'ready' | 'failed'>();
+  async function registerCommands(guild:Guild) {
+    try {
+      for (const command of configuredCommands) {
+        if (closed) return;
+        await guild.commands.create(command);
+      }
+      commandRegistration.set(guild.id, 'ready');
+    } catch { commandRegistration.set(guild.id, 'failed'); }
+  }
+
+  async function postInGuild(guild: Guild, actorId:string, request:PostRequest, canContinue:()=>boolean) {
+    if (closed || !config.guildIds.has(guild.id) || actorId !== config.ownerId || !canContinue()) return {kind:'denied'} as const;
+    const owner = await guild.members.fetch({user:actorId,force:true});
+    const bot = guild.members.me;
+    if (!bot || !canContinue()) return {kind:'denied'} as const;
+    const writable=(channel: NonNullable<ReturnType<typeof guild.channels.cache.get>>) => {
+      if(channel.isThread()&&(channel.type===ChannelType.PrivateThread||channel.archived||channel.locked)) return false;
+      const permission=channel.isThread()?PermissionFlagsBits.SendMessagesInThreads:PermissionFlagsBits.SendMessages;
+      return [owner,bot].every(member=>channel.permissionsFor(member)?.has([PermissionFlagsBits.ViewChannel,permission]));
+    };
+    return postToDiscord(config.ownerId,config.guildIds,{actorId,guildId:guild.id},request, async ()=>{
+      await guild.channels.fetch();
+      const channels:TextDestination[]=[];
+      for (const channel of guild.channels.cache.values()) {
+        const kind = channel.type===ChannelType.GuildText ? 'text'
+          : channel.type===ChannelType.GuildAnnouncement ? 'announcement'
+          : channel.type===ChannelType.PublicThread || channel.type===ChannelType.AnnouncementThread ? 'thread' : 'unavailable';
+        if(kind==='unavailable') continue;
+        const readable=[owner,bot].every(member=>channel.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel));
+        channels.push({guildId:guild.id,id:channel.id,name:channel.name,kind,readable,writable:writable(channel)});
+      }
+      return channels;
+    },async(channelId,message)=>{
+      const channel=await guild.channels.fetch(channelId,{force:true});
+      if(closed||!canContinue()||!channel?.isSendable()||!writable(channel)) {
+        throw new Error('Channel or permission changed before the message could be sent.');
+      }
+      return channel.send(message);
+    });
+  }
+
+  async function dispatchText(turn:MentionTurn, guild:Guild, deliver:(result:string)=>Promise<unknown>) {
+    if (closed || !input.onMention || guild.id!==turn.guildId || !config.guildIds.has(guild.id)) return;
+    const actorId=turn.authorId;
+    const key=[turn.guildId,turn.channelId,actorId].join(':');
+    const prior=mentionSessions.get(key);
+    if(!prior&&mentionSessions.size>=16) return;
+    prior?.abort();
+    const controller=new AbortController();
+    mentionSessions.set(key,controller);
+    const current=()=>!closed&&!controller.signal.aborted&&mentionSessions.get(key)===controller;
+    const timeout=setTimeout(()=>controller.abort(),30_000);
+    timeout.unref();
+    try {
+      const cancelled=new Promise<undefined>(resolve=>{
+        controller.signal.addEventListener('abort',()=>resolve(undefined),{once:true});
+      });
+      const result=turn.text ? await Promise.race([
+        input.onMention(Object.freeze({...turn}),controller.signal,{
+          postToCurrentGuild:request=>postInGuild(guild,actorId,request,current),
+        }),
+        cancelled,
+      ]) : 'What can I help with?';
+      if(!current()||!result?.trim())return;
+      await deliver(result.trim().slice(0,2000));
+    } finally {
+      clearTimeout(timeout);
+      if(mentionSessions.get(key)===controller)mentionSessions.delete(key);
+    }
+  }
   function mayReply(message:Message) {
     if(!message.inGuild()||!message.channel.isSendable()||message.channel.isThread()&&(message.channel.locked||message.channel.archived))return false;
     const bot=message.guild.members.me;
@@ -62,28 +142,16 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
   }
   async function handleMention(message:Message) {
     const bot=client.user;
-    if(closed||!input.onMention||!bot||message.guildId!==config.guildId||
+    if(closed||!input.onMention||!bot||!message.inGuild()||!config.guildIds.has(message.guildId)||
        (message.type!==MessageType.Default&&message.type!==MessageType.Reply)||!message.mentions.users.has(bot.id))return;
-    const turn=acceptMention(mentionGuilds,{botId:bot.id,guildId:message.guildId,channelId:message.channelId,
+    const turn=acceptMention(config.guildIds,{botId:bot.id,guildId:message.guildId,channelId:message.channelId,
       authorId:message.author.id,messageId:message.id,authorIsBot:message.author.bot,isWebhook:!!message.webhookId,
       mentionIds:[bot.id],content:message.content,canReply:mayReply(message)});
     if(!turn)return;
-    const key=`${turn.guildId}:${turn.channelId}:${turn.authorId}`;
-    const prior=mentionSessions.get(key);
-    if(!prior&&mentionSessions.size>=16)return;
-    prior?.abort();
-    const controller=new AbortController();
-    mentionSessions.set(key,controller);
-    const timeout=setTimeout(()=>controller.abort(),30_000);
-    timeout.unref();
-    try {
-      const result=turn.text ? await input.onMention(turn,controller.signal) : 'What can I help with?';
-      if(closed||controller.signal.aborted||mentionSessions.get(key)!==controller||!result?.trim()||!mayReply(message))return;
-      await message.reply({content:result.trim().slice(0,2000),allowedMentions:{parse:[],repliedUser:false},failIfNotExists:true});
-    } finally {
-      clearTimeout(timeout);
-      if(mentionSessions.get(key)===controller)mentionSessions.delete(key);
-    }
+    await dispatchText(turn,message.guild,result=>{
+      if(!mayReply(message))return Promise.resolve();
+      return message.reply({content:result,allowedMentions:{parse:[],repliedUser:false},failIfNotExists:true});
+    });
   }
 
   function forget(id: string) {
@@ -101,7 +169,7 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
     if (prior && prior.connection.state.status !== VoiceConnectionStatus.Destroyed) prior.connection.destroy();
   }
   function isPresent(speaker: PilotSpeaker) {
-    return live?.channelId === speaker.channelId
+    return live?.guild.id === speaker.guildId && live.channelId === speaker.channelId
       && live.connection.state.status === VoiceConnectionStatus.Ready
       && live.guild.voiceStates.cache.get(speaker.id)?.channelId === speaker.channelId
       && consent.get(speaker.id) === speaker;
@@ -143,7 +211,7 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
     const canJoin = guild.members.me && channel?.permissionsFor(guild.members.me)?.has([
       PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.Speak,
     ]);
-    if (closed || guild.id !== config.guildId || !config.channels.has(channelId)
+    if (closed || !config.guildIds.has(guild.id) || !config.channels.has(channelId)
       || channel?.type !== ChannelType.GuildVoice || !canJoin
       || guild.voiceStates.cache.get(config.ownerId)?.channelId !== channelId) return false;
     if (live?.channelId === channelId && live.connection.state.status === VoiceConnectionStatus.Ready) return true;
@@ -170,21 +238,37 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
     queue = queue.then(async () => { if (!closed) await action(); }).catch(() => undefined);
   }
   async function handle(interaction: ChatInputCommandInteraction) {
-    if (!commands.some(c => c.name === interaction.commandName)) return;
-    if (!interaction.inCachedGuild() || interaction.guildId !== config.guildId) {
+    if (!configuredCommands.some(c => c.name === interaction.commandName)) return;
+    if (!interaction.inCachedGuild() || !config.guildIds.has(interaction.guildId)) {
       await interaction.reply({ content: 'This server is not authorized.', flags: 'Ephemeral' });
       return;
     }
     const user = interaction.user.id;
     const guild = interaction.guild;
+    if (interaction.commandName === 'ask') {
+      const request=interaction.options.getString('prompt',true).trim();
+      await interaction.deferReply();
+      let responded=false;
+      try {
+        await dispatchText({guildId:guild.id, channelId:interaction.channelId, authorId:user,
+          messageId:interaction.id,text:request},guild,async content=>{
+          await interaction.editReply({content,allowedMentions:{parse:[],repliedUser:false}});
+          responded=true;
+        });
+      } catch { /* Do not leak local model/runtime errors into Discord. */ }
+      if (!responded) await interaction.editReply({
+        content:'No reply is available for this request.',allowedMentions:{parse:[],repliedUser:false},
+      });
+      return;
+    }
     const channelId = guild.voiceStates.cache.get(user)?.channelId ?? undefined;
     if (interaction.commandName === 'voice-opt-out') {
-      forget(user);
+      if(live?.guild.id===guild.id) forget(user);
       await interaction.reply({ content: 'Voice processing is off for you.', flags: 'Ephemeral' });
       return;
     }
     if (interaction.commandName === 'voice-opt-in') {
-      if (!live || !channelId || channelId !== live.channelId || live.connection.state.status !== VoiceConnectionStatus.Ready) {
+      if (!live || live.guild.id!==guild.id || !channelId || channelId !== live.channelId || live.connection.state.status !== VoiceConnectionStatus.Ready) {
         await interaction.reply({ content: 'We are not in the same active voice channel.', flags: 'Ephemeral' });
         return;
       }
@@ -217,14 +301,15 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
   }
 
   function onVoiceState(previous: VoiceState, next: VoiceState) {
-    if (closed || next.guild.id !== config.guildId || previous.channelId === next.channelId) return;
-    forget(next.id);
+    if (closed || !config.guildIds.has(next.guild.id) || previous.channelId === next.channelId) return;
+    const affectsLive=live?.guild.id===next.guild.id;
+    if (affectsLive) forget(next.id);
     if (next.id === client.user?.id) {
-      if (live && next.channelId !== live.channelId) leave();
+      if (affectsLive && next.channelId !== live?.channelId) leave();
       return;
     }
     if (next.id !== config.ownerId) return;
-    if (next.channelId !== live?.channelId) leave();
+    if (affectsLive && next.channelId !== live?.channelId) leave();
     const target = next.channelId;
     if (follow && target && config.channels.has(target)) run(async () => {
       if (follow) await join(next.guild, target);
@@ -237,50 +322,24 @@ export async function startDiscordPilot(input: PilotInput = {}, env = process.en
   });
   client.on(Events.VoiceStateUpdate, onVoiceState);
   player.on('error', () => { player.stop(true); });
+  // A missing installation/permission in one configured guild must not disable the other servers.
+  client.on(Events.GuildCreate,guild=>{
+    if(!closed&&config.guildIds.has(guild.id)) void registerCommands(guild);
+  });
   await client.login(config.token);
-  try {
-    const guild = await client.guilds.fetch(config.guildId);
-    for (const command of commands) await guild.commands.create(command);
-  } catch {
-    leave();
-    client.destroy();
-    throw new Error('Cannot register the pilot commands on the allowed Discord server.');
-  }
+  await Promise.all([...config.guildIds].map(async id=>{
+    try { await registerCommands(await client.guilds.fetch(id)); }
+    catch { commandRegistration.set(id,'failed'); }
+  }));
 
   return {
     // Call only for an explicitly addressed post request, never ambient speech.
     async postFromVoice(speaker: PilotSpeaker, request: PostRequest) {
       const session = live;
       if (closed || !session || speaker.id !== config.ownerId || !isPresent(speaker)) return {kind:'denied'} as const;
-      const guild = session.guild;
-      const owner = await guild.members.fetch(config.ownerId);
-      const bot = guild.members.me;
-      if (!bot || live !== session || !isPresent(speaker)) return {kind:'denied'} as const;
-      const writable=(channel: NonNullable<ReturnType<typeof guild.channels.cache.get>>) => {
-        if(channel.isThread()&&(channel.type===ChannelType.PrivateThread||channel.archived||channel.locked)) return false;
-        const permission=channel.isThread()?PermissionFlagsBits.SendMessagesInThreads:PermissionFlagsBits.SendMessages;
-        return [owner,bot].every(member=>channel.permissionsFor(member)?.has([PermissionFlagsBits.ViewChannel,permission]));
-      };
-      return postToDiscord(config.ownerId,new Set([config.guildId]),{actorId:speaker.id,guildId:guild.id},request, async ()=>{
-        await guild.channels.fetch();
-        const channels:TextDestination[]=[];
-        for (const channel of guild.channels.cache.values()) {
-          const kind = channel.type===ChannelType.GuildText ? 'text'
-            : channel.type===ChannelType.GuildAnnouncement ? 'announcement'
-            : channel.type===ChannelType.PublicThread || channel.type===ChannelType.AnnouncementThread ? 'thread' : 'unavailable';
-          if(kind==='unavailable') continue;
-          const readable=[owner,bot].every(member=>channel.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel));
-          channels.push({guildId:guild.id,id:channel.id,name:channel.name,kind,readable,writable:writable(channel)});
-        }
-        return channels;
-      },async(channelId,message)=>{
-        const channel=await guild.channels.fetch(channelId,{force:true});
-        if(closed||live!==session||!isPresent(speaker)||!channel?.isSendable()||!writable(channel)) {
-          throw new Error('Channel or permission changed before the message could be sent.');
-        }
-        return channel.send(message);
-      });
+      return postInGuild(session.guild,speaker.id,request,()=>live===session&&isPresent(speaker));
     },
+    commandRegistration() { return new Map(commandRegistration); },
     playOpus(packets: Readable) {
       if (closed || live?.connection.state.status !== VoiceConnectionStatus.Ready) { packets.destroy(); return false; }
       player.play(createAudioResource(packets, { inputType: StreamType.Opus }));
