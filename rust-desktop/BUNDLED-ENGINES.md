@@ -1,0 +1,31 @@
+# Windows x64 engine resources
+
+This is the release resource contract, not a published installer. The resolver is independent until its Tauri integration is verified on a freshly installed build. It never searches PATH, working directories, downloads, user profiles, or webview input for executables.
+
+Read [the pinned engine staging notes](../tools/WINDOWS-CPU-ENGINES.md) and [the resource manifest](../tools/windows-engine-layout.json). The two ggml distributions have separate DLLs and must never be merged. Build the Piper native executable from its pinned official source, not a Python wheel renamed as an executable. Preserve each complete engine directory, including transitive dependencies. Move its verified executable directory as a unit into the canonical directory in the manifest, not just its EXE.
+
+## Release-only bundle layout
+
+Keep the base Tauri configuration suitable for unsigned development; do not make a clone need binaries. After approved runtime artifacts are staged into provisioned/engines/ beside Cargo.toml, apply a Windows release-only overlay with this [Tauri resources map](https://v2.tauri.app/develop/resources/):
+
+    {
+      "bundle": {
+        "resources": {
+          "provisioned/engines/": "engines/"
+        }
+      }
+    }
+
+The installer must include the complete staged engine trees. SHA-256-pin the reviewed input archives and record hashes for the produced portable build inventory. Collect the applicable engine and transitive library notices before bundling. For Piper, arrange the applicable GPL corresponding-source offer or accompanying source, including the exact built source and build scripts, eSpeak NG and phoneme data notices, ONNX Runtime notices, and any dependencies requiring attribution. Source and notices must correspond to the runtime actually delivered; subprocess use does not remove redistribution obligations. Review separately before shipping and do not assume public hosting supplies Authenticode or license compliance.
+
+## Native setup wiring
+
+Take app.path().resource_dir() from the Tauri app and call EnginePaths::from_resources(&dir) lazily when preparing Talk or Discord. Pass its exact canonical paths to the existing native process adapter. Use no user-controlled directory in release, including a fallback. Only an explicitly opted-in cfg(debug_assertions) development branch should honor SOULBOT_*_BIN or model override paths. Fail closed if official bundled contents are missing or unsafe. The bundled process adapter should clear user-provided library/PATH overrides and use the explicit executable plus its own DLL siblings. Never make the model directory an executable search directory.
+
+Windows reparse points, traversal, missing binaries and wrong PE header shape fail the provided layout check. The trusted installer and OS permissions are the trust boundary: PE structure is not an authenticity signal, it does not prevent post-install tampering by a user who can modify the app installation, and runtime checks do not replace the packaging digest inventory and installer verification. This intentionally does not copy files to a writable model location.
+
+Select installed STT and TTS packages from the checksum-verified model catalogue when no profile selection has been configured, and keep the existing Fast/Deep routing for installed local LLMs. If none are available, direct the user to Models. Models/voices are still opt-in downloads and stay in the model directory, not the installer or executable directory. No API billing, Python installation or SOULBOT_* setup is part of the end-user release flow.
+
+## Verification boundary
+
+The previously reported Windows native engine smoke covered Whisper/llama from their pinned archives and the pinned source-built Piper; Piper returned float32 WAV with Paola and Soulbot's PCM normalization protects playback. Such staging is not the final installer. The standalone resolver tests build filesystem fixtures and test path/PE checks without running a binary; the Windows-specific reparse checks also compile for the MSVC target. Before enabling the release overlay, verify the staging inventory, bundled resolver on a fresh installed Windows x64 app, and real model-backed transcription, chat, and voice without any engine or model environment variables. Test unsupported CPU/system-runtime behavior and uninstall/reinstall without deleting user models or profiles unless requested. Keep the download unpublished until those gates and dependency licensing checks pass.

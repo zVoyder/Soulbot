@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "target": "x86_64-pc-windows-msvc",
+  "resourceDirectory": "engines",
+  "bundledByDefault": false,
+  "runtimes": [
+    {
+      "id": "whisper",
+      "source": "https://github.com/ggml-org/whisper.cpp/tree/b5907",
+      "upstreamArchive": "whisper-bin-x64.zip",
+      "archiveSha256": "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
+      "resourceExecutable": "engines/whisper/whisper-cli.exe",
+      "stage": "Preserve the complete verified runtime ZIP; map its executable directory and all sibling dependencies into engines/whisper.",
+      "license": "MIT"
+    },
+    {
+      "id": "llama",
+      "source": "https://github.com/ggml-org/llama.cpp/tree/b13171",
+      "upstreamArchive": "llama-b13171-bin-win-cpu-x64.zip",
+      "archiveSha256": "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef",
+      "resourceExecutable": "engines/llama/llama-server.exe",
+      "stage": "Preserve the complete verified runtime ZIP; map its separate executable directory and all sibling/CPU variants into engines/llama.",
+      "license": "MIT"
+    },
+    {
+      "id": "piper",
+      "source": "https://github.com/OHF-Voice/piper1-gpl/tree/f75591b90419460f8ae6414389ebe313b6cfbe73",
+      "commit": "f75591b90419460f8ae6414389ebe313b6cfbe73",
+      "version": "1.9.1",
+      "resourceExecutable": "engines/piper/piper_exe.exe",
+      "requiredSiblings": ["piper.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll", "espeak-ng-data/phondata"],
+      "stage": "Source-build official libpiper, map its complete CMake install prefix bin contents into engines/piper, and preserve separate redistribution notices and corresponding source.",
+      "license": "GPL-3.0-or-later"
+    }
+  ],
+  "models": "No weights, voices, downloads, credentials or user data in this resource tree."
+}
