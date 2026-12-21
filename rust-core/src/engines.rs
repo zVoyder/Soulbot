@@ -1,0 +1,469 @@
+//! Optional local speech engines. Call the blocking public methods on a worker thread.
+use std::env;
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MAX_WAV: usize = 32 * 1024 * 1024;
+const MAX_TRANSCRIPT: usize = 256 * 1024;
+const MAX_TTS_TEXT: usize = 8000;
+const WHISPER_TIMEOUT: Duration = Duration::from_secs(120);
+const PIPER_TIMEOUT: Duration = Duration::from_secs(75);
+const POLL_INTERVAL: Duration = Duration::from_millis(12);
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub enum EngineError {
+    InvalidInput(&'static str),
+    Configuration(&'static str),
+    Io { stage: &'static str, source: io::Error },
+    Exit { engine: &'static str, code: Option<i32> },
+    Cancelled,
+    TimedOut(&'static str),
+    Protocol(&'static str),
+    HttpStatus(u16),
+}
+impl fmt::Display for EngineError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(message) | Self::Configuration(message) => out.write_str(message),
+            Self::Io { stage, source } => write!(out, "{stage}: {source}"),
+            Self::Exit { engine, code: Some(code) } => write!(out, "{engine} exited with code {code}."),
+            Self::Exit { engine, code: None } => write!(out, "{engine} stopped unexpectedly."),
+            Self::Cancelled => out.write_str("Local voice operation cancelled."),
+            Self::TimedOut(engine) => write!(out, "{engine} did not finish in time."),
+            Self::Protocol(message) => out.write_str(message),
+            Self::HttpStatus(code) => write!(out, "Local llama-server returned HTTP {code}."),
+        }
+    }
+}
+impl Error for EngineError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        if let Self::Io { source, .. } = self { Some(source) } else { None }
+    }
+}
+
+fn io_at(stage: &'static str, source: io::Error) -> EngineError {
+    EngineError::Io { stage, source }
+}
+fn check_cancel(cancel: &AtomicBool) -> Result<(), EngineError> {
+    if cancel.load(Ordering::Acquire) { Err(EngineError::Cancelled) } else { Ok(()) }
+}
+fn local_absolute(path: &Path) -> bool {
+    if !path.is_absolute() { return false; }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    }
+    #[cfg(not(windows))]
+    { true }
+}
+fn local_file(path: &Path, invalid: &'static str) -> Result<PathBuf, EngineError> {
+    if !local_absolute(path) { return Err(EngineError::Configuration(invalid)); }
+    let canonical = path.canonicalize().map_err(|_| EngineError::Configuration(invalid))?;
+    if !local_absolute(&canonical) || !canonical.is_file() {
+        return Err(EngineError::Configuration(invalid));
+    }
+    Ok(canonical)
+}
+fn verify_wav(bytes: &[u8]) -> Result<(), EngineError> {
+    if bytes.len() < 44 || bytes.len() > MAX_WAV ||
+        bytes.get(0..4) != Some(&b"RIFF"[..]) || bytes.get(8..12) != Some(&b"WAVE"[..]) ||
+        u32::from_le_bytes(bytes[4..8].try_into().expect("validated WAV header length")) as usize != bytes.len() - 8
+    {
+        return Err(EngineError::InvalidInput("Expected a complete RIFF/WAVE file of at most 32 MiB."));
+    }
+    Ok(())
+}
+fn open_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new() -> Result<Self, EngineError> {
+        let base = env::temp_dir();
+        if !local_absolute(&base) {
+            return Err(EngineError::Configuration("The engine temporary directory must be local and absolute."));
+        }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..32 {
+            let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("soulbot-{}-{seq}", std::process::id()));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io_at("Could not create private local voice workspace", e)),
+            }
+        }
+        Err(EngineError::Configuration("Could not allocate a local voice workspace."))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn command(binary: &Path, scratch: &Path) -> Command {
+    let mut command = Command::new(binary);
+    command.current_dir(scratch).env_clear().stdout(Stdio::null()).stderr(Stdio::null());
+    // Tokens, proxy URLs, arbitrary PYTHONPATH and engine tool/tunnel flags must not be inherited.
+    const ALLOWED: &[&str] = &[
+        "PATH","PATHEXT","SYSTEMROOT","WINDIR","SYSTEMDRIVE","COMSPEC","HOME","USERPROFILE",
+        "APPDATA","LOCALAPPDATA","PROGRAMDATA","PROGRAMFILES","PROGRAMFILES(X86)","TEMP","TMP",
+        "TMPDIR","LANG","LC_ALL","LD_LIBRARY_PATH","DYLD_LIBRARY_PATH","CUDA_PATH",
+        "CUDA_VISIBLE_DEVICES","HIP_VISIBLE_DEVICES","ROCR_VISIBLE_DEVICES","GPU_DEVICE_ORDINAL",
+    ];
+    for (name, value) in env::vars_os() {
+        if name.to_str().is_some_and(|s|ALLOWED.iter().any(|key|s.eq_ignore_ascii_case(key))) {
+            command.env(name, value);
+        }
+    }
+    // Piper packaged via Python console entry-points must decode stdin as UTF-8 on Windows.
+    command.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+struct Running(Child);
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+fn run_engine(
+    engine: &'static str,
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(), EngineError> {
+    check_cancel(cancel)?;
+    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = Running(command.spawn().map_err(|err| io_at("Could not launch the local engine", err))?);
+    let writer = input.map(|bytes| {
+        let mut stdin = child.0.stdin.take().expect("stdin was piped");
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || { let _ = send.send(stdin.write_all(&bytes)); });
+        receive
+    });
+    let start = Instant::now();
+    let result = loop {
+        if let Err(e) = check_cancel(cancel) { break Err(e); }
+        if start.elapsed() >= timeout { break Err(EngineError::TimedOut(engine)); }
+        match child.0.try_wait() {
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(status)) => break Err(EngineError::Exit { engine, code: status.code() }),
+            Ok(None) => thread::sleep(POLL_INTERVAL),
+            Err(e) => break Err(io_at("Could not wait for the local engine", e)),
+        }
+    };
+    // Kill and reap before waiting for the writer, to unblock a full pipe on cancellation.
+    drop(child);
+    if let Some(writer) = writer {
+        if result.is_ok() {
+            loop {
+                check_cancel(cancel)?;
+                if start.elapsed() >= timeout { return Err(EngineError::TimedOut(engine)); }
+                match writer.recv_timeout(POLL_INTERVAL) {
+                    Ok(result) => { result.map_err(|err|io_at("Could not send text to the local engine",err))?; break; }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =>
+                        return Err(EngineError::Configuration("Local engine input writer failed.")),
+                }
+            }
+        }
+        // On cancellation avoid waiting for a descendant that may have inherited the pipe.
+    }
+    result
+}
+fn read_limited(path: &Path, max: usize, stage: &'static str) -> Result<Vec<u8>, EngineError> {
+    let mut output = Vec::new();
+    File::open(path).map_err(|e| io_at(stage,e))?.take(max as u64 + 1)
+        .read_to_end(&mut output).map_err(|e| io_at(stage,e))?;
+    if output.len() > max { return Err(EngineError::InvalidInput("Local engine output exceeds its size limit.")); }
+    Ok(output)
+}
+
+#[derive(Clone, Debug)]
+pub struct WhisperConfig {
+    pub executable: PathBuf,
+    pub model: PathBuf,
+    pub language: Option<String>,
+}
+impl WhisperConfig {
+    pub fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, EngineError> {
+        check_cancel(cancel)?;
+        verify_wav(wav)?;
+        let language = self.language.as_deref().unwrap_or("auto");
+        if language != "auto" && (!(2..=3).contains(&language.len()) || !language.bytes().all(|b|b.is_ascii_lowercase())) {
+            return Err(EngineError::Configuration("Whisper language must be auto or a lowercase language code."));
+        }
+        let executable = local_file(&self.executable, "Configure an absolute, accessible local whisper-cli executable.")?;
+        let model = local_file(&self.model, "Configure an absolute, accessible local Whisper model.")?;
+        let scratch = Scratch::new()?;
+        let audio = scratch.0.join("input.wav");
+        let text_prefix = scratch.0.join("transcription");
+        open_private(&audio).and_then(|mut file| file.write_all(wav))
+            .map_err(|e|io_at("Could not save temporary speech input",e))?;
+        let mut cmd = command(&executable,&scratch.0);
+        cmd.arg("-m").arg(model).arg("-f").arg(audio).args(["-l",language,"-otxt","-of"]).arg(text_prefix)
+            .args(["-nt","-np"]);
+        run_engine("whisper-cli",cmd,None,WHISPER_TIMEOUT,cancel)?;
+        check_cancel(cancel)?;
+        let result=read_limited(&scratch.0.join("transcription.txt"),MAX_TRANSCRIPT,"Could not read the Whisper response")?;
+        let result=String::from_utf8(result).map_err(|_|EngineError::InvalidInput("Whisper returned invalid UTF-8."))?;
+        check_cancel(cancel)?;
+        Ok(result.trim().to_owned())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PiperConfig {
+    pub executable: PathBuf,
+    pub model: PathBuf,
+    pub config: Option<PathBuf>,
+}
+fn add_suffix(path: &Path, suffix: &OsStr) -> PathBuf {
+    let mut value = OsString::from(path.as_os_str());
+    value.push(suffix);
+    PathBuf::from(value)
+}
+impl PiperConfig {
+    pub fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, EngineError> {
+        check_cancel(cancel)?;
+        let text=text.trim();
+        if text.is_empty() || text.chars().count()>MAX_TTS_TEXT || text.contains('\0') {
+            return Err(EngineError::InvalidInput("Piper requires 1–8,000 characters of text."));
+        }
+        let executable=local_file(&self.executable,"Configure an absolute, accessible local Piper executable.")?;
+        let default_config=add_suffix(&self.model,OsStr::new(".json"));
+        let model=local_file(&self.model,"Configure an absolute, accessible local Piper model.")?;
+        let config=local_file(self.config.as_ref().unwrap_or(&default_config),"Piper voice configuration is missing or not an absolute local file.")?;
+        let scratch=Scratch::new()?;
+        let wav_path=scratch.0.join("speech.wav");
+        let mut cmd=command(&executable,&scratch.0);
+        cmd.arg("-m").arg(model).arg("-f").arg(&wav_path).arg("-c").arg(config);
+        let mut input=text.replace(['\n','\r']," ").into_bytes();
+        input.push(b'\n');
+        run_engine("Piper",cmd,Some(input),PIPER_TIMEOUT,cancel)?;
+        check_cancel(cancel)?;
+        let wav=read_limited(&wav_path,MAX_WAV,"Could not read the Piper WAV response")?;
+        verify_wav(&wav)?;
+        check_cancel(cancel)?;
+        Ok(wav)
+    }
+}
+
+// Local authenticated LLM. No untrusted API address, remote calls, proxies or redirect.
+#[cfg(feature = "native-http")]
+mod native_http {
+use super::*;
+use crate::talk::{ChatMessage, TalkRuntime};
+use reqwest::blocking::{Client, Response};
+use reqwest::redirect::Policy;
+use serde_json::{json, Value};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::sync::{mpsc, Mutex, MutexGuard, TryLockError};
+
+const LLAMA_START_TIMEOUT: Duration = Duration::from_secs(90);
+const LLAMA_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_LLAMA_JSON: usize = 256 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct LlamaConfig {
+    pub executable:PathBuf,
+    pub model:PathBuf,
+    pub model_id:String,
+    pub context_size:Option<usize>,
+    pub thinking:bool,
+}
+struct LlamaProcess {
+    // Drop order matters; stop the child before removing its key and working directory.
+    child:Running,
+    _scratch:Scratch,
+    endpoint:String,
+    api_key:String,
+}
+
+pub struct LocalVoiceRuntime {
+    pub whisper:WhisperConfig,
+    pub llama:LlamaRuntime,
+    pub piper:PiperConfig,
+}
+impl LocalVoiceRuntime {
+    pub fn new(whisper:WhisperConfig, llama:LlamaConfig, piper:PiperConfig) -> Result<Self, EngineError> {
+        Ok(Self{whisper,llama:LlamaRuntime::new(llama)?,piper})
+    }
+}
+impl TalkRuntime for LocalVoiceRuntime {
+    fn transcribe(&self,wav:&[u8],cancel:&AtomicBool)->Result<String,String>{
+        self.whisper.transcribe(wav,cancel).map_err(|e|e.to_string())
+    }
+    fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
+        self.llama.reply(messages,cancel).map_err(|e|e.to_string())
+    }
+    fn synthesize(&self,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
+        self.piper.synthesize(text,cancel).map_err(|e|e.to_string())
+    }
+}
+
+pub struct LlamaRuntime {
+    config:LlamaConfig,
+    client:Client,
+    server:Mutex<Option<LlamaProcess>>,
+}
+impl LlamaRuntime {
+    pub fn new(config:LlamaConfig) -> Result<Self, EngineError> {
+        let id=config.model_id.as_bytes();
+        if id.is_empty() || id.len()>128 || !id[0].is_ascii_alphanumeric() ||
+            !id.iter().all(|b|b.is_ascii_alphanumeric()||b"._:/-".contains(b)) {
+            return Err(EngineError::Configuration("Invalid llama model identifier."));
+        }
+        if !(512..=131072).contains(&config.context_size.unwrap_or(4096)){
+            return Err(EngineError::Configuration("Invalid llama context size."));
+        }
+        let client=Client::builder().no_proxy().redirect(Policy::none()).timeout(LLAMA_REPLY_TIMEOUT).build()
+            .map_err(|_|EngineError::Configuration("Could not initialize the local llama HTTP client."))?;
+        Ok(Self{config,client,server:Mutex::new(None)})
+    }
+    fn lock(&self,cancel:&AtomicBool)->Result<MutexGuard<'_,Option<LlamaProcess>>,EngineError>{
+        loop {
+            check_cancel(cancel)?;
+            match self.server.try_lock() {
+                Ok(state)=>return Ok(state),
+                Err(TryLockError::WouldBlock)=>thread::sleep(POLL_INTERVAL),
+                Err(TryLockError::Poisoned(_))=>return Err(EngineError::Configuration("Local llama state must be restarted.")),
+            }
+        }
+    }
+    fn start(&self,cancel:&AtomicBool)->Result<LlamaProcess,EngineError>{
+        check_cancel(cancel)?;
+        let executable=local_file(&self.config.executable,"Configure an absolute, accessible local llama-server executable.")?;
+        let model=local_file(&self.config.model,"Configure an absolute, accessible local GGUF model.")?;
+        let scratch=Scratch::new()?;
+        let key_path=scratch.0.join("local.key");
+        let mut secret=[0u8;32];
+        getrandom::fill(&mut secret).map_err(|_|EngineError::Configuration("Could not generate local llama authentication key."))?;
+        let api_key=secret.iter().map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("");
+        open_private(&key_path).and_then(|mut file|writeln!(file,"{api_key}")).map_err(|e|io_at("Could not save local llama key",e))?;
+        let port={
+            let reservation=TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST,0)).map_err(|e|io_at("Could not reserve a loopback port",e))?;
+            reservation.local_addr().map_err(|e|io_at("Could not read the reserved loopback port",e))?.port()
+        };
+        let endpoint=format!("http://127.0.0.1:{port}");
+        check_cancel(cancel)?;
+        let mut cmd=command(&executable,&scratch.0);
+        cmd.stdin(Stdio::null()).arg("--model").arg(model).arg("--alias").arg(&self.config.model_id)
+            .arg("--ctx-size").arg(self.config.context_size.unwrap_or(4096).to_string())
+            .args(["--host","127.0.0.1","--port"]).arg(port.to_string()).arg("--api-key-file")
+            .arg(key_path).arg("--no-webui");
+        let mut child=Running(cmd.spawn().map_err(|e|io_at("Could not launch local llama-server",e))?);
+        let start=Instant::now();
+        loop {
+            check_cancel(cancel)?;
+            if start.elapsed()>=LLAMA_START_TIMEOUT { return Err(EngineError::TimedOut("llama-server startup")); }
+            if let Some(status)=child.0.try_wait().map_err(|e|io_at("Could not check local llama-server",e))?{
+                return Err(EngineError::Exit{engine:"llama-server",code:status.code()});
+            }
+            let ready=self.client.get(format!("{endpoint}/v1/models")).bearer_auth(&api_key)
+                .timeout(Duration::from_millis(650)).send().ok().and_then(|response|bounded_json(response).ok())
+                .and_then(|payload|payload.get("data").and_then(Value::as_array).map(|models|
+                    models.iter().any(|entry|entry.get("id").and_then(Value::as_str)==Some(self.config.model_id.as_str())
+                ))).unwrap_or(false);
+            check_cancel(cancel)?;
+            if ready {return Ok(LlamaProcess{child,_scratch:scratch,endpoint,api_key});}
+            thread::sleep(Duration::from_millis(85));
+        }
+    }
+    pub fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,EngineError>{
+        check_cancel(cancel)?;
+        if messages.is_empty() || messages.len()>64 ||
+            messages.iter().any(|m|!matches!(m.role,"system"|"user"|"assistant")||m.content.len()>32_768) ||
+            messages.iter().map(|m|m.content.len()).sum::<usize>()>131_072 {
+            return Err(EngineError::InvalidInput("Invalid or oversized llama message list."));
+        }
+        let mut server=self.lock(cancel)?;
+        if let Some(running)=server.as_mut() {
+            if running.child.0.try_wait().map_err(|e|io_at("Could not check local llama-server",e))?.is_some(){server.take();}
+        }
+        if server.is_none(){*server=Some(self.start(cancel)?);}
+        let live=server.as_ref().expect("llama server started");
+        let messages:Vec<_>=messages.iter().map(|m|json!({"role":m.role,"content":m.content})).collect();
+        let body=json!({"model":self.config.model_id,"messages":messages,"stream":false,"max_tokens":512,
+            "chat_template_kwargs":{"enable_thinking":self.config.thinking}});
+        let endpoint=live.endpoint.clone();
+        let api_key=live.api_key.clone();
+        let client=self.client.clone();
+        let (send,recv)=mpsc::sync_channel(1);
+        thread::Builder::new().name("soulbot-local-llama".into()).spawn(move||{
+            let result=(||{
+                let response=client.post(format!("{endpoint}/v1/chat/completions")).bearer_auth(api_key)
+                    .json(&body).send().map_err(|_|EngineError::Protocol("Local llama-server inference request failed."))?;
+                let value=bounded_json(response)?;
+                value.pointer("/choices/0/message/content").and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty())
+                    .map(str::to_owned).ok_or(EngineError::Protocol("Local llama-server returned no text."))
+            })();
+            let _=send.send(result);
+        }).map_err(|e|io_at("Could not run local llama inference worker",e))?;
+        let start=Instant::now();
+        loop{
+            if let Err(e)=check_cancel(cancel){
+                // Stop the pending generation promptly, including servers that ignore a closed socket.
+                server.take();return Err(e);
+            }
+            if start.elapsed()>=LLAMA_REPLY_TIMEOUT{
+                server.take();return Err(EngineError::TimedOut("llama-server inference"));
+            }
+            match recv.recv_timeout(POLL_INTERVAL){
+                Ok(result)=>{
+                    if let Err(e)=check_cancel(cancel){server.take();return Err(e);}
+                    return result;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout)=>{},
+                Err(mpsc::RecvTimeoutError::Disconnected)=>{
+                    server.take();return Err(EngineError::Protocol("The local llama inference worker stopped unexpectedly."));
+                }
+            }
+        }
+    }
+}
+fn bounded_json(response:Response)->Result<Value,EngineError>{
+    if !response.status().is_success(){return Err(EngineError::HttpStatus(response.status().as_u16()));}
+    let mut blob=Vec::new();
+    response.take(MAX_LLAMA_JSON as u64+1).read_to_end(&mut blob).map_err(|_|EngineError::Protocol("Could not read local llama response."))?;
+    if blob.len()>MAX_LLAMA_JSON{ return Err(EngineError::Protocol("Local llama response is too large.")); }
+    serde_json::from_slice(&blob).map_err(|_|EngineError::Protocol("Local llama response is not valid JSON."))
+}
+
+}
+#[cfg(feature = "native-http")]
+pub use native_http::{LlamaConfig, LlamaRuntime, LocalVoiceRuntime};
+

@@ -100,17 +100,20 @@ impl TalkCoordinator {
             self.verify(&job)?;
             let wav=wav.map_err(TalkError::Engine)?;
             validate_wave(&wav)?;
-            let mut state=self.state();
-            if !Self::is_current(&state,&job) {return Err(TalkError::Cancelled);}
-            state.history.push(user);
-            state.history.push(ChatMessage{role:"assistant",content:reply.clone()});
-            let excess=state.history.len().saturating_sub(8);
-            state.history.drain(..excess);
             Ok(TalkReply{transcript,reply,wav})
         })();
         let mut state=self.state();
-        if Self::is_current(&state,&job) {state.active=None;}
-        else if result.is_ok() {return Err(TalkError::Cancelled);}
+        if Self::is_current(&state,&job) {
+            if let Ok(turn)=&result {
+                if !turn.wav.is_empty(){
+                    state.history.push(ChatMessage{role:"user",content:turn.transcript.clone()});
+                    state.history.push(ChatMessage{role:"assistant",content:turn.reply.clone()});
+                    let excess=state.history.len().saturating_sub(8);
+                    state.history.drain(..excess);
+                }
+            }
+            state.active=None;
+        } else if result.is_ok() {return Err(TalkError::Cancelled);}
         result
     }
     /// Barge-in cancels the answer in progress without dropping completed conversation turns.

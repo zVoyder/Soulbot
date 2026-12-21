@@ -8,3 +8,9 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"], optional = true }
+serde_json = { version = "1", optional = true }
+getrandom = { version = "0.3", optional = true }
+
+[features]
+native-http = ["dep:reqwest", "dep:serde_json", "dep:getrandom"]

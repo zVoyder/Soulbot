@@ -1,0 +1,137 @@
+#![cfg(unix)]
+use soulbot_core::engines::{EngineError,PiperConfig,WhisperConfig};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+use std::thread;
+use std::time::{Duration,Instant};
+
+static COUNTER:AtomicU64=AtomicU64::new(0);
+struct Fixture(PathBuf);
+impl Fixture {
+ fn new()->Self{
+  let dir=std::env::temp_dir().join(format!("soulbot-engines-test-{}-{}",std::process::id(),COUNTER.fetch_add(1,Ordering::Relaxed)));
+  fs::create_dir(&dir).unwrap();Self(dir)
+ }
+ fn write(&self,name:&str,bytes:impl AsRef<[u8]>)->PathBuf{
+  let path=self.0.join(name);fs::write(&path,bytes).unwrap();path
+ }
+ fn executable(&self,name:&str,source:&str)->PathBuf{
+  let path=self.write(name,source);let mut p=fs::metadata(&path).unwrap().permissions();
+  p.set_mode(0o700);fs::set_permissions(&path,p).unwrap();path
+ }
+}
+impl Drop for Fixture{
+ fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}
+}
+fn wave()->Vec<u8>{
+ let mut out=b"RIFF".to_vec();
+ out.extend(38u32.to_le_bytes());out.extend(b"WAVEfmt ");out.extend(16u32.to_le_bytes());
+ out.extend(1u16.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(16000u32.to_le_bytes());
+ out.extend(32000u32.to_le_bytes());out.extend(2u16.to_le_bytes());out.extend(16u16.to_le_bytes());
+ out.extend(b"data");out.extend(2u32.to_le_bytes());out.extend([0,0]);out
+}
+#[test]
+fn whisper_and_piper_speech_use_real_local_fixture_processes(){
+ let f=Fixture::new();
+ let model=f.write("speech model.ggml",b"fixture");
+ let whisper=f.executable("fake-whisper",r#"#!/bin/sh
+set -eu
+test -z "${DISCORD_TOKEN:-}"
+test "$1" = -m
+test -f "$2"
+test "$3" = -f
+test -f "$4"
+test "$5" = -l
+test "$6" = it
+test "$7" = -otxt
+test "$8" = -of
+printf 'Ciao Soulbot!\n' > "$9.txt"
+"#);
+ let cancel=AtomicBool::new(false);
+ let config=WhisperConfig{executable:whisper,model,language:Some("it".into())};
+ assert_eq!(config.transcribe(&wave(),&cancel).unwrap(),"Ciao Soulbot!");
+
+ let model=f.write("voice model.onnx",wave());
+ f.write("voice model.onnx.json",b"{}");
+ let piper=f.executable("fake-piper",r#"#!/bin/sh
+set -eu
+test -z "${DISCORD_TOKEN:-}"
+test "$1" = -m
+test -f "$2"
+test "$3" = -f
+test "$5" = -c
+test -f "$6"
+IFS= read -r message
+test "$message" = 'Ciao; $(not a shell) a capo'
+cp -- "$2" "$4"
+"#);
+ let config=PiperConfig{executable:piper,model,config:None};
+ assert_eq!(config.synthesize("Ciao; $(not a shell)\na capo",&cancel).unwrap(),wave());
+}
+#[test]
+fn rejects_bad_inputs_and_stops_a_running_speech_process(){
+ let f=Fixture::new();
+ let model=f.write("speech model.ggml",b"fixture");
+ let slow=f.executable("fake-slow-whisper","#!/bin/sh\nexec sleep 30\n");
+ let config=WhisperConfig{executable:slow,model,language:None};
+ let cancel=AtomicBool::new(false);
+ assert!(matches!(config.transcribe(b"not a WAV",&cancel),Err(EngineError::InvalidInput(_))));
+ let started=Instant::now();
+ thread::scope(|scope|{
+  scope.spawn(||{thread::sleep(Duration::from_millis(100));cancel.store(true,Ordering::Release);});
+  assert!(matches!(config.transcribe(&wave(),&cancel),Err(EngineError::Cancelled)));
+ });
+ assert!(started.elapsed()<Duration::from_secs(3));
+}
+
+#[cfg(feature="native-http")]
+#[test]
+fn authenticated_llama_loopback_is_warm_and_restarts_after_cancellation(){
+ use soulbot_core::engines::{LlamaRuntime,LlamaConfig};
+ use soulbot_core::ChatMessage;
+ let f=Fixture::new();
+ let model=f.write("chat model.gguf",b"fixture");
+ let executable=f.executable("fake-llama",r#"#!/usr/bin/env python3
+import http.server, json, os, sys, time
+args = sys.argv[1:]
+def arg(name): return args[args.index(name)+1]
+assert arg('--host') == '127.0.0.1'
+assert '--no-webui' in args
+assert 'DISCORD_TOKEN' not in os.environ
+with open(arg('--api-key-file'), encoding='ascii') as f: token = f.read().strip()
+assert len(token) == 64
+class Handler(http.server.BaseHTTPRequestHandler):
+ def verify(self): return self.headers['Authorization'] == 'Bearer ' + token
+ def output(self, status, value):
+  data = json.dumps(value).encode()
+  self.send_response(status);self.send_header('Content-Length', str(len(data)));self.end_headers();self.wfile.write(data)
+ def do_GET(self):
+  if not self.verify(): return self.output(401,{})
+  assert self.path == '/v1/models'
+  return self.output(200, {'data': [{'id':arg('--alias')}]})
+ def do_POST(self):
+  if not self.verify(): return self.output(401,{})
+  assert self.path == '/v1/chat/completions'
+  body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  assert body['model'] == arg('--alias') and body['chat_template_kwargs']['enable_thinking'] is False
+  if body['messages'][-1]['content'] == 'wait': time.sleep(30)
+  return self.output(200, {'choices':[{'message':{'content':str(os.getpid())}}]})
+http.server.HTTPServer(('127.0.0.1', int(arg('--port'))), Handler).serve_forever()
+"#);
+ let llama=LlamaRuntime::new(LlamaConfig{executable,model,model_id:"fixture-chat".into(),context_size:None,thinking:false}).unwrap();
+ let cancel=AtomicBool::new(false);
+ let reply=|text:&str|llama.reply(&[ChatMessage{role:"user",content:text.into()}],&cancel);
+ let first=reply("start").unwrap();
+ assert_eq!(first,reply("same server").unwrap());
+ let started=Instant::now();
+ thread::scope(|scope|{
+  scope.spawn(||{thread::sleep(Duration::from_millis(150));cancel.store(true,Ordering::Release);});
+  assert!(matches!(reply("wait"),Err(EngineError::Cancelled)));
+ });
+ assert!(started.elapsed()<Duration::from_secs(3));
+ cancel.store(false,Ordering::Release);
+ assert_ne!(first,reply("restart").unwrap());
+}
+
