@@ -1,0 +1,57 @@
+:root {
+  color-scheme: dark;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  color: #ebeeef;
+  background: #101318;
+  font-size: 15px;
+  --card: #191d25;
+  --line: #323945;
+  --secondary: #a7b0be;
+  --accent: #88e6bd;
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 290px; }
+.shell { width: min(840px, 100%); margin: 0 auto; padding: 28px clamp(14px, 4vw, 36px) 36px; }
+.masthead, .brand, .voice-heading, .transcript-heading, .controls { display: flex; align-items: center; gap: 14px; }
+.masthead, .voice-heading, .transcript-heading { justify-content: space-between; }
+.masthead { margin-bottom: 24px; }
+.mark { width: 42px; height: 42px; display: grid; place-items: center; border: 1px solid #417563; border-radius: 12px; color: var(--accent); background: #1d3832; font-size: 24px; }
+h1, h2, p { margin: 0; }
+h1 { font-size: 1.65rem; line-height: 1.1; }
+h2 { font-size: 1.22rem; }
+.eyebrow { color: #9dcbb4; font-weight: 650; font-size: .68rem; letter-spacing: .14em; margin-bottom: 5px; }
+.preview { color: var(--secondary); border: 1px solid var(--line); padding: 5px 9px; border-radius: 15px; font-size: .76rem; flex-shrink: 0; }
+.console, .transcript { border-radius: 15px; background: var(--card); border: 1px solid var(--line); }
+.console { padding: clamp(14px, 3vw, 22px); margin-bottom: 15px; }
+.voice-heading { align-items: flex-start; }
+.detail { color: var(--secondary); margin-top: 6px; line-height: 1.48; font-size: .89rem; }
+.status { display: inline-flex; gap: 7px; align-items: center; padding: 5px 9px; border: 1px solid var(--line); border-radius: 15px; color: #c7d1dc; font-size: .77rem; white-space: nowrap; }
+.status-dot { width: 7px; height: 7px; border-radius: 50%; background: #9da9b6; }
+.status[data-stage="listening"] .status-dot, .status[data-stage="speaking"] .status-dot { background: var(--accent); box-shadow: 0 0 8px #88e6bd88; }
+.status[data-stage="recording"] .status-dot, .status[data-stage="error"] .status-dot { background: #ff9a94; }
+.status[data-stage="thinking"] .status-dot, .status[data-stage="transcribing"] .status-dot, .status[data-stage="warming"] .status-dot { background: #f2c774; }
+.devices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 18px 0 7px; }
+label { min-width: 0; display: flex; flex-direction: column; gap: 6px; font-weight: 620; font-size: .85rem; }
+select { width: 100%; color: #ecf1f3; background: #11151b; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.device-note { font-size: .76rem; color: var(--secondary); line-height: 1.5; }
+.controls { gap: 9px; margin-top: 16px; }
+.button { font: inherit; font-size: .86rem; font-weight: 690; min-height: 35px; min-width: 69px; padding: 6px 12px; border: 1px solid transparent; border-radius: 8px; cursor: pointer; }
+.button-primary { background: var(--accent); color: #123025; }
+.button-primary:not(:disabled):hover { background: #aff5d5; }
+.button-secondary { background: #202630; color: #e8ebee; border-color: var(--line); }
+.button-secondary:not(:disabled):hover { background: #293441; }
+.button:disabled { opacity: .48; cursor: default; }
+.button-small { min-height: 28px; min-width: 54px; font-size: .76rem; }
+:focus-visible { outline: 2px solid #b1f5d6; outline-offset: 3px; }
+#status-message { color: #d3dae2; min-width: 0; overflow-wrap: anywhere; font-size: .82rem; padding-left: 3px; }
+.transcript { padding: clamp(14px, 3vw, 22px); }
+.transcript-surface { border: 1px solid var(--line); border-radius: 8px; background: #12161d; min-height: 92px; max-height: 290px; overflow: auto; margin: 12px 0 7px; }
+.empty { padding: 16px; color: var(--secondary); font-size: .83rem; }
+.entries { margin: 0; padding: 0; list-style: none; }
+.entries li { display: grid; grid-template-columns: minmax(64px, 84px) minmax(0, 1fr); gap: 8px; padding: 9px 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.entries li + li { border-top: 1px solid #292f38; }
+.entries .role { font-weight: 650; color: var(--accent); }
+.entries li[data-role="user"] .role { color: #c0cad7; }
+@media (max-width: 480px) { .devices { grid-template-columns: 1fr; gap: 10px; } .controls { flex-wrap: wrap; } #status-message { flex-basis: 100%; padding: 2px 0; } .preview { font-size: .68rem; } .status { padding: 4px 7px; } }
+
+

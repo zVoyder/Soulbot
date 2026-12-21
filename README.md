@@ -4,9 +4,10 @@ Soulbot is a local voice companion for Windows. Press **Talk** to speak to a cha
 
 ## Development status
 
-**The first release is now targeting Rust + Tauri.** The Rust core owns cancellable local voice turns, audio validation, and session boundaries. The Tauri WebView shell must still pass actual Windows microphone, headset, tray and installer tests. A fixture test is not a real inference benchmark, and no Windows release is available.
+**The first release is now targeting Rust + Tauri.** The Rust core owns cancellable local voice turns, audio validation, and session boundaries. The Tauri desktop shell is wired to local Whisper, llama-server and Piper. The Rust suite and simulated WebView bridge pass, and the shell passes a Windows MSVC-target code check. The app still needs physical Windows audio, release packaging, live Discord, and update verification. No Windows release is available.
 
-- Rust core: `cargo test --manifest-path rust-core/Cargo.toml`
+- Rust core, including local process fixtures: `cargo test --locked --manifest-path rust-core/Cargo.toml --features native-http`.
+- Rust desktop: see the [Tauri development setup](rust-desktop/README.md). Run simulated bridge checks with `node --test rust-desktop/test/bridge.test.cjs`.
 - The TypeScript/Electron files in this repository are an earlier reference prototype, not the release target. Its earlier checks can be run with `npm ci` and `npm test`. They do not prove Rust feature parity.
 - Current gates: real local Whisper/LLM/Piper engines, persistent characters and model catalogue in the Rust application, approved Discord voice integration, and the signed update path.
 

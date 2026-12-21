@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; media-src blob:; connect-src ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; form-action 'none'">
+  <title>Soulbot · Desktop</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./tauri-bridge.js"></script>
+  <script defer src="./renderer.js"></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="masthead">
+      <div class="brand">
+        <div class="mark" aria-hidden="true">◈</div>
+        <div><p class="eyebrow">SOULBOT / DESKTOP</p><h1>Soulbot</h1></div>
+      </div>
+      <span class="preview">Rust development preview</span>
+    </header>
+
+    <section class="console" aria-labelledby="voice-title">
+      <div class="voice-heading">
+        <div>
+          <p class="eyebrow">MICROPHONE SESSION</p>
+          <h2 id="voice-title">Talk to your character</h2>
+          <p id="talk-character" class="talk-character" hidden></p>
+          <p class="detail">Uses configured local engines. This desktop preview does not connect to Discord.</p>
+        </div>
+        <span class="status" id="status-pill" data-stage="idle"><span class="status-dot" aria-hidden="true"></span><span id="status-label">Idle</span></span>
+      </div>
+
+      <div class="devices">
+        <label for="microphone">Microphone
+          <select id="microphone"><option value="default">System default</option></select>
+        </label>
+        <label for="output">Playback
+          <select id="output"><option value="default">System default</option></select>
+        </label>
+      </div>
+      <p class="device-note" id="device-note">Capturing audio begins only when you choose Talk.</p>
+
+      <div class="controls">
+        <button id="talk" class="button button-primary" type="button">Talk</button>
+        <button id="stop" class="button button-secondary" type="button" disabled>Stop</button>
+        <p id="status-message" role="status" aria-live="polite">Microphone off.</p>
+      </div>
+    </section>
+
+    <section class="transcript" aria-labelledby="transcript-title">
+      <header class="transcript-heading">
+        <div>
+          <p class="eyebrow">CURRENT SESSION</p>
+          <h2 id="transcript-title">Live Transcript</h2>
+        </div>
+        <button id="clear" class="button button-secondary button-small" type="button" disabled>Clear</button>
+      </header>
+      <div class="transcript-surface">
+        <p class="empty" id="transcript-empty">Finished utterances and replies appear here.</p>
+        <ol class="entries" id="transcript-list" aria-live="polite" aria-label="Conversation transcript"></ol>
+      </div>
+      <p class="device-note">This view clears on close and does not archive audio.</p>
+    </section>
+  </main>
+</body>
+</html>
