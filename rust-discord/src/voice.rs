@@ -680,3 +680,33 @@ mod tests {
         assert_eq!(parse_consent("yes"), None);
     }
 }
+
+#[cfg(test)]
+pub(crate) fn test_frame() -> (Arc<VoiceFrame>, impl Fn()) {
+    let source = Channel {
+        guild: 10,
+        channel: 100,
+    };
+    let speaker = 2;
+    let mut policy = DiscordPolicy::new(0, 1, [10], [source]);
+    let route = policy.join_voice(source, 1, true, true).unwrap();
+    let mut state = Session {
+        policy,
+        route: Some(route),
+        entries: BTreeMap::new(),
+        stamp: 0,
+    };
+    assert!(state.set_consent(route, speaker, VoiceConsent::LiveOnly));
+    let stamp = state.stamp;
+    let sessions = Arc::new(Mutex::new(state));
+    let frame = Arc::new(VoiceFrame {
+        source,
+        speaker,
+        pcm: vec![],
+        route,
+        sessions: sessions.clone(),
+        stamp,
+    });
+    let disconnect = move || sessions.lock().unwrap().disconnect(route);
+    (frame, disconnect)
+}
