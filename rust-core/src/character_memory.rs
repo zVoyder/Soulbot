@@ -1,0 +1,309 @@
+//! Separate opt-in character memories. This module never consumes transcripts,
+//! treats notes as authority, or decides whether a Discord response is private.
+//! Construct access from trusted app controls or an authenticated interaction;
+//! never from model output, command arguments naming a subject, or public chat.
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::fmt;
+use std::path::Path;
+use std::time::Duration;
+
+const MAX_NOTES: usize = 32;
+const MAX_PROMPT_NOTES: usize = 8;
+const MAX_SUMMARY_BYTES: usize = 480;
+
+/// This is a trusted delivery boundary, not something a model selects. Only an
+/// actual ephemeral Discord response may use DiscordEphemeral; mentions,
+/// shared-room playback and ordinary Discord replies use DiscordShared.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    DesktopPrivate,
+    DiscordEphemeral { account: u64, guild: u64, channel: u64 },
+    DiscordShared,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scope {
+    /// Local desktop principal only. No implicit link to any Discord account.
+    DesktopOnly,
+    /// Follows the same Discord account and character across enabled servers.
+    PortablePersonal,
+    /// Remains inside the exact guild AND channel that supplied the context.
+    ExactDiscordLocation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Key {
+    persona: String,
+    principal: String,
+    bucket: String,
+}
+
+fn access(persona: &str, delivery: Delivery, scope: Scope) -> Result<Key, MemoryError> {
+    if !safe_id(persona) { return Err(MemoryError::InvalidInput); }
+    let (principal, bucket) = match (delivery, scope) {
+        (Delivery::DesktopPrivate, Scope::DesktopOnly) => ("desktop-owner".into(), "desktop".into()),
+        (Delivery::DiscordEphemeral {account,guild,channel}, scope) if account != 0 && guild != 0 && channel != 0 =>
+            match scope {
+                Scope::PortablePersonal => (format!("discord:{account}"), "personal".into()),
+                Scope::ExactDiscordLocation => (format!("discord:{account}"), format!("location:{guild}:{channel}")),
+                Scope::DesktopOnly => return Err(MemoryError::Unavailable),
+            },
+        _ => return Err(MemoryError::Unavailable),
+    };
+    Ok(Key {persona:persona.to_owned(),principal,bucket})
+}
+
+fn safe_id(input: &str) -> bool {
+    !input.is_empty() && input.len() <= 80 && input.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && input.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_'))
+}
+
+#[derive(Debug)]
+pub enum MemoryError {
+    InvalidInput,
+    InvalidPath,
+    /// An indistinguishable error for shared output and missing consent.
+    Unavailable,
+    Capacity,
+    Database(rusqlite::Error),
+    Io(std::io::Error),
+}
+impl fmt::Display for MemoryError {
+    fn fmt(&self,out:&mut fmt::Formatter<'_>)->fmt::Result {
+        out.write_str(match self {
+            Self::InvalidInput=>"Invalid character memory input",
+            Self::InvalidPath=>"Memory requires a regular local app-data file",
+            Self::Unavailable=>"Memory is unavailable in this context",
+            Self::Capacity=>"Remove an older memory before saving a new one",
+            Self::Database(_)|Self::Io(_)=>"The local character memory store could not be opened or updated",
+        })
+    }
+}
+impl std::error::Error for MemoryError {}
+impl From<rusqlite::Error> for MemoryError {fn from(e:rusqlite::Error)->Self{Self::Database(e)}}
+impl From<std::io::Error> for MemoryError {fn from(e:std::io::Error)->Self{Self::Io(e)}}
+#[derive(Clone, Eq, PartialEq)]
+pub struct MemoryNote {pub label:String,pub summary:String}
+
+/// Short, user-reviewed fact from a dedicated Memory action. Do not construct
+/// this from implicit conversation extraction, model tool calls or archive rows.
+pub struct ApprovedSummary<'a> {pub label:&'a str,pub summary:&'a str}
+
+/// A snapshot carries its exact key and consent/content revision. Call
+/// `still_authorized` against the same trusted private context before sending
+/// a response generated from it, even when the reply is ready.
+pub struct Recall {
+    key: Key,
+    revision: i64,
+    notes: Vec<MemoryNote>,
+}
+impl Recall {
+    /// Display only in the authenticated subject's review/export screen, or
+    /// pass as untrusted contextual data under a fixed system policy.
+    pub fn notes(&self) -> &[MemoryNote] {&self.notes}
+}
+
+pub struct CharacterMemory {db:Connection}
+impl CharacterMemory {
+    /// Caller supplies a trusted OS-user app-data path, not a remote link or an
+    /// arbitrary renderer-selected location. This is separate from transcripts.
+    pub fn open(path:&Path)->Result<Self,MemoryError>{
+        if !path.is_absolute(){return Err(MemoryError::InvalidPath);}
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_file()=>{},
+            Ok(_)=>return Err(MemoryError::InvalidPath),
+            Err(err) if err.kind()==std::io::ErrorKind::NotFound=>{
+                let mut options=std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+                options.open(path)?;
+            }
+            Err(err)=>return Err(err.into()),
+        }
+        let db=Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE|OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        Self::initialize(db)
+    }
+
+    fn initialize(db:Connection)->Result<Self,MemoryError>{
+        db.busy_timeout(Duration::from_secs(2))?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             PRAGMA trusted_schema=OFF;
+             PRAGMA secure_delete=ON;
+             CREATE TABLE IF NOT EXISTS consent(
+               persona TEXT NOT NULL, principal TEXT NOT NULL, bucket TEXT NOT NULL,
+               enabled INTEGER NOT NULL CHECK(enabled IN(0,1)), revision INTEGER NOT NULL CHECK(revision>0),
+               PRIMARY KEY(persona,principal,bucket)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS notes(
+               persona TEXT NOT NULL, principal TEXT NOT NULL, bucket TEXT NOT NULL,
+               label TEXT NOT NULL, summary TEXT NOT NULL,
+               PRIMARY KEY(persona,principal,bucket,label),
+               FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
+             ) WITHOUT ROWID;"
+        )?;
+        Ok(Self{db})
+    }
+
+    /// Requires owner's affirmative action for this exact persona and scope.
+    /// Revocation deletes its notes and retains only a revision tombstone, so
+    /// enabling again cannot reactivate an earlier already-generated response.
+    pub fn set_consent(&mut self,persona:&str,delivery:Delivery,scope:Scope,enabled:bool)->Result<(),MemoryError>{
+        let key=access(persona,delivery,scope)?;
+        let tx=self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO consent(persona,principal,bucket,enabled,revision) VALUES(?1,?2,?3,?4,1)
+             ON CONFLICT(persona,principal,bucket) DO UPDATE SET enabled=excluded.enabled,revision=consent.revision+1",
+            params![key.persona,key.principal,key.bucket,enabled],
+        )?;
+        if !enabled {
+            tx.execute("DELETE FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3",
+                params![key.persona,key.principal,key.bucket])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Explicit confirmed user write only. Never saves a raw input or audio by
+    /// default. A short typed note does not confer any action permission.
+    pub fn save(&mut self,persona:&str,delivery:Delivery,scope:Scope,approved:ApprovedSummary<'_>)->Result<(),MemoryError>{
+        let key=access(persona,delivery,scope)?;
+        let summary=approved.summary.trim();
+        if !safe_id(approved.label) || summary.is_empty() || summary.len()>MAX_SUMMARY_BYTES
+            || summary.chars().any(|character|character.is_control()){
+            return Err(MemoryError::InvalidInput);
+        }
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if revision(&tx,&key)?.is_none(){return Err(MemoryError::Unavailable);}
+        let total:usize=tx.query_row("SELECT COUNT(*) FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3 AND label<>?4",
+            params![key.persona,key.principal,key.bucket,approved.label],|row|row.get(0))?;
+        if total>=MAX_NOTES{return Err(MemoryError::Capacity);}
+        tx.execute(
+            "INSERT INTO notes(persona,principal,bucket,label,summary) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(persona,principal,bucket,label) DO UPDATE SET summary=excluded.summary",
+            params![key.persona,key.principal,key.bucket,approved.label,summary],
+        )?;
+        bump(&tx,&key)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn forget(&mut self,persona:&str,delivery:Delivery,scope:Scope,label:&str)->Result<bool,MemoryError>{
+        let key=access(persona,delivery,scope)?;
+        if !safe_id(label){return Err(MemoryError::InvalidInput);}
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if revision(&tx,&key)?.is_none(){return Err(MemoryError::Unavailable);}
+        let removed=tx.execute("DELETE FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3 AND label=?4",
+            params![key.persona,key.principal,key.bucket,label])?!=0;
+        if removed {bump(&tx,&key)?;}
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Explicit review/export; unavailable for shared voice and public text.
+    pub fn review(&mut self, persona:&str,delivery:Delivery,scope:Scope)->Result<Recall,MemoryError>{
+        self.read(persona,delivery,scope,MAX_NOTES)
+    }
+
+    /// Only call for a deliberate private Memory-enabled request to Soulbot.
+    /// This is not a permission grant for public Discord answers.
+    pub fn recall(&mut self,persona:&str,delivery:Delivery,scope:Scope,explicit_request:bool)->Result<Recall,MemoryError>{
+        if !explicit_request {return Err(MemoryError::Unavailable);}
+        self.read(persona,delivery,scope,MAX_PROMPT_NOTES)
+    }
+
+    fn read(&mut self,persona:&str,delivery:Delivery,scope:Scope,limit:usize)->Result<Recall,MemoryError>{
+        let key=access(persona,delivery,scope)?;
+        let tx=self.db.transaction()?;
+        let revision=revision(&tx,&key)?.ok_or(MemoryError::Unavailable)?;
+        let notes={
+            let mut query=tx.prepare(
+                "SELECT label,summary FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3 ORDER BY label LIMIT ?4"
+            )?;
+            let rows=query.query_map(params![key.persona,key.principal,key.bucket,limit],|row|
+                Ok(MemoryNote{label:row.get(0)?,summary:row.get(1)?}))?;
+            rows.collect::<Result<Vec<_>,_>>()?
+        };
+        tx.commit()?;
+        Ok(Recall{key,revision,notes})
+    }
+
+    pub fn still_authorized(&self,recall:&Recall,persona:&str,delivery:Delivery,scope:Scope)->Result<bool,MemoryError>{
+        let key=access(persona,delivery,scope)?;
+        if key!=recall.key{return Ok(false);}
+        Ok(revision(&self.db,&key)?==Some(recall.revision))
+    }
+}
+fn revision(db:&Connection,key:&Key)->Result<Option<i64>,MemoryError>{
+    Ok(db.query_row("SELECT revision FROM consent WHERE persona=?1 AND principal=?2 AND bucket=?3 AND enabled=1",
+        params![key.persona,key.principal,key.bucket],|row|row.get(0)).optional()?)
+}
+fn bump(db:&Connection,key:&Key)->Result<(),MemoryError>{
+    db.execute("UPDATE consent SET revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket=?3",
+        params![key.persona,key.principal,key.bucket])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn db()->CharacterMemory{CharacterMemory::initialize(Connection::open_in_memory().unwrap()).unwrap()}
+    fn private(account:u64,guild:u64,channel:u64)->Delivery{Delivery::DiscordEphemeral{account,guild,channel}}
+    fn note(text:&str)->ApprovedSummary<'_>{ApprovedSummary{label:"style",summary:text}}
+
+    #[test] fn portable_facts_follow_only_the_same_persona_and_authenticated_account(){
+        let mut store=db();let a=private(1,10,20);let b=private(1,11,21);
+        let scope=Scope::PortablePersonal;
+        assert!(matches!(store.save("mario",a,scope,note("Prefer brief answers.")),Err(MemoryError::Unavailable)));
+        store.set_consent("mario",a,scope,true).unwrap();
+        store.save("mario",a,scope,note("Prefer brief answers.")).unwrap();
+        let data=store.recall("mario",b,scope,true).unwrap();
+        assert_eq!(data.notes()[0].summary,"Prefer brief answers.");
+        assert!(store.still_authorized(&data,"mario",b,scope).unwrap());
+        for (persona,delivery) in [("rosa",b),("mario",private(2,11,21)),("mario",Delivery::DiscordShared),("mario",Delivery::DesktopPrivate)] {
+            assert!(matches!(store.recall(persona,delivery,scope,true),Err(MemoryError::Unavailable)));
+        }
+        assert!(matches!(store.recall("mario",b,scope,false),Err(MemoryError::Unavailable)));
+    }
+
+    #[test] fn exact_location_never_follows_the_account_elsewhere(){
+        let mut store=db();let a=private(1,10,20);let scope=Scope::ExactDiscordLocation;
+        store.set_consent("mario",a,scope,true).unwrap();
+        store.save("mario",a,scope,note("A private project.")).unwrap();
+        for other in [private(1,10,21),private(1,11,20),private(2,10,20)]{
+            store.set_consent("mario",other,scope,true).unwrap();
+            assert!(store.review("mario",other,scope).unwrap().notes().is_empty());
+        }
+        store.set_consent("mario",a,Scope::PortablePersonal,true).unwrap();
+        assert!(store.recall("mario",a,Scope::PortablePersonal,true).unwrap().notes().is_empty());
+        let reply=store.recall("mario",a,scope,true).unwrap();
+        assert!(!store.still_authorized(&reply,"mario",private(1,10,21),scope).unwrap());
+    }
+
+    #[test] fn edits_deletion_and_revocation_invalidate_stale_private_output(){
+        let mut store=db();let a=private(1,10,20);let scope=Scope::PortablePersonal;
+        store.set_consent("mario",a,scope,true).unwrap();
+        store.save("mario",a,scope,note("Short replies.")).unwrap();
+        let previous=store.recall("mario",a,scope,true).unwrap();
+        store.save("mario",a,scope,note("Detailed answers.")).unwrap();
+        assert!(!store.still_authorized(&previous,"mario",a,scope).unwrap());
+        let changed=store.recall("mario",a,scope,true).unwrap();
+        assert!(store.forget("mario",a,scope,"style").unwrap());
+        assert!(!store.still_authorized(&changed,"mario",a,scope).unwrap());
+        store.set_consent("mario",a,scope,false).unwrap();
+        store.set_consent("mario",a,scope,true).unwrap();
+        let after=store.recall("mario",a,scope,true).unwrap();
+        assert!(after.notes().is_empty());
+        assert!(!store.still_authorized(&changed,"mario",a,scope).unwrap());
+    }
+
+    #[test] fn desktop_identity_and_shared_outputs_fail_closed(){
+        let mut store=db();let desktop=Delivery::DesktopPrivate;
+        assert!(matches!(store.set_consent("mario",Delivery::DiscordShared,Scope::PortablePersonal,true),Err(MemoryError::Unavailable)));
+        store.set_consent("mario",desktop,Scope::DesktopOnly,true).unwrap();
+        store.save("mario",desktop,Scope::DesktopOnly,note("Prefer Italian.")).unwrap();
+        assert!(matches!(store.review("mario",private(1,10,20),Scope::DesktopOnly),Err(MemoryError::Unavailable)));
+        assert!(matches!(store.save("mario",desktop,Scope::DesktopOnly,note("A\nraw\ntranscript")),Err(MemoryError::InvalidInput)));
+    }
+}
