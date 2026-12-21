@@ -1,1 +1,15 @@
-{"name":"discord-local-voice","private":true,"type":"module","engines":{"node":">=24.0.0"},"scripts":{"test":"node --test test/*.test.ts"}}
+{
+  "name": "soulbot",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.17.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "discord.js": "14.25.1",
+    "@discordjs/voice": "0.19.2"
+  }
+}

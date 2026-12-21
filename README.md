@@ -1,15 +1,15 @@
-# Discord Local Voice
+# Soulbot
 
-Progetto privato, separato da Dot Bridge: un assistente vocale Discord self-hosted per Windows. Il PC esegue trascrizione, modelli e sintesi. La connessione vocale passa comunque da Discord; non è un'app di chiamate offline. Non usa Dot, né la sintesi predefinita di Windows.
+Soulbot is a local voice companion for Windows. Press **Talk** to speak to a character on your PC without a Discord account. Discord is an optional additional place to use the same character. Speech recognition, language models, and voice synthesis run on your PC. Discord audio still travels through Discord when you use that integration.
 
-## Stato
+## Development status
 
-Questo primo commit implementa e testa il coordinatore conversazionale e gli stati di attivazione in TypeScript, più un archivio SQLite locale per i ricordi con consenso. **Non è ancora un bot che si connette a Discord, né un installer Windows.** L'integrazione DAVE, la ricezione reale, il tray e i download sono passaggi successivi. Niente token nel repository.
+This prototype contains a tested turn coordinator, on-demand runtime state machine, and consent-scoped SQLite memory. The Windows microphone, app installer, and live Discord round-trip are not yet verified.
 
 ```sh
 npm test
 ```
 
-Usare Node 24 o superiore. I test coprono riconoscimento del destinatario, precedenza fra richieste, cancellazione e ripresa, risultati asincroni tardivi, sovrapposizione fra interlocutori e cambio personaggio, caricamento solo su ingresso autorizzato e rilascio del runtime a uscita/disattivazione e isolamento/revoca dei ricordi.
+Node 24.17+ is the development baseline. The tests cover the latest addressed request, overlapping speakers, stale responses, persona switching, idle startup, independent desktop voice, and memory isolation/revocation.
 
-[Vedi architettura e prove di accettazione](docs/architecture.md).
+See the [architecture and acceptance checks](docs/architecture.md).

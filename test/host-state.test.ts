@@ -26,3 +26,20 @@ test('leave and disable abort the runtime and ignore late status events',()=>{
   assert.equal(active.signal.aborted,true);
   assert.equal(host.joined(true),undefined);
 });
+test('talk on Windows without Discord; joining never mixes the two routes',()=>{
+  const host=new HostStatus();
+  assert.equal(host.startDesktop(false),undefined);
+  const local=host.startDesktop(true)!;
+  assert.equal(host.route,'desktop');
+  assert.equal(host.discordArmed,false);
+  host.setEnabled(true);
+  assert.equal(local.signal.aborted,false);
+  assert.equal(host.joined(true),undefined);
+  assert.equal(host.report(local.revision,'listening'),true);
+  host.left();
+  assert.equal(local.signal.aborted,true);
+  assert.equal(host.state,'idle');
+  assert.ok(host.joined(true));
+  assert.equal(host.route,'discord');
+  assert.equal(host.startDesktop(true),undefined);
+});
