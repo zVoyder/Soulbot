@@ -50,6 +50,11 @@
       return app.core.invoke('pick_avatar',{id,bytes:Array.from(data)});
     },
     removeAvatar({id}) { return app.core.invoke('remove_avatar',{id}); },
+    archiveHistory({query}) { return app.core.invoke('archive_history',{query}); },
+    archiveSetConsent({personaId,enabled}) { return app.core.invoke('archive_set_consent',{personaId,enabled}); },
+    archiveDelete({personaId,id}) { return app.core.invoke('archive_delete',{personaId,id}); },
+    archiveClear({personaId}) { return app.core.invoke('archive_clear',{personaId}); },
+    onArchiveWarning(callback) { return listen('soulbot:archive-warning',callback); },
     models() { return app.core.invoke('models'); },
     downloadModel({id}) { return app.core.invoke('download_model',{id}); },
     cancelModel({id}) { return app.core.invoke('cancel_model',{id}); },

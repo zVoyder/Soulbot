@@ -1,6 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod archive;
 mod library;
+
+use archive::{ArchiveTicket, DesktopArchive, DesktopPersona, HistorySnapshot};
 
 use library::{Library, ModelView};
 use serde::Serialize;
@@ -35,13 +38,14 @@ struct Desktop {
     pending_capture: Mutex<Option<PendingCapture>>,
     runtime: Mutex<Option<ActiveRuntime>>,
     library: Arc<Library>,
+    archive: Arc<DesktopArchive>,
 }
 
-struct ActiveRuntime { engine: Arc<LocalVoiceRuntime>, soul: Arc<str> }
+struct ActiveRuntime { engine: Arc<LocalVoiceRuntime>, soul: Arc<str>, archive_ticket: Option<ArchiveTicket> }
 struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
 
 impl Desktop {
-    fn new(library: Library) -> Self {
+    fn new(library: Library, archive: DesktopArchive) -> Self {
         Self {
             coordinator: Arc::new(TalkCoordinator::new()),
             active_capture: Arc::new(AtomicU64::new(0)),
@@ -49,6 +53,7 @@ impl Desktop {
             pending_capture: Mutex::new(None),
             runtime: Mutex::new(None),
             library: Arc::new(library),
+            archive: Arc::new(archive),
         }
     }
 
@@ -140,7 +145,7 @@ fn configured_runtime(library: &Library, character: Option<Profile>, cancel:&Ato
         None => env::var("SOULBOT_SOUL").ok().filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
     };
-    Ok(ActiveRuntime { engine: Arc::new(engine), soul: Arc::from(soul.chars().take(8_000).collect::<String>()) })
+    Ok(ActiveRuntime { engine: Arc::new(engine), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None })
 }
 
 struct CaptureRuntime<'a> {
@@ -198,13 +203,21 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     }
     let library=Arc::clone(&desktop.library);
     let character=library.active();
+    let archive_ticket=match desktop.archive.ticket(&DesktopPersona::from_profile(character.as_ref())) {
+        Ok(ticket)=>ticket,
+        Err(_)=>{
+            let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:archive-warning","Could not open local transcript history. Nothing from this session will be saved.");
+            None
+        }
+    };
     let result=tauri::async_runtime::spawn_blocking(move || configured_runtime(&library, character, &cancel))
         .await.map_err(|_|"The local engine check stopped.".to_string()).and_then(|value| value);
     let mut slot=desktop.runtime_slot();
     let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
     if !pending.as_ref().is_some_and(|p|p.id==id){return Err("Talk was stopped.".into());}
     pending.take();
-    let runtime=result?;
+    let mut runtime=result?;
+    runtime.archive_ticket=archive_ticket;
     *slot=Some(runtime);
     desktop.active_capture.store(id,Ordering::SeqCst);
     Ok(id)
@@ -269,15 +282,16 @@ async fn talk(
         return Err("Invalid Talk request or audio length.".into());
     }
     let coordinator = Arc::clone(&desktop.coordinator);
-    let (runtime, soul) = {
+    let (runtime, soul, archive_ticket) = {
         let slot = desktop.runtime_slot();
         if desktop.active_capture.load(Ordering::SeqCst) != capture_id {
             return Err("Talk was stopped.".into());
         }
         let live=slot.as_ref().ok_or_else(|| "No local Talk runtime is active.".to_string())?;
-        (Arc::clone(&live.engine), Arc::clone(&live.soul))
+        (Arc::clone(&live.engine), Arc::clone(&live.soul), live.archive_ticket.clone())
     };
     let active = Arc::clone(&desktop.active_capture);
+    let archive=Arc::clone(&desktop.archive);
     tauri::async_runtime::spawn_blocking(move || {
         if active.load(Ordering::SeqCst) != capture_id {
             return Err("Talk was stopped.".into());
@@ -311,6 +325,13 @@ async fn talk(
                             message,
                         },
                     );
+                    if stage=="thinking" {
+                        if let Some(ticket)=archive_ticket.as_ref() {
+                            if archive.save_final(ticket,&request_id,transcript,||active.load(Ordering::SeqCst)==capture_id).is_err(){
+                                let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:archive-warning","This final caption could not be saved to local history.");
+                            }
+                        }
+                    }
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -438,6 +459,34 @@ fn cancel_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Resul
     desktop.library.cancel(&id)
 }
 
+#[tauri::command]
+fn archive_history(window:WebviewWindow,desktop:State<'_,Desktop>,query:Option<String>)->Result<HistorySnapshot,String>{
+    require_main(&window)?;
+    let persona=DesktopPersona::from_library(&desktop.library);
+    desktop.archive.history(&persona,query.as_deref())
+}
+#[tauri::command]
+fn archive_set_consent(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,enabled:bool)->Result<(),String>{
+    require_main(&window)?;
+    let persona=DesktopPersona::from_library(&desktop.library);
+    persona.check(&persona_id)?;
+    desktop.archive.set_consent(&persona,enabled)
+}
+#[tauri::command]
+fn archive_delete(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,id:String)->Result<bool,String>{
+    require_main(&window)?;
+    let persona=DesktopPersona::from_library(&desktop.library);
+    persona.check(&persona_id)?;
+    desktop.archive.delete(&persona,&id)
+}
+#[tauri::command]
+fn archive_clear(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String)->Result<usize,String>{
+    require_main(&window)?;
+    let persona=DesktopPersona::from_library(&desktop.library);
+    persona.check(&persona_id)?;
+    desktop.archive.clear(&persona)
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -445,11 +494,13 @@ fn main() {
             capture_cancel_pending,
             capture_end,
             talk_interrupt,
-            talk, characters, save_character, activate_character, pick_avatar, remove_avatar, models, download_model, cancel_model
+            talk, characters, save_character, activate_character, pick_avatar, remove_avatar, models, download_model, cancel_model,
+            archive_history, archive_set_consent, archive_delete, archive_clear
         ])
         .setup(|app| {
-            let library=Library::open(app.path().app_data_dir()?).map_err(std::io::Error::other)?;
-            app.manage(Desktop::new(library));
+            let root=app.path().app_data_dir()?;
+            let library=Library::open(root.clone()).map_err(std::io::Error::other)?;
+            app.manage(Desktop::new(library, DesktopArchive::new(root.join("transcripts.sqlite3"))));
             let open = MenuItem::with_id(app, "open", "Open Soulbot", true, None::<&str>)?;
             let hide = MenuItem::with_id(app, "hide", "Close workspace", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop", "Stop listening", true, None::<&str>)?;

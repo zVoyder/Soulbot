@@ -15,7 +15,7 @@ body { margin: 0; min-width: 290px; }
 .masthead, .brand, .voice-heading, .transcript-heading, .controls { display: flex; align-items: center; gap: 14px; }
 .masthead, .voice-heading, .transcript-heading { justify-content: space-between; }
 .masthead { margin-bottom: 24px; }
-.mark { width: 42px; height: 42px; display: grid; place-items: center; border: 1px solid #417563; border-radius: 12px; color: var(--accent); background: #1d3832; font-size: 24px; }
+.mark { flex-shrink: 0; }
 h1, h2, p { margin: 0; }
 h1 { font-size: 1.65rem; line-height: 1.1; }
 h2 { font-size: 1.22rem; }
@@ -101,3 +101,17 @@ select { width: 100%; color: #ecf1f3; background: #11151b; font: inherit; paddin
 @media (max-width: 540px) { .character-grid { grid-template-columns: 1fr; } }
 @media (max-width: 380px) { .field-grid { grid-template-columns: 1fr; } .page-heading { flex-wrap: wrap; } }
 
+
+/* Private desktop speech history. This does not control the live captions. */
+.history-controls { margin: 0 0 14px; }
+.history-opt-in { flex-direction: row; align-items: flex-start; line-height: 1.45; }
+.history-opt-in input { accent-color: var(--accent); width: 17px; height: 17px; margin: 1px 3px 0 0; flex-shrink: 0; }
+.history-controls .device-note { margin: 7px 0 0 26px; }
+.history-search { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: end; gap: 8px; margin-bottom: 8px; }
+.history-search input { width: 100%; min-width: 0; background: #11151b; color: #ecf1f3; font: inherit; font-weight: 450; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; }
+.history-search .button { min-width: 0; }
+.history-entries { list-style: none; display: grid; gap: 7px; margin: 0; padding: 0; }
+.history-entries li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 10px; background: var(--card); padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
+.history-entries time { color: var(--secondary); font-size: .73rem; }
+.history-entries p { white-space: pre-wrap; overflow-wrap: anywhere; color: #e6eaed; font-size: .9rem; margin-top: 3px; }
+@media (max-width: 400px) { .history-search { grid-template-columns: auto auto; } .history-search label { grid-column: 1 / -1; } }

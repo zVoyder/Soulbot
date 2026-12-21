@@ -12,3 +12,6 @@ pub mod profiles;
 pub mod catalogue;
 
 pub mod discord;
+
+#[cfg(feature="archive")]
+pub mod transcript_archive;

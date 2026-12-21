@@ -10,6 +10,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-soulbot-core = { path = "../rust-core", features = ["native-http", "profiles", "catalogue"] }
+soulbot-core = { path = "../rust-core", features = ["native-http", "profiles", "catalogue", "archive"] }
 tauri = { version = "=2.13.1", features = ["tray-icon"] }
 

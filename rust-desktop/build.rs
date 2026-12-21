@@ -7,6 +7,7 @@ fn main() {
             "talk_interrupt",
             "talk",
             "characters", "save_character", "activate_character", "pick_avatar", "remove_avatar", "models", "download_model", "cancel_model",
+            "archive_history", "archive_set_consent", "archive_delete", "archive_clear",
         ]),
     ))
     .expect("failed to generate Soulbot command ACL");
