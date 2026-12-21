@@ -24,6 +24,11 @@
     "allow-archive-history",
     "allow-archive-set-consent",
     "allow-archive-delete",
-    "allow-archive-clear"
+    "allow-archive-clear",
+    "allow-discord-status",
+    "allow-discord-configure",
+    "allow-discord-forget",
+    "allow-discord-start",
+    "allow-discord-stop"
   ]
 }

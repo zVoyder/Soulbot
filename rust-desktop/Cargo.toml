@@ -8,8 +8,19 @@ publish = false
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+discord = ["dep:soulbot-discord", "dep:tokio", "dep:zeroize", "dep:async-trait", "dep:windows-sys"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 soulbot-core = { path = "../rust-core", features = ["native-http", "profiles", "catalogue", "archive"] }
 tauri = { version = "=2.13.1", features = ["tray-icon"] }
 
+
+soulbot-discord = { path = "../rust-discord", features = ["voice"], optional = true }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
+zeroize = { version = "1", optional = true }
+async-trait = { version = "0.1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials"], optional = true }

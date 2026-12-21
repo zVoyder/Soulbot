@@ -69,6 +69,7 @@ struct Session {
     route: Option<VoiceRoute>,
     entries: BTreeMap<Snowflake, ConsentEntry>,
     stamp: u64,
+    closing: bool,
 }
 
 impl Session {
@@ -111,14 +112,31 @@ impl Session {
     }
 }
 
+#[derive(Clone)]
 pub struct VoiceEndpoint {
     sessions: Arc<Mutex<Session>>,
     manager: Arc<Songbird>,
+    ctrl: Arc<AsyncMutex<Control>>,
 }
 
 /// An opaque handle for sending audio to the same current route. It rejects
 /// turn output when the target session expired or moved.
 impl VoiceEndpoint {
+    /// Revoke all capture and disconnect before ending the official gateway.
+    pub async fn shutdown(&self) {
+        if let Ok(mut session) = self.sessions.lock() {
+            session.closing = true;
+            if let Some(route) = session.route { session.disconnect(route); }
+        }
+        let mut ctrl = self.ctrl.lock().await;
+        ctrl.follow_guild = None;
+        let calls: Vec<_> = self.manager.iter().collect();
+        for (guild, call) in calls {
+            call.lock().await.stop();
+            let _ = self.manager.remove(guild).await;
+        }
+        ctrl.connected = None;
+    }
     pub async fn play(
         &self,
         route: VoiceRoute,
@@ -127,7 +145,7 @@ impl VoiceEndpoint {
         let call = self.manager.get(GuildId::new(route.channel.guild))?;
         let mut call = call.lock().await;
         let session = self.sessions.lock().ok()?;
-        if session.route == Some(route)
+        if !session.closing && session.route == Some(route)
             && call.current_channel().map(|channel| channel.0.get()) == Some(route.channel.channel)
         {
             Some(call.play_input(input))
@@ -265,7 +283,7 @@ struct Control {
 pub(crate) struct VoiceRuntime {
     owner: Snowflake,
     channels: BTreeSet<Channel>,
-    ctrl: AsyncMutex<Control>,
+    ctrl: Arc<AsyncMutex<Control>>,
     sessions: Arc<Mutex<Session>>,
     manager: Arc<Songbird>,
     frames: mpsc::Sender<VoiceFrame>,
@@ -291,10 +309,13 @@ impl VoiceRuntime {
             route: None,
             entries: BTreeMap::new(),
             stamp: 0,
+            closing: false,
         }));
+        let ctrl = Arc::new(AsyncMutex::new(Control::default()));
         let endpoint = VoiceEndpoint {
             manager: Arc::clone(&manager),
             sessions: Arc::clone(&sessions),
+            ctrl: Arc::clone(&ctrl),
         };
         (
             Self {
@@ -303,7 +324,7 @@ impl VoiceRuntime {
                 sessions,
                 frames,
                 manager,
-                ctrl: AsyncMutex::new(Control::default()),
+                ctrl,
             },
             endpoint,
             receive,
@@ -463,6 +484,7 @@ impl VoiceRuntime {
         bot: Snowflake,
         ctrl: &mut Control,
     ) -> bool {
+        if !self.sessions.lock().is_ok_and(|session| !session.closing) { return false; }
         let Some(channel) = self.permitted_route(ctx, guild, bot) else {
             return false;
         };
@@ -526,10 +548,14 @@ impl VoiceRuntime {
         ] {
             call.add_global_event(Event::Core(event), CaptureHandler(Arc::clone(&capture)));
         }
-        if let Ok(mut session) = self.sessions.lock() {
+        let activated = self.sessions.lock().is_ok_and(|mut session| {
+            if session.closing { return false; }
             session.route = Some(route);
-        }
-        true
+            true
+        });
+        drop(call);
+        if !activated { self.leave(ctrl).await; }
+        activated
     }
 
     async fn leave(&self, ctrl: &mut Control) -> bool {
@@ -643,6 +669,7 @@ mod tests {
             route: Some(route),
             entries: BTreeMap::new(),
             stamp: 0,
+            closing: false,
         }));
         let record = |consent, sessions: &Arc<Mutex<Session>>| {
             let mut session = sessions.lock().unwrap();
@@ -695,6 +722,7 @@ pub(crate) fn test_frame() -> (Arc<VoiceFrame>, impl Fn()) {
         route: Some(route),
         entries: BTreeMap::new(),
         stamp: 0,
+        closing: false,
     };
     assert!(state.set_consent(route, speaker, VoiceConsent::LiveOnly));
     let stamp = state.stamp;
