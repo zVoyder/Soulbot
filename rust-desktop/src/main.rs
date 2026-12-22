@@ -290,14 +290,14 @@ impl NativeVoice{
     fn stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
         if let Some(worker)=self.accelerated.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){
             let mut began=false;
-            let result=worker.synthesize_stream(text,"auto",self.speaker,cancel,&mut |wav|{began=true;emit(&wav)});
+            let result=worker.synthesize_stream(text,"auto",self.speaker,cancel,|wav:Vec<u8>|{began=true;emit(wav.as_slice())});
             if result.is_ok(){return result}
             if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into())}
             self.acceleration_failed.store(true,Ordering::Release);
             // Once real speech escaped, never speak the same phrase a second time.
             if began{return result}
         }
-        self.cpu.synthesize_stream(text,"auto",self.speaker,cancel,&mut |wav|emit(&wav))
+        self.cpu.synthesize_stream(text,"auto",self.speaker,cancel,|wav:Vec<u8>|emit(wav.as_slice()))
     }
     fn speak(&self,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
         if let Some(worker)=self.accelerated.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){

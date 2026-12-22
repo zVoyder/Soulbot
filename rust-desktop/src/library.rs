@@ -123,7 +123,7 @@ impl Library {
                     }
                     continue;
                 }
-                if id==Choice::clone_base().id(){return Err("Create or choose an actual cloned voice in Voice Studio.".into())}
+                if id.as_str()==Choice::clone_base().id().as_str(){return Err("Create or choose an actual cloned voice in Voice Studio.".into())}
                 let qwen = match kind {
                     ModelKind::Stt => Choice::lookup(id, SpeechKind::Asr),
                     ModelKind::Tts => Choice::lookup(id, SpeechKind::Tts),

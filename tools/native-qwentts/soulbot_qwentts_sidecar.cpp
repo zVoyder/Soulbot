@@ -21,9 +21,9 @@
 static_assert(QT_ABI_VERSION == 6, "Review qwentts ABI before updating.");
 
 namespace {
-constexpr uint32_t maxRequest = 1'500'000;  // 15 seconds mono PCM16/24k in hexadecimal plus object metadata.
-constexpr int maxRefSamples = 360'000;
-constexpr size_t maxSpeechSamples = 24'000 * 12; // maximum per request, target is short Talk sentences.
+constexpr uint32_t maxRequest = 3'000'000;  // 30 seconds mono PCM16/24k in hexadecimal plus object metadata.
+constexpr int maxRefSamples = 720'000;
+constexpr size_t maxSpeechSamples = 24'000 * 30; // maximum per request, target is short Talk sentences.
 constexpr uint8_t READY=1, PCM=2, DONE=3, ERROR=4;
 
 void put32(uint8_t *p,uint32_t n) { for(int i=0;i<4;i++) p[i]=uint8_t(n>>(8*i)); }
@@ -68,7 +68,7 @@ int hex(char c) {
     return -1;
 }
 bool decodeReference(const std::string &encoded,std::vector<float> &out) {
-    if(encoded.size()%4 || encoded.size()/4<7200 || encoded.size()/4>maxRefSamples)return false;
+    if(encoded.size()%4 || encoded.size()/4<72'000 || encoded.size()/4>maxRefSamples)return false;
     out.resize(encoded.size()/4);
     int peak=0;
     for(size_t i=0;i<out.size();++i) {
@@ -127,7 +127,7 @@ bool invoke(qt_context *engine,bool isBase,yyjson_val *obj) {
         if(!supported)return errorFrame(id,"invalid-speaker");
     }
     qt_tts_params p;qt_tts_default_params(&p);
-    p.text=utterance.c_str();p.lang=locale.c_str();p.max_new_tokens=144;
+    p.text=utterance.c_str();p.lang=locale.c_str();p.max_new_tokens=360;
     if(isBase){p.ref_audio_24k=samples.data();p.ref_n_samples=int(samples.size());p.ref_text=transcript.empty()?nullptr:transcript.c_str();}
     else p.speaker=speaker.c_str();
     Sink sink{id};

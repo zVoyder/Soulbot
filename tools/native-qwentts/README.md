@@ -20,7 +20,7 @@ Release CMake 4.5.1, GCC 14.2; CPU-only, 4 GGML inference threads; code compiled
 
 Host launches the immutable, digest-verified sidecar as a child process in private app-owned scratch with fixed `custom|base`, verified talker path, verified tokenizer path, and native device `CPU|CUDA0|Vulkan0`. Never expose these launch arguments as raw renderer inputs. No websocket/HTTP server is required. Clear parent env, isolate the local child, and restrict DLL search to staged dependencies in host packaging. Output is a trusted host-side protocol, not a shell string.
 
-Inbound: u32 little-endian payload length (1..1,500,000); strict bounded JSON with positive safe-integer request ID. Custom operation: `{"id":1,"op":"speak","text":"...","language":"italian","speaker":"ryan"}`. Clone operation: `{"id":2,"op":"clone","text":"...","language":"auto","reference_text":"...","ref_pcm16le_hex":"..."}`. Own/consented reference is locally decoded and re-sampled by the host; no path, no URL, no reusable latent import. Model path arguments are generated from trusted native package manifest. Sidecar applies size/duration/finite/capped PCM checks. Base operation exists in source, not exercised with live Base weights here.
+Inbound: u32 little-endian payload length (1..3,000,000); strict bounded JSON with positive safe-integer request ID. Custom operation: `{"id":1,"op":"speak","text":"...","language":"italian","speaker":"ryan"}`. Clone operation: `{"id":2,"op":"clone","text":"...","language":"auto","reference_text":"...","ref_pcm16le_hex":"..."}`. Own/consented reference is locally decoded and re-sampled by the host; no path, no URL, no reusable latent import. Model path arguments are generated from trusted native package manifest. Sidecar applies 3–30 s reference bounds, 30 s output bound, and capped finite PCM checks. Base operation exists in source, not exercised with live Base weights here.
 
 Outbound: u32le payload length, 1-byte tag, u64le request ID, payload. Tag 1 READY(id=0; JSON protocol/version/mono/PCM16LE/24k), 2 real PCM chunk, 3 DONE, 4 stable error code. Host rejects malformed/misaligned frames and stale IDs/generations, pumps stdout continuously into a bounded audio queue, and caps time and bytes. This prototype writes stdout from callback and uses process kill/restart for interrupted output; production must guarantee the audio callback cannot deadlock Qt compute (dedicated bounded drain, watchdog). Pipe reader must not block waiting for full utterance. Cancel UI audio and discard queued generation immediately; child cancellation can be refined once control IPC owns a separate reader thread (qwentts already offers cooperative callback). Explicit pre-warm only when Talk armed; CPU batching remains 1.
 
@@ -36,3 +36,14 @@ Vulkan needs SDK/compiler tools on the builder (deploy only required signed redi
 ## Integrated Rust host validation
 
 The custom voice Rust transport produced an actual validated first 24 kHz mono PCM16 WAV chunk in 0.331 s after a warm request, with 10 callbacks, 4.0 s of speech in 6.114 s and cancellation after the first callback in 0.258 s. Process reuse, stale IDs, restart and symlink rejection are covered by four tests. Desktop playback has bounded adaptive buffering without generated silence. Windows and GPU release qualification, native Base voice clone, and sustained real-time performance are not established. The native CustomVoice package is hidden unless the Windows native engine has been explicitly release-qualified; the Vulkan gate is separate. The Python Base package remains independent. Do not treat Linux results as Windows acceptance.
+
+### Reproducible sidecar build
+
+After building the exact upstream shared library above, configure this directory independently. This CMake entry checks the two upstream Git revisions and refuses tracked source changes, links only the matching reviewed import/shared library and yyjson, and builds the reference boundary test with assertions enabled in Release.
+
+```
+cmake -S tools/native-qwentts -B sidecar-build -DQWEN_SOURCE=C:/path/to/source -DQWEN_BUILD=C:/path/to/win-vulkan -G "Ninja Multi-Config"
+cmake --build sidecar-build --config Release --parallel 2
+```
+
+Place the matching dependency DLLs next to the executable for qualification, then audit the dependency tree and licenses. Linux configuration/build/reference boundary execution passed on the pinned sources; this is not evidence of Windows runtime acceptance.

@@ -63,6 +63,6 @@ with open_sidecar() as p:
     print("sidecar real",dict(first=round(timeline[0][0],5),total=round(total,5),chunks=len(timeline),audioSeconds=len(audio)/48000,peak=peak,sha256=hashlib.sha256(out.read_bytes()).hexdigest()),flush=True)
 with open_sidecar() as p:
     assert frame(p)[:2]==(1,0)
-    p.stdin.write(struct.pack("<I",1_500_001));p.stdin.flush()
+    p.stdin.write(struct.pack("<I",3_000_001));p.stdin.flush()
     assert frame(p)==(4,0,b"invalid-frame") and p.wait(timeout=10)==65
 print("bounded JSON validation, bad inputs, real stream, cancellation/restart and oversized frame rejection passed")
