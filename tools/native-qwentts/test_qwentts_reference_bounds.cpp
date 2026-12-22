@@ -1,6 +1,6 @@
-#define main sidecar_main_not_called
+#define SOULBOT_QWENTTS_NO_ENTRY
 #include "soulbot_qwentts_sidecar.cpp"
-#undef main
+#undef SOULBOT_QWENTTS_NO_ENTRY
 #include <cassert>
 static std::string synthetic(size_t samples) {
     std::string bytes(samples*4,'0');

@@ -268,7 +268,7 @@ struct NativeVoice{
     cpu:NativeTtsWorker,
     accelerated:Option<NativeTtsWorker>,
     acceleration_failed:AtomicBool,
-    speaker:&'static str,
+    speaker:Option<&'static str>,
 }
 impl NativeVoice{
     fn new(library:&Library,speaker:&'static str,cancel:&AtomicBool)->Result<Self,String>{
@@ -277,7 +277,15 @@ impl NativeVoice{
         let accelerated=if option_env!("SOULBOT_NATIVE_QWENTTS_VULKAN_TESTED")==Some("1"){
             NativeTtsWorker::new(config(NativeDevice::Vulkan)).ok()
         }else{None};
-        Ok(Self{cpu:NativeTtsWorker::new(config(NativeDevice::Cpu))?,accelerated,acceleration_failed:AtomicBool::new(false),speaker})
+        Ok(Self{cpu:NativeTtsWorker::new(config(NativeDevice::Cpu))?,accelerated,acceleration_failed:AtomicBool::new(false),speaker:Some(speaker)})
+    }
+    fn new_base(library:&Library,wav:&[u8],transcript:Option<&str>,cancel:&AtomicBool)->Result<Self,String>{
+        let (executable,talker,codec,cache)=library.native_base_engine(cancel)?;
+        let config=|device|NativeTtsConfig{executable:executable.clone(),talker:talker.clone(),codec:codec.clone(),cache:cache.clone(),device};
+        let accelerated=if option_env!("SOULBOT_NATIVE_QWENTTS_BASE_VULKAN_TESTED")==Some("1"){
+            NativeTtsWorker::new_base(config(NativeDevice::Vulkan),wav,transcript).ok()
+        }else{None};
+        Ok(Self{cpu:NativeTtsWorker::new_base(config(NativeDevice::Cpu),wav,transcript)?,accelerated,acceleration_failed:AtomicBool::new(false),speaker:None})
     }
     fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
         if let Some(worker)=self.accelerated.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){
@@ -287,26 +295,38 @@ impl NativeVoice{
         }
         self.cpu.warm(cancel)
     }
+    fn worker_stream(&self,worker:&NativeTtsWorker,text:&str,cancel:&AtomicBool,mut emit:impl FnMut(Vec<u8>)->Result<(),String>)->Result<(),String>{
+        match self.speaker{
+            Some(speaker)=>worker.synthesize_stream(text,"auto",speaker,cancel,&mut emit),
+            None=>worker.synthesize_clone_stream(text,"auto",cancel,&mut emit),
+        }
+    }
     fn stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
         if let Some(worker)=self.accelerated.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){
             let mut began=false;
-            let result=worker.synthesize_stream(text,"auto",self.speaker,cancel,|wav:Vec<u8>|{began=true;emit(wav.as_slice())});
+            let result=self.worker_stream(worker,text,cancel,|wav:Vec<u8>|{began=true;emit(wav.as_slice())});
             if result.is_ok(){return result}
             if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into())}
             self.acceleration_failed.store(true,Ordering::Release);
             // Once real speech escaped, never speak the same phrase a second time.
             if began{return result}
         }
-        self.cpu.synthesize_stream(text,"auto",self.speaker,cancel,|wav:Vec<u8>|emit(wav.as_slice()))
+        self.worker_stream(&self.cpu,text,cancel,|wav:Vec<u8>|emit(wav.as_slice()))
+    }
+    fn worker_speak(&self,worker:&NativeTtsWorker,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
+        match self.speaker{
+            Some(speaker)=>worker.synthesize(text,"auto",speaker,cancel),
+            None=>worker.synthesize_clone(text,"auto",cancel),
+        }
     }
     fn speak(&self,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
         if let Some(worker)=self.accelerated.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){
-            let result=worker.synthesize(text,"auto",self.speaker,cancel);
+            let result=self.worker_speak(worker,text,cancel);
             if result.is_ok(){return result}
             if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into())}
             self.acceleration_failed.store(true,Ordering::Release);
         }
-        self.cpu.synthesize(text,"auto",self.speaker,cancel)
+        self.worker_speak(&self.cpu,text,cancel)
     }
 }
 
@@ -453,7 +473,10 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
             language:development_text("SOULBOT_WHISPER_LANGUAGE")}),
         _=>return Err("Speech recognition configuration is unavailable.".into()),
     };
-    let voice=if let Some(speaker)=native_choice { VoiceSynthesis::Native(NativeVoice::new(&library,speaker,cancel)?) }else{match (qwen_voice,piper_model){
+    let voice=if let Some(speaker)=native_choice { VoiceSynthesis::Native(NativeVoice::new(&library,speaker,cancel)?) }
+    else if let Some(reference)=clone_reference.as_ref().filter(|_|library.native_base_ready()){
+        VoiceSynthesis::Native(NativeVoice::new_base(&library,&reference.wav,reference.transcript.as_deref(),cancel)?)
+    }else{match (qwen_voice,piper_model){
         (Some(choice),None) if choice.profile==SpeechProfile::Clone=>VoiceSynthesis::Clone{
             worker:library.qwen_worker(choice,cancel)?,reference:clone_reference.ok_or("Choose a cloned voice in Voice Studio.")?},
         (Some(choice),None)=>VoiceSynthesis::Qwen{worker:library.qwen_worker(choice,cancel)?,
@@ -925,9 +948,13 @@ async fn voice_studio_create(window:WebviewWindow,desktop:State<'_,Desktop>,name
     tauri::async_runtime::spawn_blocking(move||{
         let _activity=activity;
         let cancel=AtomicBool::new(false);
-        let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
-        worker.synthesize_clone("Hello, this is a voice preview.","Auto",&wav,transcript.as_deref(),&cancel)
-            .map_err(|e|e.to_string())?;
+        if library.native_base_ready(){
+            NativeVoice::new_base(&library,&wav,transcript.as_deref(),&cancel)?.speak("Hello, this is a voice preview.",&cancel)?;
+        }else{
+            let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
+            worker.synthesize_clone("Hello, this is a voice preview.","Auto",&wav,transcript.as_deref(),&cancel)
+                .map_err(|e|e.to_string())?;
+        }
         library.studio_create(&name,&wav,transcript.as_deref(),consent)
     }).await.map_err(|_|"Voice Studio could not create the voice.".to_owned())?
 }
@@ -944,8 +971,12 @@ async fn voice_studio_preview(window:WebviewWindow,desktop:State<'_,Desktop>,id:
         let _activity=activity;
         let reference=library.studio_reference(&id)?;
         let cancel=AtomicBool::new(false);
-        let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
-        worker.synthesize_clone(&text,"Auto",&reference.wav,reference.transcript.as_deref(),&cancel).map_err(|e|e.to_string())
+        if library.native_base_ready(){
+            NativeVoice::new_base(&library,&reference.wav,reference.transcript.as_deref(),&cancel)?.speak(&text,&cancel)
+        }else{
+            let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
+            worker.synthesize_clone(&text,"Auto",&reference.wav,reference.transcript.as_deref(),&cancel).map_err(|e|e.to_string())
+        }
     }).await.map_err(|_|"Voice preview worker stopped.".to_owned())??;
     desktop.studio_preview_audio.store(true,Ordering::Release);
     Ok(StudioVoicePreview{wav})

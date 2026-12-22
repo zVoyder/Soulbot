@@ -135,10 +135,11 @@ fn wav(pcm: &[u8]) -> Result<Vec<u8>, String> {
 
 struct Process {
     child: Child,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
     receiver: Option<mpsc::Receiver<Result<Frame, String>>>,
     reader: Option<JoinHandle<()>>,
     request_id: u64,
+    prepared: bool,
 }
 impl Drop for Process {
     fn drop(&mut self) {
@@ -155,12 +156,12 @@ impl Drop for Process {
     }
 }
 impl Process {
-    fn launch(config: &NativeTtsConfig, cancel: &AtomicBool) -> Result<Self, String> {
+    fn launch(config: &NativeTtsConfig, base: bool, cancel: &AtomicBool) -> Result<Self, String> {
         check_cancel(cancel)?;
         let config = config.verified()?;
         let engine_dir = config.executable.parent().ok_or("Invalid native engine directory.")?;
         let mut command = Command::new(&config.executable);
-        command.arg("custom").arg(&config.talker).arg(&config.codec).arg(config.device.as_arg())
+        command.arg(if base { "base" } else { "custom" }).arg(&config.talker).arg(&config.codec).arg(config.device.as_arg())
             .current_dir(&config.cache).stdin(Stdio::piped()).stdout(Stdio::piped())
             .stderr(Stdio::null()).env_clear()
             .env("HOME", &config.cache).env("TMP", &config.cache)
@@ -201,7 +202,7 @@ impl Process {
             Ok(reader) => reader,
             Err(_) => { let _ = child.kill(); let _ = child.wait(); return Err("Could not start native speech reader.".into()); }
         };
-        let process = Self { child, input, receiver: Some(receiver), reader: Some(reader), request_id: 0 };
+        let process = Self { child, input: Some(input), receiver: Some(receiver), reader: Some(reader), request_id: 0, prepared: false };
         let ready = process.receive(Instant::now() + WARM_TIMEOUT, cancel)?;
         if ready.tag != READY || ready.id != 0 || ready.payload != FORMAT {
             return Err("Native speech sidecar did not negotiate PCM16LE at 24 kHz mono.".into());
@@ -220,21 +221,62 @@ impl Process {
             }
         }
     }
-    fn speak(&mut self, text: &str, language: &str, speaker: &str, cancel: &AtomicBool,
-        emit: &mut impl FnMut(Vec<u8>) -> Result<(), String>) -> Result<(), String> {
-        check_cancel(cancel)?;
+    fn next_id(&mut self) -> Result<u64, String> {
         self.request_id = self.request_id.checked_add(1).filter(|id| *id <= 9_007_199_254_740_991)
             .ok_or("Native speech request IDs exhausted.")?;
-        let id = self.request_id;
-        let request = serde_json::to_vec(&serde_json::json!({
-            "id": id, "op": "speak", "text": text, "language": language, "speaker": speaker,
-        })).map_err(|_| "Could not encode native speech request.")?;
-        // Requests never contain paths or reference audio; caller text is
-        // bounded and controls rejected, so a request fits in one pipe buffer.
-        if request.is_empty() || request.len() > 4096 { return Err("Native speech request is too large.".into()); }
-        self.input.write_all(&(request.len() as u32).to_le_bytes())
-            .and_then(|_| self.input.write_all(&request)).and_then(|_| self.input.flush())
-            .map_err(|_| "Could not send native speech request.")?;
+        Ok(self.request_id)
+    }
+    fn send(&mut self, request: serde_json::Value, cancel: &AtomicBool) -> Result<(), String> {
+        check_cancel(cancel)?;
+        let bytes = serde_json::to_vec(&request).map_err(|_| "Could not encode native speech request.")?;
+        if bytes.is_empty() || bytes.len() > 3_000_000 { return Err("Native speech request is too large.".into()); }
+        let mut input = self.input.take().ok_or("Native speech input unavailable.")?;
+        let write = move |input: &mut ChildStdin| -> std::io::Result<()> {
+            input.write_all(&(bytes.len() as u32).to_le_bytes())?;
+            input.write_all(&bytes)?;
+            input.flush()
+        };
+        // Even a small write can block if a broken child never drains stdin.
+        // The owned writer returns its pipe after one request; cancellation
+        // recycles the child to close the pipe and never reuses a partial frame.
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new().name("native-tts-writer".into()).spawn(move || {
+            let result = write(&mut input);
+            let _ = tx.send((input, result));
+        }).map_err(|_| "Could not start native speech writer.")?;
+        let deadline = Instant::now()+SPEECH_TIMEOUT;
+        loop {
+            check_cancel(cancel)?;
+            if Instant::now() >= deadline { return Err("Native speech request timed out.".into()); }
+            match rx.recv_timeout(TICK) {
+                Ok((input, result)) => {
+                    self.input = Some(input);
+                    return result.map_err(|_| "Could not send native speech request.".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {},
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err("Native speech writer disconnected.".into()),
+            }
+        }
+    }
+    fn prepare(&mut self, reference: &PreparedReference, cancel: &AtomicBool) -> Result<(), String> {
+        if self.prepared { return Ok(()); }
+        let id=self.next_id()?;
+        self.send(serde_json::json!({"id":id,"op":"prepare","reference_text":reference.transcript,"ref_pcm16le_hex":reference.hex}), cancel)?;
+        let response=self.receive(Instant::now()+SPEECH_TIMEOUT,cancel)?;
+        if response.id!=id || response.tag!=DONE { return Err("Native voice reference could not be prepared.".into()); }
+        self.prepared=true;
+        Ok(())
+    }
+    fn speak(&mut self, text: &str, language: &str, speaker: Option<&str>, cancel: &AtomicBool,
+        emit: &mut impl FnMut(Vec<u8>) -> Result<(), String>) -> Result<(), String> {
+        check_cancel(cancel)?;
+        let id=self.next_id()?;
+        let request=match speaker {
+            Some(speaker)=>serde_json::json!({"id":id,"op":"speak","text":text,"language":language,"speaker":speaker}),
+            None if self.prepared=>serde_json::json!({"id":id,"op":"speak_clone","text":text,"language":language}),
+            None=>return Err("Native voice reference is not prepared.".into()),
+        };
+        self.send(request,cancel)?;
         let deadline = Instant::now() + SPEECH_TIMEOUT;
         let mut total = 0usize;
         loop {
@@ -256,13 +298,52 @@ impl Process {
     }
 }
 
+// A single owner-consented reference is held only in this worker's memory.
+// A new worker (or restarted process) always prepares its own reference again.
+struct PreparedReference { hex: String, transcript: String }
+impl PreparedReference {
+    fn new(wav: &[u8], transcript: Option<&str>) -> Result<Self,String> {
+        let format=crate::validate_wave(wav).map_err(|_|"Invalid voice reference WAV.")?;
+        if format.channels!=1 || !matches!(format.sample_rate,16_000|24_000) || !(3*format.sample_rate as usize..=30*format.sample_rate as usize).contains(&format.frames) {
+            return Err("Use 3–30 seconds of mono PCM16 voice reference at 16 or 24 kHz.".into());
+        }
+        let transcript=transcript.unwrap_or("").trim();
+        if transcript.len()>1500 || transcript.chars().any(char::is_control) { return Err("Invalid voice reference transcript.".into()); }
+        let mut pos=12;
+        let mut pcm=None;
+        while pos+8<=wav.len() {
+            let n=u32::from_le_bytes(wav[pos+4..pos+8].try_into().unwrap()) as usize;
+            if &wav[pos..pos+4]==b"data" { pcm=Some(&wav[pos+8..pos+8+n]); break; }
+            pos+=8+n+(n&1);
+        }
+        let pcm=pcm.ok_or("Voice reference contains no PCM audio.")?;
+        let samples:Vec<i16>=pcm.chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect();
+        if !samples.iter().any(|&v|v.unsigned_abs()>0) { return Err("Voice reference is silent.".into()); }
+        let output_frames=if format.sample_rate==16_000 { samples.len()*3/2 } else { samples.len() };
+        let mut hex=String::with_capacity(output_frames*4);
+        const DIGITS:&[u8;16]=b"0123456789abcdef";
+        for i in 0..output_frames {
+            let sample=if format.sample_rate==16_000 {
+                let a=i*2/3;let frac=(i*2)%3;
+                (((samples[a] as i32)*(3-frac) as i32+(samples[(a+1).min(samples.len()-1)] as i32)*frac as i32)/3) as i16
+            }else{samples[i]};
+            for b in sample.to_le_bytes() { hex.push(DIGITS[(b>>4) as usize] as char);hex.push(DIGITS[(b&15) as usize] as char); }
+        }
+        Ok(Self{hex,transcript:transcript.to_owned()})
+    }
+}
+
 pub struct NativeTtsWorker {
     config: NativeTtsConfig,
     process: Mutex<Option<Process>>,
+    reference: Option<PreparedReference>,
 }
 impl NativeTtsWorker {
     pub fn new(config: NativeTtsConfig) -> Result<Self, String> {
-        Ok(Self { config: config.verified()?, process: Mutex::new(None) })
+        Ok(Self { config: config.verified()?, process: Mutex::new(None), reference: None })
+    }
+    pub fn new_base(config: NativeTtsConfig, wav: &[u8], transcript: Option<&str>) -> Result<Self,String> {
+        Ok(Self{config:config.verified()?,process:Mutex::new(None),reference:Some(PreparedReference::new(wav,transcript)?)})
     }
     fn locked(&self, cancel: &AtomicBool) -> Result<MutexGuard<'_, Option<Process>>, String> {
         let deadline = Instant::now() + SPEECH_TIMEOUT;
@@ -286,7 +367,9 @@ impl NativeTtsWorker {
                 _ => { process.take(); },
             }
         }
-        *process = Some(Process::launch(&self.config, cancel)?);
+        let mut child=Process::launch(&self.config,self.reference.is_some(),cancel)?;
+        if let Some(reference)=&self.reference { child.prepare(reference,cancel)?; }
+        *process=Some(child);
         Ok(())
     }
     pub fn warm(&self, cancel: &AtomicBool) -> Result<(), String> {
@@ -300,6 +383,7 @@ impl NativeTtsWorker {
         check_cancel(cancel)?;
         let text = text.trim();
         let speaker = speaker.to_ascii_lowercase();
+        if self.reference.is_some(){ return Err("Use the prepared cloned voice for this worker.".into()); }
         let language = if language.trim().is_empty() { "auto" } else { language };
         let valid = |s: &str, max: usize| !s.trim().is_empty() && s.len() <= max
             && !s.chars().any(char::is_control);
@@ -310,11 +394,29 @@ impl NativeTtsWorker {
         let mut guard = self.locked(cancel)?;
         self.ensure(&mut guard, cancel)?;
         let result = guard.as_mut().ok_or("Native speech sidecar unavailable.")?
-            .speak(text, language, &speaker, cancel, &mut emit);
+            .speak(text, language, Some(&speaker), cancel, &mut emit);
         // A failed, interrupted or malformed generation cannot leak its
         // queued frames into the next utterance; recycle the child.
         if result.is_err() { guard.take(); }
         result
+    }
+    pub fn synthesize_clone_stream(&self,text:&str,language:&str,cancel:&AtomicBool,mut emit:impl FnMut(Vec<u8>)->Result<(),String>)->Result<(),String>{
+        check_cancel(cancel)?;
+        let text=text.trim();
+        if self.reference.is_none()||text.is_empty()||text.len()>800||text.chars().any(char::is_control)||
+           !matches!(language,"auto"|"chinese"|"english"|"japanese"|"korean"|"german"|"french"|"russian"|"portuguese"|"spanish"|"italian"){
+            return Err("Invalid native cloned speech request.".into());
+        }
+        let mut guard=self.locked(cancel)?;
+        self.ensure(&mut guard,cancel)?;
+        let result=guard.as_mut().ok_or("Native speech sidecar unavailable.")?.speak(text,language,None,cancel,&mut emit);
+        if result.is_err(){guard.take();}
+        result
+    }
+    pub fn synthesize_clone(&self,text:&str,language:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
+        let mut combined=Vec::new();
+        self.synthesize_clone_stream(text,language,cancel,|part|{combined.extend_from_slice(&part[44..]);Ok(())})?;
+        check_cancel(cancel)?;wav(&combined)
     }
     pub fn synthesize(&self, text: &str, language: &str, speaker: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         let mut combined = Vec::new();
@@ -369,7 +471,9 @@ mod process_tests {
             let executable = dir.join("fake-sidecar");
             fs::write(&executable, r#"#!/usr/bin/python3
 import json, os, struct, sys, time
-assert len(sys.argv)==5 and sys.argv[1]=='custom' and sys.argv[4]=='CPU'
+assert len(sys.argv)==5 and sys.argv[1] in ('custom','base') and sys.argv[4]=='CPU'
+base=sys.argv[1]=='base'
+prepared=False
 assert 'DISCORD_TOKEN' not in os.environ
 assert os.environ.get('HF_HUB_OFFLINE')=='1'
 assert os.environ.get('HOME')==os.getcwd()
@@ -382,8 +486,16 @@ while True:
     if not header: break
     length,=struct.unpack('<I',header)
     req=json.loads(sys.stdin.buffer.read(length))
-    assert req['op']=='speak' and req['speaker']=='ryan'
     id=req['id']
+    if base and req['op']=='prepare':
+        assert not prepared and len(req['ref_pcm16le_hex'])==72000*4 and req['reference_text']=='Synthetic test.'
+        prepared=True
+        emit(3,id)
+        continue
+    if base:
+        assert prepared and req['op']=='speak_clone' and 'speaker' not in req and 'ref_pcm16le_hex' not in req
+    else:
+        assert req['op']=='speak' and req['speaker']=='ryan'
     if req['text']=='bad':
         emit(2,id+1,b'\x01\x00')
         continue
@@ -425,6 +537,36 @@ while True:
         assert!(worker.synthesize("bad","english","ryan",&cancel).is_err());
         let result=worker.synthesize("hello","english","ryan",&cancel).unwrap();
         assert_eq!(&result[44..], &[1,0,0,0]); // mismatched response also recycled child
+    }
+    #[test]
+    fn base_prepares_once_reuses_reference_and_reprepares_after_cancel(){
+        let (_fixture, worker)=Fixture::worker();
+        let reference=wav(&[1,2].repeat(72_000)).unwrap();
+        let worker=NativeTtsWorker::new_base(worker.config,&reference,Some("Synthetic test.")).unwrap();
+        let cancel=AtomicBool::new(false);
+        worker.warm(&cancel).unwrap();
+        for id in [2u8,3] {
+            let output=worker.synthesize_clone("hello","english",&cancel).unwrap();
+            assert_eq!(&output[44..], &[id,0,0,0]);
+        }
+        assert!(worker.synthesize_clone_stream("wait","english",&cancel,|_|{cancel.store(true,Ordering::Release);Ok(())}).is_err());
+        cancel.store(false,Ordering::Release);
+        let output=worker.synthesize_clone("hello","english",&cancel).unwrap();
+        assert_eq!(&output[44..], &[2,0,0,0]);
+        assert!(worker.synthesize("hello","english","ryan",&cancel).is_err());
+    }
+    #[test]
+    fn validates_reference_duration_and_silence(){
+        let too_short=wav(&[1,2].repeat(100)).unwrap();
+        let silence=wav(&[0,0].repeat(72_000)).unwrap();
+        assert!(PreparedReference::new(&too_short,None).is_err());
+        assert!(PreparedReference::new(&silence,None).is_err());
+        let mut input=wav(&[1,2].repeat(48_000)).unwrap();
+        input[24..28].copy_from_slice(&16_000_u32.to_le_bytes());
+        input[28..32].copy_from_slice(&32_000_u32.to_le_bytes());
+        let prepared=PreparedReference::new(&input,Some("Synthetic test.")).unwrap();
+        assert_eq!(prepared.hex.len(),72_000*4);
+        assert_eq!(prepared.transcript,"Synthetic test.");
     }
     #[test]
     fn rejects_linked_package_paths() {

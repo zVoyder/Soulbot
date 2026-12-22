@@ -66,7 +66,7 @@
     available=snapshot.available;
     voices=snapshot.voices.filter(voice=>voice&&typeof voice.id==='string'&&/^clone-[a-f0-9]{32}$/.test(voice.id)&&typeof voice.name==='string');
     if(!voices.some(voice=>voice.id===selected)){stopPreview();selected=voices[0]?.id||null;}
-    ui['voice-studio-engine'].textContent=available?'Local Base engine ready.':String(snapshot.message||'Install the Qwen3-TTS Base voice cloning package to enable this studio.');
+    ui['voice-studio-engine'].textContent=String(snapshot.message||(available?'Local Base engine ready.':'Install the Qwen3-TTS Base voice cloning package to enable this studio.'));
     window.dispatchEvent(new CustomEvent('soulbot:voice-studio-updated',{detail:{available,voices:voices.map(({id,name})=>({id,name}))}}));
     paint();
   }

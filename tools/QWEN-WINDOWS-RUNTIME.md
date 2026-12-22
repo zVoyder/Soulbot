@@ -111,8 +111,17 @@ remain outside the installer; preset voices share the same model data.
   WAV SHA-256 `3f3c08a0c942ed5d910e15c6cb3f5cc1d39f0e62ca198f35144dd3508cfbe213`.
   No external SoX executable was needed in that run. **Not a real-time
   default and not a Windows or 1.7B/clone test.**
-- ASR candidate without unused qwen-omni-utils and av imports successfully
-  in an isolated Linux environment; real ASR model inference remains open.
+- ASR candidate without unused qwen-omni-utils and av: the official Qwen3-ASR
+  0.6B model at revision `5eb144179a02acc5e5ba31e748d22b0cf3e303b0`
+  was downloaded and every model file matched its pinned size/SHA-256
+  (weights `79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea`, 1,876,091,704 bytes).
+  The actual packaged Python worker ran with offline flags in an isolated Linux
+  CPU environment, four threads, on a 3.84-second synthetic Italian reference
+  resampled to mono PCM16/16 kHz. Cold warm: 11.359 s. Explicit Italian:
+  2.978 s; automatic language: 3.367 s. Both produced exactly
+  `Ciao, questa è una breve prova della voce locale.` No user recording was
+  accessed. This is a smoke test, not a comparative accuracy benchmark,
+  Windows acceptance, or proof of lower latency than native Whisper Turbo.
 - Official llama.cpp b13171 native Qwen3-TTS 1.7B Base GGUF Q8 + Q8 mmproj:
   verified CPU Linux CLI 13.724 s for 4.08 s audio; persistent server
   first actual PCM bytes 9.517 s, total 9.522 s for 4.0 s audio. The requested

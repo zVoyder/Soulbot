@@ -149,7 +149,7 @@
       "id": "qwen-native-tts-0.6b-q4",
       "kind": "tts",
       "engine": "qwentts.cpp",
-      "title": "Qwen3-TTS 0.6B Native \u00b7 Fast preset voices",
+      "title": "Qwen3-TTS 0.6B Native · Fast preset voices",
       "source": "Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "license": "Apache-2.0 (converted model)",
@@ -170,6 +170,39 @@
           "path": "qwen-talker-0.6b-customvoice-Q4_K_M.gguf",
           "bytes": 604878080,
           "sha256": "b3a7e6613d80f8a703c06267fc1e94d48ce91932ab82ab6e31c50f4ca4868e1e"
+        },
+        {
+          "path": "qwen-tokenizer-12hz-Q4_K_M.gguf",
+          "bytes": 254974752,
+          "sha256": "cf3788b4d50aaa665fb6e57c170396aae03a3555fea52d2b5d0cda902d658039"
+        }
+      ]
+    },
+    {
+      "id": "qwen-native-tts-base-1.7b-q4",
+      "kind": "tts",
+      "engine": "qwentts.cpp",
+      "title": "Qwen3-TTS 1.7B Native Base · Fast voice cloning",
+      "source": "Serveurperso/Qwen3-TTS-GGUF",
+      "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
+      "license": "Apache-2.0 (converted model)",
+      "languages": [
+        "zh",
+        "en",
+        "ja",
+        "ko",
+        "de",
+        "fr",
+        "ru",
+        "pt",
+        "es",
+        "it"
+      ],
+      "files": [
+        {
+          "path": "qwen-talker-1.7b-base-Q4_K_M.gguf",
+          "bytes": 1219245248,
+          "sha256": "ea393ebaf2167ea23ce9fc18b093822851358a950d7075cd47ab4f6ce23e887d"
         },
         {
           "path": "qwen-tokenizer-12hz-Q4_K_M.gguf",

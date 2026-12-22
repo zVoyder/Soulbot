@@ -15,6 +15,10 @@
 #include <string_view>
 #include <vector>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -103,24 +107,110 @@ bool sendChunk(const float *samples,int count,void *data) {
     return true;
 }
 
-bool invoke(qt_context *engine,bool isBase,yyjson_val *obj) {
-    if(!yyjson_is_obj(obj))return errorFrame(0,"invalid-request");
+
+// Best-effort overwrite of owned raw/latent buffers before returning them to
+// allocators. The backend may retain scratch copies until the child exits.
+void wipe(void *data,size_t bytes) {
+    volatile unsigned char *p=static_cast<volatile unsigned char*>(data);
+    while(bytes--)*p++=0;
+}
+
+struct RawReference {
+    std::string hexPcm;
+    std::vector<float> samples;
+    ~RawReference(){wipe(hexPcm.data(),hexPcm.size());wipe(samples.data(),samples.size()*sizeof(float));}
+};
+
+struct PreparedReference {
+    qt_voice_ref latents{};
+    std::string transcript;
+    PreparedReference()=default;
+    PreparedReference(const PreparedReference &)=delete;
+    PreparedReference &operator=(const PreparedReference &)=delete;
+    ~PreparedReference(){clear();}
+
+    bool hasEmbedding() const {
+        return latents.ref_spk_emb && latents.ref_spk_dim>0 && latents.ref_spk_dim<=8192;
+    }
+    bool hasCodes() const {
+        return latents.ref_codes && latents.num_codebooks>0 && latents.num_codebooks<=64
+            && latents.ref_T>0 && latents.ref_T<=400;
+    }
+    void dropCodes() {
+        if(hasCodes())wipe(latents.ref_codes,size_t(latents.ref_T)*size_t(latents.num_codebooks)*sizeof(int32_t));
+        // No transcript means embedding-only. The backend owns the allocations;
+        // free codes through its ABI, not the host's Windows CRT allocator.
+        if(latents.ref_codes) {
+            qt_voice_ref codes{};
+            codes.ref_codes=latents.ref_codes;
+            qt_voice_ref_free(&codes);
+        }
+        latents.ref_codes=nullptr;latents.ref_T=0;latents.num_codebooks=0;
+    }
+    void clear() {
+        wipe(transcript.data(),transcript.size());
+        transcript.clear();
+        if(hasEmbedding())wipe(latents.ref_spk_emb,size_t(latents.ref_spk_dim)*sizeof(float));
+        if(hasCodes())wipe(latents.ref_codes,size_t(latents.ref_T)*size_t(latents.num_codebooks)*sizeof(int32_t));
+        qt_voice_ref_free(&latents);
+    }
+};
+
+bool invoke(qt_context *engine,bool isBase,PreparedReference &reference,yyjson_val *obj) {
+    if(!yyjson_is_obj(obj)) {if(isBase)reference.clear();return errorFrame(0,"invalid-request");}
+    std::string op;
+    if(!text(obj,"op",op,24)) {if(isBase)reference.clear();return errorFrame(0,"invalid-request");}
+    // Always invalidate the former sample first, even if new preparation fails.
+    if(isBase && (op=="prepare" || op=="clear_reference"))reference.clear();
     auto *idValue=yyjson_obj_get(obj,"id");
     uint64_t id=yyjson_get_uint(idValue);
-    if(!yyjson_is_uint(idValue) || id==0 || id>9007199254740991ULL)return errorFrame(0,"invalid-request");
-    std::string op,utterance,locale,speaker,transcript,hexPcm;
-    if(!text(obj,"op",op,16)||!text(obj,"text",utterance,800)||!text(obj,"language",locale,16,true))return errorFrame(id,"invalid-request");
+    if(!yyjson_is_uint(idValue) || id==0 || id>9007199254740991ULL){
+        if(isBase)reference.clear();
+        return errorFrame(0,"invalid-request");
+    }
+    static const std::set<std::string> customKeys{"id","op","text","language","speaker"};
+    static const std::set<std::string> prepareKeys{"id","op","reference_text","ref_pcm16le_hex"};
+    static const std::set<std::string> cloneKeys{"id","op","text","language"};
+    static const std::set<std::string> clearKeys{"id","op"};
+
+    if(isBase && op=="clear_reference") {
+        return keys(obj,clearKeys)?writeFrame(DONE,id):errorFrame(id,"invalid-request");
+    }
+    if(isBase && op=="prepare") {
+        RawReference raw;
+        if(!keys(obj,prepareKeys) || !text(obj,"reference_text",reference.transcript,1500,true)
+            || !text(obj,"ref_pcm16le_hex",raw.hexPcm,maxRefSamples*4u)
+            || !decodeReference(raw.hexPcm,raw.samples)) {
+            reference.clear();
+            return errorFrame(id,"invalid-reference");
+        }
+        if(reference.transcript.find_first_not_of(' ')==std::string::npos) {
+            wipe(reference.transcript.data(),reference.transcript.size());
+            reference.transcript.clear();
+        }
+        if(qt_extract_voice_ref(engine,raw.samples.data(),int(raw.samples.size()),&reference.latents)!=QT_STATUS_OK
+            || !reference.hasEmbedding() || !reference.hasCodes()
+            || reference.latents.num_codebooks!=qt_num_codebooks(engine)) {
+            reference.clear();
+            return errorFrame(id,"reference-prepare-failed");
+        }
+        if(reference.transcript.empty())reference.dropCodes();
+        return writeFrame(DONE,id);
+    }
+
+    if(isBase) {
+        if(op!="speak_clone" || !keys(obj,cloneKeys)){
+            reference.clear();
+            return errorFrame(id,"invalid-request");
+        }
+        if(!reference.hasEmbedding())return errorFrame(id,"reference-not-prepared");
+    }
+    std::string utterance,locale,speaker;
+    if(!text(obj,"text",utterance,800)||!text(obj,"language",locale,16,true))return errorFrame(id,"invalid-request");
     if(locale.empty())locale="auto";
     static const std::set<std::string> langs{"auto","chinese","english","japanese","korean","german","french","russian","portuguese","spanish","italian"};
     if(!langs.count(locale))return errorFrame(id,"invalid-language");
-    static const std::set<std::string> customKeys{"id","op","text","language","speaker"};
-    static const std::set<std::string> baseKeys{"id","op","text","language","reference_text","ref_pcm16le_hex"};
-    std::vector<float> samples;
-    if(isBase) {
-        if(op!="clone" || !keys(obj,baseKeys) || !text(obj,"reference_text",transcript,1200,true)
-           || !text(obj,"ref_pcm16le_hex",hexPcm,maxRefSamples*4u) || !decodeReference(hexPcm,samples))
-            return errorFrame(id,"invalid-reference");
-    } else {
+    if(!isBase) {
         if(op!="speak" || !keys(obj,customKeys) || !text(obj,"speaker",speaker,24))return errorFrame(id,"invalid-request");
         bool supported=false;
         for(int k=0;k<qt_n_speakers(engine);++k)if(speaker==qt_speaker_name(engine,k))supported=true;
@@ -128,20 +218,30 @@ bool invoke(qt_context *engine,bool isBase,yyjson_val *obj) {
     }
     qt_tts_params p;qt_tts_default_params(&p);
     p.text=utterance.c_str();p.lang=locale.c_str();p.max_new_tokens=360;
-    if(isBase){p.ref_audio_24k=samples.data();p.ref_n_samples=int(samples.size());p.ref_text=transcript.empty()?nullptr:transcript.c_str();}
-    else p.speaker=speaker.c_str();
+    if(isBase) {
+        p.ref_spk_emb=reference.latents.ref_spk_emb;
+        p.ref_spk_dim=reference.latents.ref_spk_dim;
+        if(!reference.transcript.empty()) {
+            p.ref_codes=reference.latents.ref_codes;
+            p.ref_T=reference.latents.ref_T;
+            p.ref_text=reference.transcript.c_str();
+        }
+    } else p.speaker=speaker.c_str();
     Sink sink{id};
     p.on_chunk=sendChunk;p.on_chunk_user_data=&sink;
     qt_audio out{};
     auto status=qt_synthesize(engine,&p,&out);
     qt_audio_free(&out);
-    if(sink.broke || status!=QT_STATUS_OK || !sink.sampleCount)
+    if(sink.broke || status!=QT_STATUS_OK || !sink.sampleCount) {
+        if(isBase)reference.clear();
         return errorFrame(id,"synthesis-failed");
+    }
     return writeFrame(DONE,id);
 }
+
 }
 
-int main(int argc,char **argv) {
+static int sidecar_main(int argc,char **argv) {
 #ifdef _WIN32
     if(_setmode(_fileno(stdin),_O_BINARY)==-1||_setmode(_fileno(stdout),_O_BINARY)==-1)return 64;
 #endif
@@ -161,6 +261,7 @@ int main(int argc,char **argv) {
         errorFrame(0,"model-profile-mismatch");qt_free(engine);return 66;
     }
     int result=0;
+    PreparedReference reference;
     const char version[]="{\"protocol\":1,\"encoding\":\"pcm16le\",\"rate\":24000,\"channels\":1}";
     if(!writeFrame(READY,0,version,sizeof(version)-1))result=74;
     while(!result) {
@@ -170,13 +271,41 @@ int main(int argc,char **argv) {
         if(got!=header.size()){result=65;break;}
         auto length=get32(header.data());
         if(!length||length>maxRequest){errorFrame(0,"invalid-frame");result=65;break;}
-        std::vector<char> body(length);
-        if(std::fread(body.data(),1,body.size(),stdin)!=body.size()){result=65;break;}
-        yyjson_doc *doc=yyjson_read(body.data(),body.size(),0);
-        bool ok=doc?invoke(engine,isBase,yyjson_doc_get_root(doc)):errorFrame(0,"invalid-json");
+        std::vector<char> body(size_t(length)+YYJSON_PADDING_SIZE,0);
+        if(std::fread(body.data(),1,length,stdin)!=length){wipe(body.data(),body.size());result=65;break;}
+        yyjson_doc *doc=yyjson_read_opts(body.data(),length,YYJSON_READ_INSITU,nullptr,nullptr);
+        if(!doc && isBase)reference.clear();
+        bool ok=doc?invoke(engine,isBase,reference,yyjson_doc_get_root(doc)):errorFrame(0,"invalid-json");
         if(doc)yyjson_doc_free(doc);
+        wipe(body.data(),body.size());
         if(!ok)result=74;
     }
+    reference.clear();
     qt_free(engine);
     return result;
 }
+
+#ifndef SOULBOT_QWENTTS_NO_ENTRY
+#ifdef _WIN32
+// Rust's Command sends Unicode argv. Qwen/GGML use UTF-8 filenames and
+// ggml_fopen converts them to wide filenames on Windows.
+int wmain(int argc,wchar_t **argv) {
+    if(argc!=5)return 64;
+    std::vector<std::string> utf8;
+    utf8.reserve(size_t(argc));
+    for(int i=0;i<argc;++i) {
+        int bytes=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,argv[i],-1,nullptr,0,nullptr,nullptr);
+        if(bytes<=0)return 64;
+        std::string value(size_t(bytes),'\0');
+        if(WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,argv[i],-1,value.data(),bytes,nullptr,nullptr)!=bytes)return 64;
+        value.resize(size_t(bytes-1));
+        utf8.push_back(std::move(value));
+    }
+    std::vector<char*> paths;
+    for(auto &arg:utf8)paths.push_back(arg.data());
+    return sidecar_main(argc,paths.data());
+}
+#else
+int main(int argc,char **argv){return sidecar_main(argc,argv);}
+#endif
+#endif
