@@ -7,6 +7,7 @@ mod bundled_engines;
 use bundled_engines::EnginePaths;
 mod library;
 mod qwen_speech;
+mod speech_guard;
 mod desktop_memory;
 mod companion_cache;
 use companion_cache::{CompanionCache,WarmKey};
@@ -330,6 +331,7 @@ struct DesktopVoiceRuntime {
     transcriber: Transcriber,
     prepared_asr:PreparedSpeech,
     caption_transcriber:Option<WhisperConfig>,
+    speech_language:Option<SpeechLanguage>,
     voice: VoiceSynthesis,
     tts_language:&'static str,
     llama_path: PathBuf,
@@ -555,15 +557,16 @@ impl NativeVoice{
 
 impl TalkRuntime for DesktopVoiceRuntime {
     fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, String> {
-        match &self.transcriber {
+        let text=match &self.transcriber {
             Transcriber::Whisper(config)=>config.transcribe(wav,cancel).map_err(|e|e.to_string()),
             Transcriber::Qwen{worker,language}=>worker.transcribe(wav,*language,cancel).map_err(|e|e.to_string()),
             Transcriber::Native{runtime,language}=>{
-                if let Some(Ok(text))=self.prepared_asr.take_exact(wav,cancel){return Ok(text);}
-                if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into());}
-                runtime.transcribe_audio(wav,*language,cancel).map_err(|e|e.to_string())
+                if let Some(Ok(text))=self.prepared_asr.take_exact(wav,cancel){Ok(text)}
+                else if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into());}
+                else {runtime.transcribe_audio(wav,*language,cancel).map_err(|e|e.to_string())}
             },
-        }
+        }?;
+        Ok(speech_guard::filter(text,self.speech_language.map(|l|l.native)))
     }
 
     fn reply(&self, messages: &[ChatMessage], cancel: &AtomicBool) -> Result<String, String> {
@@ -860,7 +863,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     });
     let engine = DesktopVoiceRuntime {
         _activity: activity,
-        transcriber, prepared_asr:PreparedSpeech::default(), caption_transcriber, voice,tts_language,
+        transcriber, prepared_asr:PreparedSpeech::default(), caption_transcriber, speech_language, voice,tts_language,
         llama_path: llama_executable, llama_accelerated, legacy_model, candidates, library, router: LlamaRouter::default(),
     };
     let soul = match character {
@@ -1247,7 +1250,7 @@ async fn caption_preview(window:WebviewWindow,desktop:State<'_,Desktop>,capture_
         if !current||flag.load(Ordering::Acquire)||active.load(Ordering::SeqCst)!=capture_id{
             return Err("Interim caption cancelled.".into())
         }
-        Ok(CaptionPreview{request_id,transcript:result?})
+        Ok(CaptionPreview{request_id,transcript:speech_guard::filter(result?,engine.language.as_deref())})
     }).await.map_err(|_|"Interim caption worker stopped.".to_owned())?
 }
 

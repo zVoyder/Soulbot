@@ -943,6 +943,7 @@ impl LlamaRuntime {
         }
         if server.is_none(){*server=Some(self.start(cancel)?);}
         let live=server.as_ref().expect("llama server started");
+        let spoken=crate::voice_reply::spoken_request(messages);
         let messages:Vec<_>=messages.iter().map(|m|json!({"role":m.role,"content":m.content})).collect();
         let output_budget=max_tokens.clamp(1,1536);
         let body=json!({"model":self.config.model_id,"messages":messages,"stream":false,"max_tokens":output_budget,
@@ -956,8 +957,13 @@ impl LlamaRuntime {
                 let response=client.post(format!("{endpoint}/v1/chat/completions")).bearer_auth(api_key)
                     .json(&body).send().map_err(|_|EngineError::Protocol("Local llama-server inference request failed."))?;
                 let value=bounded_json(response)?;
-                value.pointer("/choices/0/message/content").and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty())
-                    .map(str::to_owned).ok_or(EngineError::Protocol("Local llama-server returned no text."))
+                let text=value.pointer("/choices/0/message/content").and_then(Value::as_str).map(str::trim).filter(|s|!s.is_empty())
+                    .ok_or(EngineError::Protocol("Local llama-server returned no text."))?;
+                if spoken && value.pointer("/choices/0/finish_reason").and_then(Value::as_str)==Some("length"){
+                    let mut tail=crate::voice_reply::SpokenTail::default();
+                    return Ok(tail.push(text)+&tail.finish(true));
+                }
+                Ok(text.to_owned())
             })();
             let _=send.send(result);
         }).map_err(|e|io_at("Could not run local llama inference worker",e))?;
@@ -993,6 +999,7 @@ impl LlamaRuntime {
         self.warm(cancel)?;
         let mut server=self.lock(cancel)?;
         let live=server.as_ref().ok_or(EngineError::Protocol("Local llama-server not ready."))?;
+        let spoken=crate::voice_reply::spoken_request(messages);
         let messages:Vec<_>=messages.iter().map(|m|json!({"role":m.role,"content":m.content})).collect();
         let body=json!({"model":self.config.model_id,"messages":messages,"stream":true,"cache_prompt":true,
             "max_tokens":max_tokens.clamp(1,1536),
@@ -1008,32 +1015,41 @@ impl LlamaRuntime {
                 // reasoning and other server fields never enter the audible output.
                 use std::io::{BufRead,BufReader};
                 let reader=BufReader::new(response.take(MAX_LLAMA_JSON as u64));
+                let mut length_limited=false;
                 for line in reader.lines() {
                     let line=line.map_err(|_|EngineError::Protocol("Could not read local stream."))?;
                     let Some(data)=line.strip_prefix("data:").map(str::trim) else {continue};
-                    if data=="[DONE]"{return Ok(());}
+                    if data=="[DONE]"{return Ok(length_limited);}
                     let payload:Value=serde_json::from_str(data).map_err(|_|EngineError::Protocol("Invalid local stream event."))?;
+                    length_limited |= payload.pointer("/choices/0/finish_reason").and_then(Value::as_str)==Some("length");
                     if let Some(delta)=payload.pointer("/choices/0/delta/content").and_then(Value::as_str).filter(|s|!s.is_empty()) {
-                        send.send(Ok(Some(delta.to_owned()))).map_err(|_|EngineError::Cancelled)?;
+                        send.send(Ok((Some(delta.to_owned()),false))).map_err(|_|EngineError::Cancelled)?;
                     }
                 }
                 Err(EngineError::Protocol("Local stream ended without completion."))
             })();
-            let _=send.send(result.map(|()|None));
+            let _=send.send(result.map(|limited|(None,limited)));
         }).map_err(|e|io_at("Could not run local streaming worker",e))?;
         let start=Instant::now();
         let result=(||{
             let mut text=String::new();
+            let mut tail=crate::voice_reply::SpokenTail::default();
+            let mut seen_bytes=0usize;
             loop {
                 check_cancel(cancel)?;
                 if start.elapsed()>=LLAMA_REPLY_TIMEOUT{return Err(EngineError::TimedOut("llama-server inference"));}
                 match recv.recv_timeout(POLL_INTERVAL) {
-                    Ok(Ok(Some(delta)))=>{
-                        if text.len()+delta.len()>MAX_LLAMA_JSON{return Err(EngineError::Protocol("Local streamed reply is too large."));}
-                        text.push_str(&delta);
-                        emit(&delta)?;
+                    Ok(Ok((Some(delta),_)))=>{
+                        seen_bytes+=delta.len();
+                        if seen_bytes>MAX_LLAMA_JSON{return Err(EngineError::Protocol("Local streamed reply is too large."));}
+                        let ready=if spoken{tail.push(&delta)}else{delta};
+                        if !ready.is_empty(){text.push_str(&ready);emit(&ready)?;}
                     }
-                    Ok(Ok(None))=>return Ok(text),
+                    Ok(Ok((None,limited)))=>{
+                        let ready=tail.finish(limited);
+                        if !ready.is_empty(){text.push_str(&ready);emit(&ready)?;}
+                        return Ok(text);
+                    },
                     Ok(Err(error))=>return Err(error),
                     Err(mpsc::RecvTimeoutError::Timeout)=>{},
                     Err(mpsc::RecvTimeoutError::Disconnected)=>return Err(EngineError::Protocol("Local stream worker stopped.")),

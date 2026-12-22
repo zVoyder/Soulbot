@@ -204,7 +204,7 @@ fn phrase_boundary(text:&str,early_clause:bool)->Option<usize>{
                 return Some(end);
             }
         }
-        if count>=140{return last_space.or(Some(idx+ch.len_utf8()));}
+        if count>=140&&last_space.is_some(){return last_space;}
     }
     None
 }
@@ -426,7 +426,8 @@ impl TalkCoordinator {
             }
             let reply=runtime.reply(&prompt,job.flags());
             self.verify(&job)?;
-            let reply:String=reply.map_err(TalkError::Engine)?.trim().chars().take(1_800).collect();
+            let reply=reply.map_err(TalkError::Engine)?;
+            let reply=crate::voice_reply::fit_spoken(reply.trim(),1_800).to_owned();
             if reply.is_empty() {
                 notify(TalkStage::Idle,"");
                 return Ok(TalkReply{transcript,reply,wav:Vec::new()});

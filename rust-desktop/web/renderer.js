@@ -5,14 +5,14 @@ const ui = Object.fromEntries([
   'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','status-pill','status-label',
   'status-message','latency-breakdown','speech-engine-label','voice-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
-  'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
+  'workspace-shell','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
   'local-profile','local-profile-avatar','local-profile-name',
 ].map(id => [id, $(id)]));
 const api = window.soulbot;
 const media = navigator.mediaDevices;
 const rate = 16000, maxSeconds = 30;
 const preRollSeconds = 0.32, minSpeechSeconds = 0.115, tailSeconds = 0.18;
-const detectionProfile={minimum:.0025,ratio:2.35,onset:.065};
+const detectionProfile={minimum:.0025,ratio:2.35};
 let automaticSensitivity=getSelection('mic-auto-sensitivity')!=='disabled';
 let sensitivity=Number(getSelection('mic-sensitivity'));
 if(!Number.isFinite(sensitivity)||sensitivity<0||sensitivity>100)sensitivity=65;
@@ -31,9 +31,85 @@ function voiceThreshold(floor,inTurn,playing){
     :manualThreshold()*(inTurn ? .72 : 1);
   return base*(!inTurn&&playing?1.7:1);
 }
-function adjustFloor(floor,rms,dt){
-  const blend=Math.exp(-dt*(rms<floor?4:.85));
-  return Math.max(.00025,Math.min(.012,floor*blend+rms*(1-blend)));
+// Low-cost time-domain check, run only above the adaptive level threshold.
+// A transient or broadband sound must not cancel an in-progress reply.
+function speechShape(input,sampleRate,rms){
+  if(input.length<64||rms<=0)return false;
+  const stride=Math.max(1,Math.round(sampleRate/8000)), rate=sampleRate/stride;
+  const n=Math.floor(input.length/stride), values=new Float32Array(n);
+  let mean=0, populated=0;
+  for(let i=0;i<n;i++){
+    let sample=0;
+    for(let j=0;j<stride;j++)sample+=input[i*stride+j];
+    values[i]=sample/stride;mean+=values[i];
+  }
+  mean/=n;
+  for(let i=0;i<n;i++){
+    values[i]-=mean;
+    if(Math.abs(values[i])>rms*.22)populated++;
+  }
+  if(populated<n*.28)return false;
+  // Human vowel periodicity. The floor keeps unvoiced consonants as
+  // preroll/tail; they need not independently start a turn.
+  let best=0;
+  const lo=Math.max(2,Math.floor(rate/350)),hi=Math.min(Math.floor(rate/75),Math.floor(n/3));
+  for(let lag=lo;lag<=hi;lag++){
+    let xy=0,xx=0,yy=0;
+    for(let i=lag;i<n;i+=2){
+      const a=values[i],b=values[i-lag];xy+=a*b;xx+=a*a;yy+=b*b;
+    }
+    const normalized=xy/Math.sqrt(xx*yy+1e-18);
+    if(normalized>best)best=normalized;
+    if(best>=.62)return true;
+  }
+  return false;
+}
+function resetVoiceHistory(gate){
+  gate.voiceHistory=null;
+  gate.onset=0;gate.aboveRun=0;
+}
+function trackVoice(gate,input,sampleRate,rms,{threshold,playing=false,inTurn=false,shape=true}){
+  const dt=input.length/sampleRate;
+  let ready=true, shaped=rms>=threshold;
+  if(!inTurn)gate.aboveRun=shaped?Math.min(.048,(gate.aboveRun||0)+dt):0;
+  if(shape){
+    // Production sends 512 samples at 44.1/48 kHz. A single callback
+    // cannot represent low voice periodicity. Reuse a rolling 48-ms
+    // window, linearized only when enough history and level exist.
+    const size=Math.ceil(sampleRate*.048), minimum=Math.ceil(sampleRate*.038);
+    let history=gate.voiceHistory;
+    if(!history||history.size!==size||history.inTurn!==inTurn){
+      history=gate.voiceHistory={size,inTurn,ring:new Float32Array(size),window:new Float32Array(size),at:0,count:0};
+    }
+    for(const value of input){
+      history.ring[history.at]=value;
+      if(++history.at===size)history.at=0;
+    }
+    history.count=Math.min(size,history.count+input.length);
+    ready=history.count>=minimum;
+    if(shaped && ready){
+      const offset=(history.at+size-history.count)%size;
+      let square=0;
+      for(let i=0;i<history.count;i++){
+        const value=history.ring[(offset+i)%size];
+        history.window[i]=value; square+=value*value;
+      }
+      shaped=speechShape(history.window.subarray(0,history.count),sampleRate,Math.sqrt(square/history.count));
+    }else shaped=false;
+  }
+  const voiced=shaped;
+  if(!inTurn){
+    // Once a full acoustic window confirms speech, credit the contiguous
+    // above-threshold portion of that same verified window, not extra waiting.
+    // This preserves brief 120-ms utterances without accepting isolated clicks.
+    gate.onset=voiced?(gate.onset===0&&shape?Math.max(dt,gate.aboveRun||0):gate.onset+dt):Math.max(0,gate.onset-dt*2);
+    // Do not calibrate away a quiet voice during history priming.
+    if(!voiced&&!playing&&(ready||rms<threshold)){
+      const target=Math.min(.025,rms),blend=Math.exp(-dt*(target<gate.floor?4:1.75));
+      gate.floor=Math.max(.00025,gate.floor*blend+target*(1-blend));
+    }
+  }
+  return {voiced,started:gate.onset>=(playing?.10:.065)};
 }
 function paintSensitivity(floor=.0015){
   const threshold=voiceThreshold(floor,false,false);
@@ -164,12 +240,11 @@ async function startMicTest(){
     processor.onaudioprocess=event=>{
       if(micTest!==test)return;
       const data=event.inputBuffer.getChannelData(0);let sum=0;for(const value of data)sum+=value*value;
-      const rms=Math.sqrt(sum/data.length),dt=data.length/context.sampleRate;
+      const rms=Math.sqrt(sum/data.length);
       const threshold=voiceThreshold(test.floor,false,false);
-      test.onset=rms>=threshold?test.onset+dt:Math.max(0,test.onset-dt*2);
-      if(rms<threshold)test.floor=adjustFloor(test.floor,rms,dt);
+      const {started}=trackVoice(test,data,context.sampleRate,rms,{threshold,shape:noiseSuppression});
       ui['mic-test-level'].value=inputLevel(rms);paintSensitivity(test.floor);
-      ui['mic-test-status'].textContent=test.onset>=detectionProfile.onset?'Voice detected — above threshold.':'Listening to microphone — below threshold.';
+      ui['mic-test-status'].textContent=started?'Voice detected — above threshold.':'Listening to microphone — below threshold.';
     };
     source.connect(processor);processor.connect(mute);mute.connect(context.destination);
     for(const track of stream.getAudioTracks())track.addEventListener('ended',()=>{if(micTest===test)stopMicTest();},{once:true});
@@ -287,7 +362,7 @@ function toggleMute() {
   for(const track of session.stream.getAudioTracks())track.enabled=!session.muted;
   // Do not keep recording frames that preceded a mute; do not interrupt
   // a reply that is already processing or playing.
-  session.segment=undefined;session.preroll=[];session.prerollTime=0;session.onset=0;
+  session.segment=undefined;session.preroll=[];session.prerollTime=0;resetVoiceHistory(session);
   if(!active&&!playback)show(session.muted?'muted':'listening',session.muted?'Microphone muted.':'Microphone active. Speak when ready.');
   else {
     ui['talk-stage'].dataset.muted=String(session.muted);
@@ -332,26 +407,12 @@ function saveSelection(key, value) {
   try { localStorage.setItem('soulbot:' + key, value); } catch { /* selection still works this session */ }
 }
 
-// The rail is always on the left. Keep the chosen width independently of
-// the temporary compact mode used by very narrow windows.
-let sidebarPreference=getSelection('sidebar')==='collapsed'?'collapsed':getSelection('sidebar')==='expanded'?'expanded':null;
+// The rail follows the viewport; obsolete manual preferences never hide labels.
 function syncSidebar(){
-  const narrow=window.matchMedia?.('(max-width: 560px)').matches||false;
-  const compactDefault=window.matchMedia?.('(max-width: 760px)').matches||false;
-  const collapsed=narrow||sidebarPreference==='collapsed'||(!sidebarPreference&&compactDefault);
+  const collapsed=window.matchMedia?.('(max-width: 760px)').matches||false;
   ui['workspace-shell'].dataset.navMode=collapsed?'collapsed':'expanded';
-  const toggle=ui['sidebar-toggle'];
-  toggle.disabled=narrow;
-  toggle.setAttribute('aria-expanded',String(!collapsed));
-  const label=narrow?'Sidebar is compact at this window width':collapsed?'Expand sidebar':'Collapse sidebar';
-  toggle.setAttribute('aria-label',label);toggle.title=label;
   return collapsed;
 }
-ui['sidebar-toggle'].addEventListener('click',()=>{
-  if(ui['sidebar-toggle'].disabled)return;
-  sidebarPreference=syncSidebar()?'expanded':'collapsed';
-  saveSelection('sidebar',sidebarPreference);syncSidebar();
-});
 window.addEventListener('resize',syncSidebar);
 syncSidebar();
 
@@ -1026,10 +1087,8 @@ function captureFrame(session, input) {
   if(!playback&&!active)setVoiceLevel(level);
   // Adaptive hysteresis: quiet syllables stay inside a turn. A separate
   // stricter onset while playback is active guards against echo/barge-in.
-  const profile=detectionProfile;
   const threshold=voiceThreshold(session.floor,!!session.segment,!!playback);
-  const voiced=rms>=threshold;
-  if(!voiced&&!session.segment&&!playback)session.floor=adjustFloor(session.floor,rms,dt);
+  const {voiced,started}=trackVoice(session,input,session.context.sampleRate,rms,{threshold,playing:!!playback,inTurn:!!session.segment,shape:noiseSuppression});
   const part = new Float32Array(input);
   if (!session.segment) {
     session.preroll.push({ part, dt });
@@ -1037,9 +1096,8 @@ function captureFrame(session, input) {
     while (session.prerollTime > preRollSeconds + dt && session.preroll.length > 1) {
       session.prerollTime -= session.preroll.shift().dt;
     }
-    session.onset = voiced ? session.onset + dt : Math.max(0, session.onset - dt*2);
     if (voiced) session.lastVoicedAt = monotonicNow();
-    if (session.onset < (playback ? .135 : profile.onset)) return;
+    if (!started) return;
     // If the speaker resumes just after endpoint detection but before ASR
     // completes, this was likely a hesitation rather than a new request.
     // Cancel the provisional turn and re-submit both speech parts together.
@@ -1054,7 +1112,10 @@ function captureFrame(session, input) {
       length:(resume?.length||0)+session.prerollTime, voiced:(resume?.voiced||0)+session.onset,
       silence:0, pauseBudget:(resume?.pauseBudget||0)+(resume?.silence||0), trailingFrames:[], lastVoicedAt:session.lastVoicedAt,
     };
-    session.preroll=[]; session.prerollTime=0; session.onset=0;
+    session.preroll=[]; session.prerollTime=0;
+    // This is the same utterance: transfer verified history instead of losing
+    // its next 38ms while the new segment re-primes. End/mute still reset.
+    if(session.voiceHistory)session.voiceHistory.inTurn=true;session.onset=0;session.aboveRun=0;
     show('recording','Recording this utterance.');
     return;
   }
@@ -1074,6 +1135,7 @@ function captureFrame(session, input) {
   if(!voiced)prepareDuringPause(session,segment);
   if (segment.length >= maxSeconds || segment.silence >= endSilenceSeconds(segment)) {
     session.segment = undefined;
+    resetVoiceHistory(session);
     void submit(session, segment);
   }else if(voiced)maybePreview(session,segment);
 }

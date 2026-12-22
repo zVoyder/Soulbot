@@ -67,3 +67,10 @@ test('clone reference checkbox is sized separately from text-input controls',()=
   assert.match(css,/#clone-detail-option \.clone-detail-check\s*\{[^}]*display:flex;[^}]*align-items:center;/);
   assert.match(css,/#clone-detail-option input\[type="checkbox"\]\s*\{[^}]*width:16px;[^}]*flex:0 0 16px;/);
 });
+
+test('compact rail has no manual toggle and places the brand on the shared centered icon axis',()=>{
+  assert.doesNotMatch(html,/id="sidebar-toggle"|class="sidebar-toolbar"/);
+  assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.masthead\s*\{\s*display:grid;place-items:center;justify-self:stretch;width:100%;padding:0;/);
+  assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.masthead \.brand\s*\{\s*display:grid;place-items:center;width:100%/);
+  assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.nav-button\{grid-template-columns:22px 0;justify-content:center;column-gap:0;/);
+});

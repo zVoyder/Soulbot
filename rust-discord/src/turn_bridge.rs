@@ -356,7 +356,7 @@ fn phrase_boundary(text:&str)->Option<usize>{
         let end=offset+ch.len_utf8();
         if index>=15&&matches!(ch,'.'|'!'|'?'|'。'|'！'|'？')
             &&(text[end..].chars().next().is_none_or(char::is_whitespace)||matches!(ch,'。'|'！'|'？')){return Some(end);}
-        if index>=139{return space.or(Some(end));}
+        if index>=139&&space.is_some(){return space;}
     }
     None
 }
@@ -464,7 +464,6 @@ fn evaluate(
     let mut buffer=BlockBuffer{pending:None,sent:0,auth:&authorization,emit};
     let mut pending=String::new();
     let mut delivered=String::new();
-    let mut delivered_chars=0usize;
     let mut speak=|text:&str|->Result<(),String>{
         let text=text.trim();
         if text.is_empty(){return Ok(());}
@@ -476,10 +475,7 @@ fn evaluate(
     };
     runtime.reply_stream(&prompt,cancel,&mut |delta|{
         if !authorization.allowed(){return Err("Discord voice turn cancelled.".into());}
-        // Bound spoken output just as the former complete reply was bounded.
-        let part:String=delta.chars().take(1200usize.saturating_sub(delivered_chars)).collect();
-        delivered_chars+=part.chars().count();
-        pending.push_str(&part);
+        pending.push_str(delta);
         while let Some(end)=phrase_boundary(&pending){
             let tail=pending.split_off(end);speak(&pending)?;pending=tail;
         }
