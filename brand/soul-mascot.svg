@@ -1,13 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
 <title id="title">Souly</title>
-<desc id="description">A round, floating spirit with two large calm eyes and a flowing lower tail on a transparent background.</desc>
-<defs><linearGradient id="spirit" x1="0.18" y1="0.08" x2="0.77" y2="0.98"><stop stop-color="#dffff0"/><stop offset=".50" stop-color="#9de9ce"/><stop offset="1" stop-color="#57aa9a"/></linearGradient><linearGradient id="edge" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#7fbea7"/><stop offset="1" stop-color="#2c665d"/></linearGradient></defs>
-<path d="M126 28c-47 0-82 31-87 75-4 30 9 57 30 70 15 10 34 12 49 3-5 18 2 38 22 51-4-15 2-27 22-38 28-14 48-38 50-70 4-50-33-91-86-91Z" fill="#163a32" opacity=".8" transform="translate(0 3)"/>
-<path d="M126 28c-47 0-82 31-87 75-4 30 9 57 30 70 15 10 34 12 49 3-5 18 2 38 22 51-4-15 2-27 22-38 28-14 48-38 50-70 4-50-33-91-86-91Z" fill="url(#spirit)" stroke="url(#edge)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-<path d="M57 83c7-17 20-31 38-41" fill="none" stroke="#f4fff9" stroke-width="4.5" stroke-linecap="round" opacity=".62"/>
-<path d="M133 174c23-3 47-18 59-42" fill="none" stroke="#3b8c7c" stroke-width="3.3" stroke-linecap="round" opacity=".34"/>
-<g fill="#23443e"><ellipse cx="97" cy="111" rx="14" ry="19"/><ellipse cx="151" cy="111" rx="14" ry="19"/></g>
-<g fill="#eafff3" opacity=".84"><ellipse cx="93" cy="105" rx="3.3" ry="4.6"/><ellipse cx="147" cy="105" rx="3.3" ry="4.6"/></g>
-<path d="M42 165c-7 11-2 23 10 25-2-9-5-17-10-25Z" fill="#92d7c0" opacity=".8"/>
-<path d="M209 166c6 8 4 17-5 22 0-9 2-16 5-22Z" fill="#92d7c0" opacity=".72"/>
+<desc id="description">A soft, floating ghost with large calm eyes and a fading flowing tail on a transparent background.</desc>
+<defs><linearGradient id="spirit" x1="0.2" y1="0" x2="0.7" y2="1"><stop stop-color="#eafff6"/><stop offset=".54" stop-color="#a8e9d1"/><stop offset=".83" stop-color="#73bdab" stop-opacity=".85"/><stop offset="1" stop-color="#70bcae" stop-opacity=".28"/></linearGradient><linearGradient id="edge" x1="0" y1="0" x2=".6" y2="1"><stop stop-color="#7eb8a9"/><stop offset=".68" stop-color="#387e70"/><stop offset="1" stop-color="#6eac9d" stop-opacity=".18"/></linearGradient></defs>
+<path d="M126 26c-43 0-77 25-87 63-8 32-1 67 22 85 17 13 36 13 53 4 0 20 9 37 31 51-4-16 4-28 23-39 28-16 44-39 46-71 4-51-35-93-88-93Z" fill="url(#spirit)" stroke="url(#edge)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<g fill="#23443e"><ellipse cx="96" cy="111" rx="14" ry="19"/><ellipse cx="153" cy="111" rx="14" ry="19"/></g>
+<g fill="#effff7" opacity=".8"><ellipse cx="92" cy="105" rx="3.3" ry="4.6"/><ellipse cx="149" cy="105" rx="3.3" ry="4.6"/></g>
 </svg>
