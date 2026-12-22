@@ -425,7 +425,7 @@
   }
 
   for(const button of nav)button.addEventListener('click',()=>showPage(button.dataset.screen));
-  window.addEventListener('soulbot:open-audio-settings',()=>showPage('talk'));
+  window.addEventListener('soulbot:open-settings',()=>showPage('settings'));
   window.addEventListener('soulbot:open-packages',()=>showPage('models'));
   window.addEventListener('soulbot:voice-studio-updated',event=>{
     const ids=new Set((event.detail?.voices||[]).map(voice=>voice.id));

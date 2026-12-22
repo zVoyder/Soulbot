@@ -700,3 +700,9 @@ body { min-width:0; }
 .shell[data-nav-mode="collapsed"] .nav-text{display:block;max-width:0;opacity:0;overflow:hidden;}
 .shell[data-nav-mode="collapsed"] .nav-icon{justify-self:center;}
 @media(prefers-reduced-motion:reduce){.shell,.shell .sidebar-toggle,.shell .sidebar-toggle svg,.shell .nav-text{transition:none;}}
+
+
+.sidebar-footer {grid-template-columns:minmax(0,1fr);}
+.settings-card {max-width:760px;margin-bottom:16px;padding:clamp(16px,3vw,26px);}
+.settings-card h3 {margin-bottom:10px;}
+.settings-card .devices{max-width:680px;}

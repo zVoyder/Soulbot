@@ -404,17 +404,15 @@ test('local profile and settings use editable local preference, never native cre
   const shell=preview(async()=>undefined),el=shell.elements;
   assert.equal(el.get('local-profile-name').textContent,'Local user');
   assert.equal(el.get('local-profile-avatar').textContent,'LU');
-  el.get('open-settings').dispatchEvent(new Event('click'));
-  assert.equal(el.get('workspace-settings').open,true);
+  el.get('local-profile').dispatchEvent(new Event('click'));
+  assert.equal(el.get('local-display-name').value,'');
   el.get('local-display-name').value='Denis Faraci';
   el.get('local-profile-form').dispatchEvent(new Event('submit',{cancelable:true}));
   assert.equal(el.get('local-profile-name').textContent,'Denis Faraci');
   assert.equal(el.get('local-profile-avatar').textContent,'DF');
   assert.equal(shell.stored.get('soulbot:owner-display-name'),'Denis Faraci');
   assert.equal(shell.commands.length,0);
-  el.get('open-audio-settings').dispatchEvent(new Event('click'));
-  assert.equal(el.get('workspace-settings').open,false);
-  assert.equal(el.get('talk-advanced').open,true);
+  assert.equal(shell.calls.mic,0);
   assert.equal(shell.calls.mic,0);
 });
 

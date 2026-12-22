@@ -6,7 +6,7 @@ const ui = Object.fromEntries([
   'status-message','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','toggle-captions','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text',
-  'local-profile','local-profile-avatar','local-profile-name','open-settings','workspace-settings','close-settings','local-profile-form','local-display-name','local-profile-feedback','open-audio-settings',
+  'local-profile','local-profile-avatar','local-profile-name','local-profile-form','local-display-name','local-profile-feedback',
 ].map(id => [id, $(id)]));
 const api = window.soulbot;
 const media = navigator.mediaDevices;
@@ -134,21 +134,16 @@ function renderOwner(){
   ui['local-profile'].setAttribute('aria-label','Edit local profile: '+text);
   ui['local-profile'].title='Edit local profile: '+text;
 }
-function openSettings(){
+function refreshLocalProfile(){
   ui['local-display-name'].value=ownerName;
   ui['local-profile-feedback'].textContent='';
-  const dialog=ui['workspace-settings'];
-  if(dialog.open)return;
-  if(typeof dialog.showModal==='function')dialog.showModal();else dialog.open=true;
-  ui['local-display-name'].focus?.();
 }
-function closeSettings(){
-  const dialog=ui['workspace-settings'];
-  if(typeof dialog.close==='function')dialog.close();else dialog.open=false;
-}
-ui['local-profile'].addEventListener('click',openSettings);
-ui['open-settings'].addEventListener('click',openSettings);
-ui['close-settings'].addEventListener('click',closeSettings);
+ui['local-profile'].addEventListener('click',()=>{
+  window.dispatchEvent(new Event('soulbot:open-settings'));
+});
+window.addEventListener('soulbot:workspace-page',event=>{
+  if(event.detail?.screen==='settings')refreshLocalProfile();
+});
 ui['local-profile-form'].addEventListener('submit',event=>{
   event.preventDefault();
   const value=ui['local-display-name'].value.trim();
@@ -156,12 +151,8 @@ ui['local-profile-form'].addEventListener('submit',event=>{
   try{localStorage.setItem(ownerNameKey,value);}catch{ui['local-profile-feedback'].textContent='Could not save the profile on this device.';return;}
   ownerName=value;renderOwner();ui['local-profile-feedback'].textContent='Profile saved on this device.';
 });
-ui['open-audio-settings'].addEventListener('click',()=>{
-  closeSettings();ui['talk-advanced'].open=true;
-  window.dispatchEvent(new Event('soulbot:open-audio-settings'));
-  if(typeof requestAnimationFrame==='function')requestAnimationFrame(()=>ui['talk-advanced'].scrollIntoView?.({block:'nearest'}));
-});
 renderOwner();
+refreshLocalProfile();
 
 function setDeviceChoices(target, devices, kind, fallbackName) {
   const available = devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== 'default');

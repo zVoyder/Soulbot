@@ -29,3 +29,13 @@ test('Discord uses the provided transparent local image; remote images remain ex
   assert.equal(bytes.readUInt32BE(20),512);
   assert.equal(bytes[25],6); // RGBA
 });
+
+
+test('Settings is a navigation section; bottom profile has no separate gear or workspace pill',()=>{
+  assert.match(html,/<button[^>]+data-screen="settings"[^>]+aria-controls="screen-settings"/);
+  assert.match(html,/<section id="screen-settings" class="workspace-pane"/);
+  assert.doesNotMatch(html,/Local workspace/);
+  const footer=html.match(/<footer class="sidebar-footer"[\s\S]*?<\/footer>/)[0];
+  assert.doesNotMatch(footer,/id="open-settings"/);
+  assert.match(footer,/id="local-profile"/);
+});
