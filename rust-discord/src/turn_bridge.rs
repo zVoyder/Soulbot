@@ -537,7 +537,7 @@ fn evaluate_prepared(
     }else{"Only actual action-worker receipts establish that an external action occurred. Never claim an external operation has been completed merely because the user requested it."};
     let mut prompt = vec![ChatMessage {
         role: "system",
-        content: config.soul.chars().take(8000).collect(),
+        content: format!("{}\nCurrent environment: you are the selected Soulbot companion speaking in a Discord voice channel, not in a local Talk call or typed chat. Only explain the app if the speaker asks.",config.soul.chars().take(8000).collect::<String>()),
     }];
     prompt[0].content.push_str("\n\n");prompt[0].content.push_str(action_context);
     if extended.is_empty(){prompt.extend(recent.unwrap_or_default());}

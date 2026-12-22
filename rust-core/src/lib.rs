@@ -1,4 +1,6 @@
 pub mod engines;
+#[cfg(all(feature="catalogue",feature="profiles"))]
+pub mod cloud;
 #[cfg(all(feature = "native-http", feature = "profiles"))]
 pub mod qwen_provider;
 #[cfg(all(feature = "catalogue", feature = "profiles"))]

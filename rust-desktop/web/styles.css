@@ -898,3 +898,13 @@ body { min-width:0; }
 
 /* Crownfall launcher options geometry, recolored for the Soulbot rail. */
 #open-settings .nav-icon{color:#edf5ee;}
+
+/* Explicit cloud provider settings remain a responsive, bounded panel. */
+.cloud-provider-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr));gap:12px;margin:12px 0}
+.cloud-provider-card{min-width:0;padding:14px;border:1px solid rgba(164,196,177,.18);border-radius:12px;display:grid;gap:8px;align-content:start}
+.cloud-provider-card h4{margin:0;color:#d9ebe1;font-size:.96rem}
+.cloud-provider-card label{min-width:0;display:grid;gap:4px;font-size:.78rem}
+.cloud-provider-card label:has(input[type="checkbox"]){display:flex;align-items:flex-start;gap:8px}
+.cloud-provider-card input:not([type="checkbox"]){width:100%;min-width:0}
+.cloud-provider-card .device-note{overflow-wrap:anywhere}
+.cloud-provider-card .button-group{flex-wrap:wrap}

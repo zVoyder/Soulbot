@@ -14,6 +14,7 @@
   <script defer src="./discord.js"></script>
   <script defer src="./memory.js"></script>
   <script defer src="./voice-studio.js"></script>
+  <script defer src="./cloud-settings.js"></script>
 </head>
 <body>
   <main class="shell" id="workspace-shell">
@@ -87,6 +88,22 @@
           </label>
         </div>
       </div>
+      <section id="cloud-settings" class="card settings-card" aria-labelledby="cloud-settings-title" hidden>
+        <h3 id="cloud-settings-title">AI providers</h3>
+        <p class="detail">Choose where your companion generates text. Voice recognition and synthesis stay local. Cloud Automatic tries enabled providers in priority order, then switches to the local model if unavailable.</p>
+        <p class="detail" id="cloud-mode">Mode: Local · Free models only</p>
+        <div class="button-group">
+          <button id="cloud-mode-local" class="button button-secondary" type="button">Local</button>
+          <button id="cloud-mode-auto" class="button button-primary" type="button">Cloud Automatic</button>
+          <button id="cloud-free-only" class="button button-secondary" type="button">Free models only</button>
+          <button id="cloud-allow-paid" class="button button-secondary" type="button">Allow configured paid models…</button>
+        </div>
+        <p class="device-note">Cloud mode sends your Talk transcript, relevant memories and companion context to your enabled providers. Discord voice and memory consolidation remain local. Verify billing and disable auto-recharge in your provider account; an API key alone does not establish a free plan.</p>
+        <p class="detail" id="cloud-last-route">Last used: Local</p>
+        <div id="cloud-provider-list" class="cloud-provider-list"></div>
+        <p class="device-note">Use Configure to choose a model, priority, and enter the key in the protected native Windows dialog. A lower priority number is tried first.</p>
+        <p id="cloud-status" class="feedback" role="status"></p>
+      </section>
     </section>
 
 

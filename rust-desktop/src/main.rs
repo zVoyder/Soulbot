@@ -9,6 +9,7 @@ mod library;
 mod qwen_speech;
 mod speech_guard;
 mod clock_context;
+mod cloud_service;
 mod desktop_memory;
 mod companion_cache;
 use companion_cache::{CompanionCache,WarmKey};
@@ -66,6 +67,7 @@ struct Desktop {
     library: Arc<Library>,
     archive: Arc<DesktopArchive>,
     memory: Arc<DesktopMemory>,
+    cloud: Arc<cloud_service::CloudService>,
     #[cfg(feature = "discord")]
     discord: Arc<discord_service::DiscordService>,
     character_epoch: Mutex<u64>,
@@ -88,7 +90,7 @@ struct CaptionJob {capture_id:u64,request_id:String,cancel:Arc<AtomicBool>}
 struct StudioCapture{id:u64,nonce:String,testing:bool,_activity:ActivityLease}
 
 impl Desktop {
-    fn new(library: Library, archive: DesktopArchive, memory: DesktopMemory, engine_resources: Option<PathBuf>) -> Self {
+    fn new(library: Library, archive: DesktopArchive, memory: DesktopMemory, engine_resources: Option<PathBuf>,cloud_path:PathBuf) -> Self {
         Self {
             update_gate: UpdateGate::default(),
             engine_resources,
@@ -106,6 +108,7 @@ impl Desktop {
             library: Arc::new(library),
             archive: Arc::new(archive),
             memory: Arc::new(memory),
+            cloud:Arc::new(cloud_service::CloudService::new(cloud_path)),
             #[cfg(feature = "discord")]
             discord: Arc::new(discord_service::DiscordService::default()),
             character_epoch: Mutex::new(0),
@@ -890,6 +893,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
 
 struct CaptureRuntime<'a> {
     runtime: &'a DesktopVoiceRuntime,
+    cloud: &'a cloud_service::CloudService,
     capture: &'a AtomicU64,
     id: u64,
     memory: Option<(&'a DesktopMemory, &'a DesktopRecall)>,
@@ -912,6 +916,7 @@ impl CaptureRuntime<'_> {
     }
     fn prompt(&self,messages:&[ChatMessage])->Result<Vec<ChatMessage>,String>{
         let mut scoped=if let Some((memory,ticket))=self.conversation {memory.conversation_context(ticket,messages)?}else{messages.to_vec()};
+        if let Some(first)=scoped.first_mut().filter(|m|m.role=="system"){first.content.push_str("\nCurrent environment: the owner is speaking in the local Soulbot Talk voice call. You are their selected companion. Only explain the application when asked.");}
         if let Some((_,recall))=self.memory {scoped=recall.augment(&scoped)?;}
         if let Some((memory,recall))=self.person {let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Missing current request")?;scoped=memory.person_context(recall,&scoped,&request.content)?;}
         Ok(scoped)
@@ -932,7 +937,7 @@ impl TalkRuntime for CaptureRuntime<'_> {
     fn opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
         self.check()?;
         let prompt=self.prompt(messages)?;
-        let result=self.runtime.reply_for_request(&prompt,"",cancel)?;
+        let result=if let Some(cloud)=self.cloud.reply(&prompt,"",cancel)?{cloud}else{self.runtime.reply_for_request(&prompt,"",cancel)?};
         self.check()?;
         Ok(result)
     }
@@ -946,7 +951,7 @@ impl TalkRuntime for CaptureRuntime<'_> {
         self.check()?;
         let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Talk could not find the current user turn.")?;
         let scoped=with_call_intent(self.prompt(messages)?);
-        let raw=self.runtime.reply_for_request(&scoped,&request.content,cancel)?;
+        let raw=if let Some(cloud)=self.cloud.reply(&scoped,&request.content,cancel)?{cloud}else{self.runtime.reply_for_request(&scoped,&request.content,cancel)?};
         let mut parser=soulbot_core::call_intent::CallIntentStream::new(&request.content);
         let mut response=parser.push(&raw);
         let (tail,intent)=parser.finish();response.push_str(&tail);
@@ -961,12 +966,16 @@ impl TalkRuntime for CaptureRuntime<'_> {
         let scoped=with_call_intent(self.prompt(messages)?);
         let mut parser=soulbot_core::call_intent::CallIntentStream::new(&request.content);
         let mut response=String::new();
-        self.runtime.stream_for_request(&scoped,&request.content,cancel,&mut|delta|{
+        let mut deliver=|delta:&str|{
             self.check()?;
             let spoken=parser.push(delta);
             if !spoken.is_empty(){emit(&spoken)?;response.push_str(&spoken);}
             Ok(())
-        })?;
+        };
+        if self.cloud.stream(&scoped,&request.content,cancel,&mut deliver)?.is_none(){
+            self.runtime.stream_for_request(&scoped,&request.content,cancel,&mut deliver)?;
+        }
+        drop(deliver);
         let (tail,intent)=parser.finish();
         if !tail.is_empty(){emit(&tail)?;response.push_str(&tail);}
         self.check()?;
@@ -1074,6 +1083,7 @@ fn companion_cancel(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String)
 #[tauri::command]
 async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String,speech_language:Option<String>) -> Result<u64, String> {
     require_main(&window)?;
+    if desktop.cloud.dialog_active(){return Err("Close the native AI settings dialog before starting Talk.".into());}
     if desktop.companion_host_conflict(){return Err("Stop Discord hosting before starting a local call.".into());}
     if let Ok(mut slot)=desktop.summary_cancel.lock(){if let Some(cancel)=slot.take(){cancel.store(true,Ordering::Release);}}
     let fallback_language=local_speech_language(speech_language.as_deref())?;
@@ -1301,10 +1311,11 @@ async fn companion_greet(window:WebviewWindow,desktop:State<'_,Desktop>,capture_
     };
     let active=Arc::clone(&desktop.active_capture);
     let memory=Arc::clone(&desktop.memory);
+    let cloud=Arc::clone(&desktop.cloud);
     tauri::async_runtime::spawn_blocking(move||{
         let no_end=AtomicBool::new(false);
         let person=match identity{Some(id)=>memory.person_recall(id)?,None=>None};
-        let scoped=CaptureRuntime{runtime:&runtime,capture:&active,id:capture_id,
+        let scoped=CaptureRuntime{runtime:&runtime,cloud:&cloud,capture:&active,id:capture_id,
             memory:recall.as_deref().map(|r|(memory.as_ref(),r)),
             conversation:ticket.as_deref().map(|r|(memory.as_ref(),r)),
             person:person.as_ref().map(|r|(memory.as_ref(),r)),call_end:&no_end};
@@ -1352,6 +1363,7 @@ async fn talk(
     let active = Arc::clone(&desktop.active_capture);
     let archive=Arc::clone(&desktop.archive);
     let memory=Arc::clone(&desktop.memory);
+    let cloud=Arc::clone(&desktop.cloud);
     tauri::async_runtime::spawn_blocking(move || {
         if active.load(Ordering::SeqCst) != capture_id {
             return Err("Talk was stopped.".into());
@@ -1364,7 +1376,7 @@ async fn talk(
         };
         let call_end=AtomicBool::new(false);
         let scoped_runtime=CaptureRuntime {
-            runtime:&runtime,capture:&active,id:capture_id,call_end:&call_end,
+            runtime:&runtime,cloud:&cloud,capture:&active,id:capture_id,call_end:&call_end,
             memory:memory_recall.as_deref().map(|recall|(memory.as_ref(),recall)),
             conversation:conversation_ticket.as_deref().map(|ticket|(memory.as_ref(),ticket)),
             person:person_recall.as_ref().map(|recall|(memory.as_ref(),recall)),
@@ -1440,6 +1452,23 @@ async fn talk(
     .map_err(|_| "The local Talk worker stopped.".to_string())?
 }
 
+/// The renderer may request opening a *native* cloud settings dialog, but
+/// never invoke a credential/configuration command or supply its data. Every
+/// mutation is made and approved inside the native Windows UI.
+fn cloud_dialog(app:AppHandle,action:cloud_service::DialogAction){
+    let state=app.state::<Desktop>();
+    let cloud=Arc::clone(&state.cloud);
+    if action!=cloud_service::DialogAction::Refresh&&(state.active_capture.load(Ordering::Acquire)!=0||state.pending_capture.lock().is_ok_and(|s|s.is_some())){
+        let _=app.emit_to(MAIN_WINDOW,"soulbot:cloud-status","End Talk before changing cloud settings.");return;
+    }
+    tauri::async_runtime::spawn_blocking(move||{
+        let result=cloud.run_dialog(action);
+        let status=result.as_ref().map(|message|message.as_str()).unwrap_or_else(|error|error.as_str());
+        let _=app.emit_to(MAIN_WINDOW,"soulbot:cloud-status",status);
+        if let Ok(snapshot)=cloud.snapshot(){let _=app.emit_to(MAIN_WINDOW,"soulbot:cloud-state",snapshot);}
+    });
+}
+
 fn workspace(app: &AppHandle) -> tauri::Result<()> {
     // Conservatively require a closed webview before self-replacing. This also covers
     // renderer audio playback and unresolved native microphone permission prompts.
@@ -1451,19 +1480,26 @@ fn workspace(app: &AppHandle) -> tauri::Result<()> {
         return window.set_focus();
     }
 
+    let cloud_app=app.clone();
     let window = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
         .title("Soulbot")
         .theme(Some(tauri::Theme::Dark))
         .inner_size(1120.0, 760.0)
         .min_inner_size(350.0, 475.0)
         .devtools(false)
-        .on_navigation(|url| {
+        .on_navigation(move |url| {
             let bundled_origin = matches!(
                 (url.scheme(), url.host_str()),
                 ("tauri", Some("localhost"))
                     | ("http", Some("tauri.localhost"))
                     | ("https", Some("tauri.localhost"))
             );
+            if bundled_origin&&url.port().is_none()&&url.username().is_empty()&&url.password().is_none()&&url.query().is_none()&&url.fragment().is_none(){
+                if let Some(action)=cloud_service::DialogAction::parse(url.path()){
+                    cloud_dialog(cloud_app.clone(),action);
+                    return false; // Native dialog only; never navigate renderer.
+                }
+            }
             bundled_origin
                 && url.port().is_none()
                 && url.username().is_empty()
@@ -2240,7 +2276,7 @@ fn main() {
             let engine_resources = app.path().resource_dir().ok();
             let library=Library::open(root.clone(),engine_resources.clone()).map_err(std::io::Error::other)?;
             let archive=DesktopArchive::new(root.join("transcripts.sqlite3"),&library.characters().items);
-            app.manage(Desktop::new(library,archive,DesktopMemory::new(root.join("character-memory.sqlite3")),engine_resources));
+            app.manage(Desktop::new(library,archive,DesktopMemory::new(root.join("character-memory.sqlite3")),engine_resources,root.join("cloud-providers.json")));
             let open = MenuItem::with_id(app, "open", "Open Soulbot", true, None::<&str>)?;
             let hide = MenuItem::with_id(app, "hide", "Close workspace", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop", "Stop listening", true, None::<&str>)?;
