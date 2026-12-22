@@ -22,3 +22,6 @@ pub mod transcript_archive;
 
 #[cfg(feature = "archive")]
 pub mod character_memory;
+
+#[cfg(feature = "archive")]
+pub mod person_memory;

@@ -54,14 +54,14 @@ fn kind_name(kind: ModelKind) -> &'static str {
     }
 }
 impl Library {
-    pub fn open(root: PathBuf) -> Result<Self, String> {
+    pub fn open(root: PathBuf, resources:Option<PathBuf>) -> Result<Self, String> {
         let mut profiles=ProfileStore::open(root.join("characters.json"))?;
         profiles.seed_souly(include_bytes!("../assets/soul-mascot.png"))?;
         Ok(Self {
             profiles: Mutex::new(profiles),
             catalogue: ModelCatalogue::bundled().map_err(|e| e.to_string())?,
             models_dir: root.join("models"),
-            speech: ManagedSpeech::new(root.join("speech-providers")),
+            speech: ManagedSpeech::new(root.join("speech-providers"),resources),
             downloads: Mutex::default(),
             failures: Mutex::default(),
         })
@@ -101,7 +101,7 @@ impl Library {
                     ModelKind::Llm => None,
                 };
                 if !self.catalogue.package(id).is_some_and(|p| p.kind == kind)
-                    && !qwen.is_some_and(|choice| self.speech.ready(choice)) {
+                    && !qwen.is_some_and(|choice| self.speech.ready(choice)||self.speech.can_download(choice)) {
                     return Err("Choose models and a voice from the appropriate catalogue section.".into());
                 }
             }
@@ -116,14 +116,58 @@ impl Library {
     }
     pub fn models(&self) -> Vec<ModelView> {
         let mut items = self.catalogue.packages().iter().map(|package| self.view(package)).collect::<Vec<_>>();
-        items.extend(self.speech.refresh(&AtomicBool::new(false)).into_iter().map(|choice| ModelView {
-            id:choice.id(), title:choice.title(),
-            kind:if choice.kind==SpeechKind::Asr {"stt"} else {"tts"},
-            license:"Apache-2.0 (model)".into(), bytes:choice.bytes(),
-            status:"installed", received_bytes:None, message:None, routing_preset:None,
-            languages:if choice.kind==SpeechKind::Tts {vec!["it-IT".into()]} else {Vec::new()},
-        }));
+        self.speech.refresh(&AtomicBool::new(false));
+        items.extend(self.speech.catalogue().into_iter().map(|choice|self.qwen_view(choice)));
         items
+    }
+    fn qwen_choice(id:&str)->Option<Choice>{Choice::lookup(id,SpeechKind::Asr).or_else(||Choice::lookup(id,SpeechKind::Tts))}
+    fn qwen_view(&self,choice:Choice)->ModelView{
+        let key=choice.download_key();
+        let received=locked(&self.downloads).get(&key).map(|job|job.received);
+        let message=locked(&self.failures).get(&key).cloned();
+        let installed=self.speech.ready(choice);
+        ModelView{id:choice.id(),title:choice.catalogue_title(installed),
+            kind:if choice.kind==SpeechKind::Asr{"stt"}else{"tts"},license:"Apache-2.0 (model)".into(),
+            bytes:choice.bytes(),status:if received.is_some(){"downloading"}else if installed{"installed"}
+                else if message.is_some(){"error"}else{"available"},
+            received_bytes:received,message,routing_preset:None,
+            languages:if choice.kind==SpeechKind::Tts{vec!["it-IT".into()]}else{Vec::new()}}
+    }
+    fn publish_qwen(&self,window:&WebviewWindow,choice:Choice){
+        for item in self.speech.catalogue().into_iter().filter(|item|item.download_key()==choice.download_key()){
+            let _=window.emit_to(tauri::EventTarget::webview_window(super::MAIN_WINDOW),"soulbot:model-update",self.qwen_view(item));
+        }
+    }
+    fn start_qwen(self:&Arc<Self>,window:WebviewWindow,choice:Choice,activity:ActivityLease)->Result<(),String>{
+        if !self.speech.can_download(choice){return Err("This optional Qwen runtime is not bundled in this release.".into());}
+        let key=choice.download_key();
+        let cancel=Arc::new(AtomicBool::new(false));
+        {
+            let mut active=locked(&self.downloads);
+            if active.contains_key(&key)||self.speech.ready(choice){return Ok(())}
+            // A single Qwen install at a time; all preset voices share weights.
+            if active.len()>=2||active.keys().any(|k|k.starts_with("qwen-")){
+                return Err("Wait for the current package download or cancel it first.".into());
+            }
+            active.insert(key.clone(),Download{cancel:cancel.clone(),received:0});
+        }
+        locked(&self.failures).remove(&key);
+        self.publish_qwen(&window,choice);
+        let library=self.clone();
+        tauri::async_runtime::spawn_blocking(move||{
+            let _activity=activity;
+            let mut last=Instant::now();
+            let result=library.speech.install(choice,&cancel,|received|{
+                if let Some(job)=locked(&library.downloads).get_mut(&key){job.received=received;}
+                if last.elapsed()>=Duration::from_millis(160){last=Instant::now();library.publish_qwen(&window,choice);}
+            });
+            if let Err(error)=result{
+                if !cancel.load(Ordering::Acquire){locked(&library.failures).insert(key.clone(),error);}
+            }
+            locked(&library.downloads).remove(&key);
+            library.publish_qwen(&window,choice);
+        });
+        Ok(())
     }
     pub fn qwen_worker(&self, choice:Choice, cancel:&AtomicBool) -> Result<QwenSpeechWorker,String> {
         self.speech.worker(choice,cancel)
@@ -170,6 +214,7 @@ impl Library {
         }
     }
     pub fn start(self: &Arc<Self>, window: WebviewWindow, id: String, activity: ActivityLease) -> Result<(), String> {
+        if let Some(choice)=Self::qwen_choice(&id){return self.start_qwen(window,choice,activity);}
         if self.catalogue.package(&id).is_none() {
             return Err("Choose a model from the Soulbot catalogue.".into());
         }
@@ -208,6 +253,10 @@ impl Library {
         Ok(())
     }
     pub fn cancel(&self, id: &str) -> Result<(), String> {
+        if let Some(choice)=Self::qwen_choice(id){
+            if let Some(job)=locked(&self.downloads).get(&choice.download_key()){job.cancel.store(true,Ordering::Release);}
+            return Ok(())
+        }
         if self.catalogue.package(id).is_none() {
             return Err("Model is not in the catalogue.".into());
         }

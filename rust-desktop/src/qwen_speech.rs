@@ -1,7 +1,7 @@
 //! Optional Qwen selection; staged assets must match a pin trusted by this build.
 //! Builds without lock digests do not offer or launch Qwen.
 use soulbot_core::{
-    qwen_install::{verify_installed, PackageError, Selection},
+    qwen_install::{install_managed, verify_installed, PackageError, Selection},
     qwen_provider::{Device, Kind, Profile, QwenSpeechWorker, SPEAKERS},
 };
 use std::{collections::BTreeSet, path::PathBuf, sync::{Mutex, atomic::AtomicBool}};
@@ -58,14 +58,47 @@ impl Choice {
     }
     fn selection(self)->Selection {Selection{kind:self.kind,profile:self.profile,device:Device::Cpu}}
     pub fn bytes(self)->u64 {self.model_bytes()}
+    pub fn download_key(self)->String {format!("qwen-{}-{}",if self.kind==Kind::Asr{"asr"}else{"tts"},tier(self.profile))}
+    pub fn catalogue_title(self,installed:bool)->String{
+        if !installed&&self.kind==Kind::Tts{format!("Qwen3-TTS {} · 9 preset voices",tier_name(self.profile))}else{self.title()}
+    }
+    fn provider(self)->&'static str{if self.kind==Kind::Asr{"qwen-asr"}else{"qwen-tts"}}
 }
 
 pub struct ManagedSpeech {
     root:PathBuf,
+    resources:Option<PathBuf>,
     verified:Mutex<BTreeSet<String>>,
 }
 impl ManagedSpeech {
-    pub fn new(root:PathBuf)->Self{Self{root,verified:Mutex::default()}}
+    pub fn new(root:PathBuf,resources:Option<PathBuf>)->Self{Self{root,resources,verified:Mutex::default()}}
+    fn bundled(&self,choice:Choice)->Option<PathBuf>{
+        let _=runtime_lock(choice.kind)?;
+        let dir=self.resources.as_ref()?.join("qwen").join(choice.provider()).join("cpu");
+        if dir.join("runtime-manifest.json").is_file(){Some(dir)}else{None}
+    }
+    pub fn can_download(&self,choice:Choice)->bool{self.bundled(choice).is_some()}
+    pub fn install(&self,choice:Choice,cancel:&AtomicBool,progress:impl FnMut(u64))->Result<(),String>{
+        let dir=self.bundled(choice).ok_or("This release has no verified bundled Qwen runtime.")?;
+        install_managed(&self.root,&dir,choice.selection(),runtime_lock(choice.kind),cancel,progress)?;
+        if let Ok(mut set)=self.verified.lock(){
+            if choice.kind==Kind::Asr{set.insert(choice.id());}
+            else{for &speaker in SPEAKERS{set.insert(Choice{speaker:Some(speaker),..choice}.id());}}
+        }
+        Ok(())
+    }
+    pub fn catalogue(&self)->Vec<Choice>{
+        let mut out=Vec::new();
+        for kind in [Kind::Asr,Kind::Tts]{
+            for profile in [Profile::Quality,Profile::Compact]{
+                let first=Choice{kind,profile,speaker:if kind==Kind::Tts{SPEAKERS.first().copied()}else{None}};
+                let available=self.ready(first);
+                if available&&kind==Kind::Tts{out.extend(SPEAKERS.iter().map(|&speaker|Choice{speaker:Some(speaker),..first}));}
+                else if available||self.can_download(first){out.push(first);}
+            }
+        }
+        out
+    }
     pub fn worker(&self,choice:Choice,cancel:&AtomicBool)->Result<QwenSpeechWorker,String>{
         let dir=verify_installed(&self.root,choice.selection(),runtime_lock(choice.kind),cancel)
             .map_err(|e|e.to_string())?;

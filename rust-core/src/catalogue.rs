@@ -240,7 +240,7 @@ fn installed_result(directory:PathBuf,package:&ModelPackage,files:BTreeMap<Strin
     let config_file=config.and_then(|path|files.get(&path).cloned());
     Ok(InstalledModel{id:package.id.clone(),revision:package.revision.clone(),directory,primary_model,config_file,files})
 }
-fn create_file(path:&Path)->io::Result<File>{
+pub(crate) fn create_file(path:&Path)->io::Result<File>{
     let mut options=OpenOptions::new();options.create_new(true).write(true);
     #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
     options.open(path)
@@ -266,7 +266,7 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self){if let Some(path)=self.0.take(){let _=fs::remove_dir_all(path);}}
 }
-fn transfer_bytes(
+pub(crate) fn transfer_bytes(
     mut source:impl Read,
     mut target:impl Write,
     asset:&ModelFile,
@@ -410,7 +410,7 @@ where F: Fn(&str,u64)->Result<Box<dyn Read>,CatalogueError>,
 {
     fn open<'a>(&'a self,url:&str,bytes:u64,_cancel:&'a AtomicBool)->Result<Box<dyn Read+'a>,CatalogueError>{self(url,bytes)}
 }
-struct HttpsTransport(Client);
+pub(crate) struct HttpsTransport(Client);
 fn allowed_host(url:&Url)->bool{
     url.scheme()=="https"&&url.port().is_none_or(|p|p==443)&&url.username().is_empty()&&url.password().is_none()&&
     matches!(url.host_str(),Some("huggingface.co"|"cdn-lfs.huggingface.co"|"cdn-lfs-us-1.hf.co"|"cdn-lfs-eu-1.hf.co"|
@@ -418,7 +418,7 @@ fn allowed_host(url:&Url)->bool{
         "us.aws.cdn.hf.co"))
 }
 impl HttpsTransport{
-    fn new()->Result<Self,CatalogueError>{
+    pub(crate) fn new()->Result<Self,CatalogueError>{
         let client=Client::builder().https_only(true).connect_timeout(Duration::from_secs(25)).read_timeout(NETWORK_IDLE_TIMEOUT).timeout(REQUEST_TIMEOUT)
           .redirect(Policy::custom(|redirect|{
               if redirect.previous().len()>=6 || !allowed_host(redirect.url()){redirect.error("non-allowlisted model redirect")}

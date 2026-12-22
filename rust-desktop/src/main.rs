@@ -1054,8 +1054,8 @@ fn main() {
                 app.handle().plugin(tauri_plugin_updater::Builder::new().build())?;
             }
             let root=app.path().app_data_dir()?;
-            let library=Library::open(root.clone()).map_err(std::io::Error::other)?;
             let engine_resources = app.path().resource_dir().ok();
+            let library=Library::open(root.clone(),engine_resources.clone()).map_err(std::io::Error::other)?;
             let archive=DesktopArchive::new(root.join("transcripts.sqlite3"),&library.characters().items);
             app.manage(Desktop::new(library,archive,DesktopMemory::new(root.join("character-memory.sqlite3")),engine_resources));
             let open = MenuItem::with_id(app, "open", "Open Soulbot", true, None::<&str>)?;

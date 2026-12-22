@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 #[test]
 fn unsupported_application_build_does_not_expose_or_start_qwen(){
     let root=tempfile::tempdir().unwrap();
-    let provider=ManagedSpeech::new(root.path().to_owned());
+    let provider=ManagedSpeech::new(root.path().to_owned(),None);
     let cancel=AtomicBool::new(false);
     let voice=Choice::lookup("qwen3-tts-quality-it-serena",Kind::Tts).unwrap();
     assert_eq!(voice.title(),"Qwen3-TTS 1.7B · Serena (Italian)");

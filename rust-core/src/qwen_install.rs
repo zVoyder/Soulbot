@@ -1,5 +1,6 @@
 //! Resolve optional Qwen packages from trusted lockfiles. This does not download,
 //! execute an installer, or read paths outside the application-owned provider root.
+use crate::catalogue::{HttpsTransport,ModelTransport,ModelFile,create_file,transfer_bytes};
 use crate::qwen_provider::{Device, Kind, Profile, WorkerConfig};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -171,6 +172,116 @@ fn load_lock(dir:&Path,pin:&str)->Result<RuntimeLock,PackageError>{
     serde_json::from_slice(&bytes).map_err(|_|PackageError::UntrustedLock)
 }
 
+fn model_pin(s:Selection,models:&str)->Result<ModelPin,PackageError>{
+    let doc:ModelLock=serde_json::from_str(models).map_err(|_|PackageError::UntrustedLock)?;
+    if doc.schema_version!=1{return Err(PackageError::UntrustedLock)}
+    let mut pins=doc.models.into_iter().filter(|m|m.repository==s.model());
+    let model=pins.next().ok_or(PackageError::UntrustedLock)?;
+    if !hex(&model.revision,40)||pins.next().is_some()
+        ||!model.files.iter().any(|a|a.path=="model.safetensors")
+        ||!model.files.iter().any(|a|a.path=="config.json")
+        ||!model.files.iter().all(|a|relative(&a.path)&&hex(&a.sha256,64)&&a.bytes>0&&
+            (a.path.ends_with(".json")||a.path.ends_with(".safetensors")||a.path.ends_with(".txt")||
+            a.path=="README.md"||a.path=="LICENSE"))
+        ||model.files.len()>64
+        ||model.files.iter().try_fold(0u64,|sum,a|sum.checked_add(a.bytes)).is_none_or(|b|b>MAX_BYTES)
+    {return Err(PackageError::UntrustedLock)}
+    let mut unique=BTreeSet::new();
+    for a in &model.files{if !unique.insert(a.path.to_ascii_lowercase()){return Err(PackageError::UntrustedLock)}}
+    Ok(model)
+}
+fn verified_runtime(dir:&Path,s:Selection,pin:&str,c:&AtomicBool)->Result<RuntimeLock,PackageError>{
+    let lock=load_lock(dir,pin)?;
+    if lock.schema_version!=1||lock.target!="x86_64-pc-windows-msvc"||lock.provider!=s.provider()
+        ||lock.device!=s.device()||!relative(&lock.python)||!relative(&lock.script)
+        ||lock.python.rsplit('/').next()!=Some("python.exe")
+        ||lock.script.rsplit('/').next()!=Some("qwen_speech_worker.py")
+        ||!lock.files.iter().any(|a|a.path==lock.python)||!lock.files.iter().any(|a|a.path==lock.script)
+    {return Err(PackageError::UntrustedLock)}
+    verify_tree(dir,&lock.files,&["runtime-manifest.json"],c)?;
+    Ok(lock)
+}
+/// Create a directory below a verified existing parent, rejecting junctions and links.
+fn child_dir(parent:&Path,name:&str)->Result<std::path::PathBuf,PackageError>{
+    safe_dir(parent)?;
+    let target=parent.join(name);
+    match fs::create_dir(&target){
+        Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>{},
+        Err(_)=>return Err(PackageError::Damaged)
+    }
+    safe_dir(&target)?;
+    Ok(target)
+}
+fn copy_verified_runtime(source:&Path,dest:&Path,s:Selection,pin:&str,c:&AtomicBool)->Result<(),PackageError>{
+    if dest.exists(){verified_runtime(dest,s,pin,c)?;return Ok(())}
+    let lock=verified_runtime(source,s,pin,c)?;
+    let parent=dest.parent().ok_or(PackageError::Damaged)?;
+    let stage=tempfile::tempdir_in(parent).map_err(|_|PackageError::Damaged)?;
+    for a in &lock.files {
+        cancelled(c)?;
+        let target=stage.path().join(&a.path);
+        fs::create_dir_all(target.parent().ok_or(PackageError::Damaged)?).map_err(|_|PackageError::Damaged)?;
+        let asset=ModelFile{path:a.path.clone(),bytes:a.bytes,sha256:a.sha256.clone()};
+        let input=File::open(source.join(&a.path)).map_err(|_|PackageError::Damaged)?;
+        let mut output=create_file(&target).map_err(|_|PackageError::Damaged)?;
+        transfer_bytes(input,&mut output,&asset,c,|_|{}).map_err(|_|PackageError::Damaged)?;
+        output.sync_all().map_err(|_|PackageError::Damaged)?;
+    }
+    fs::copy(source.join("runtime-manifest.json"),stage.path().join("runtime-manifest.json")).map_err(|_|PackageError::Damaged)?;
+    verified_runtime(stage.path(),s,pin,c)?;
+    cancelled(c)?;
+    fs::rename(stage.path(),dest).map_err(|_|PackageError::Damaged)?;
+    Ok(())
+}
+/// Install optional Qwen files only in the app-owned data root. Runtime content
+/// is copied from release resources; no pip/installer is executed and model
+/// downloads use the existing pinned HTTPS transport with cancellation.
+pub fn install_managed(root:&Path,bundled_runtime:&Path,s:Selection,pin:Option<&str>,
+    c:&AtomicBool,progress:impl FnMut(u64))->Result<WorkerConfig,String>{
+    let transport=HttpsTransport::new().map_err(|e|e.to_string())?;
+    install_with_transport(root,bundled_runtime,s,pin,MODELS,c,progress,&transport)
+}
+fn install_with_transport(root:&Path,bundled_runtime:&Path,s:Selection,pin:Option<&str>,models:&str,
+    c:&AtomicBool,mut progress:impl FnMut(u64),transport:&impl ModelTransport)->Result<WorkerConfig,String>{
+    let pin=pin.filter(|v|hex(v,64)).ok_or(PackageError::NotProvisioned).map_err(|e|e.to_string())?;
+    let model=model_pin(s,models).map_err(|e|e.to_string())?;
+    let map=|e:PackageError|e.to_string();
+    let parent=root.parent().ok_or(PackageError::Damaged).map_err(map)?;
+    let name=root.file_name().and_then(|n|n.to_str()).ok_or(PackageError::Damaged).map_err(map)?;
+    let root=child_dir(parent,name).map_err(map)?;
+    let provider=child_dir(&root,s.provider()).map_err(map)?;
+    let runtimes=child_dir(&provider,"runtime").map_err(map)?;
+    copy_verified_runtime(bundled_runtime,&runtimes.join(s.device()),s,pin,c).map_err(map)?;
+    let model_root=child_dir(&provider,"models").map_err(map)?;
+    let profile_root=child_dir(&model_root,s.model_dir()).map_err(map)?;
+    let dest=profile_root.join(&model.revision);
+    let cache=child_dir(&provider,"cache").map_err(map)?;
+    child_dir(&cache,s.model_dir()).map_err(map)?;
+    if !dest.exists(){
+        let stage=tempfile::tempdir_in(&profile_root).map_err(|_|"Could not stage Qwen model.".to_owned())?;
+        let mut completed=0u64;
+        for a in &model.files {
+            cancelled(c).map_err(map)?;
+            let target=stage.path().join(&a.path);
+            fs::create_dir_all(target.parent().ok_or(PackageError::Damaged).map_err(map)?)
+                .map_err(|_|"Could not stage Qwen model file.".to_owned())?;
+            let asset=ModelFile{path:a.path.clone(),bytes:a.bytes,sha256:a.sha256.clone()};
+            let url=format!("https://huggingface.co/{}/resolve/{}/{}",model.repository,model.revision,a.path);
+            let data=transport.open(&url,a.bytes,c).map_err(|e|e.to_string())?;
+            let mut output=create_file(&target).map_err(|_|"Could not create Qwen model file.".to_owned())?;
+            transfer_bytes(data,&mut output,&asset,c,|n|progress(completed+n)).map_err(|e|e.to_string())?;
+            output.sync_all().map_err(|_|"Could not flush Qwen model file.".to_owned())?;
+            completed+=a.bytes;
+            progress(completed);
+        }
+        let assets=model.files.iter().map(|a|Asset{path:a.path.clone(),bytes:a.bytes,sha256:a.sha256.clone()}).collect::<Vec<_>>();
+        verify_tree(stage.path(),&assets,&[],c).map_err(map)?;
+        cancelled(c).map_err(map)?;
+        fs::rename(stage.path(),&dest).map_err(|_|"Could not atomically install Qwen model.".to_owned())?;
+    }
+    verify_with_models(&root,s,Some(pin),models,c).map_err(map)
+}
+
 /// Full re-verification to run off the UI thread. The runtime pin is supplied by
 /// the trusted app build, not from user settings, the runtime itself, or a URL.
 /// Missing approved runtime pins leave Qwen unavailable, while Piper/Whisper
@@ -188,24 +299,8 @@ fn verify_with_models(root:&Path,s:Selection,pin:Option<&str>,models:&str,c:&Ato
     safe_dir(root)?;
     let provider=root.join(s.provider());
     let runtime=provider.join("runtime").join(s.device());
-    let lock=load_lock(&runtime,pinned)?;
-    if lock.schema_version!=1||lock.target!="x86_64-pc-windows-msvc"||lock.provider!=s.provider()
-        ||lock.device!=s.device()||!relative(&lock.python)||!relative(&lock.script)
-        ||lock.python.rsplit('/').next()!=Some("python.exe")
-        ||lock.script.rsplit('/').next()!=Some("qwen_speech_worker.py")
-        ||!lock.files.iter().any(|a|a.path==lock.python)||!lock.files.iter().any(|a|a.path==lock.script)
-    {return Err(PackageError::UntrustedLock);}
-    verify_tree(&runtime,&lock.files,&["runtime-manifest.json"],c)?;
-    let doc:ModelLock=serde_json::from_str(models).map_err(|_|PackageError::UntrustedLock)?;
-    if doc.schema_version!=1{return Err(PackageError::UntrustedLock)}
-    let mut pins=doc.models.into_iter().filter(|m|m.repository==s.model());
-    let model=pins.next().ok_or(PackageError::UntrustedLock)?;
-    if !hex(&model.revision,40)||pins.next().is_some()
-        ||!model.files.iter().any(|a|a.path=="model.safetensors")
-        ||!model.files.iter().any(|a|a.path=="config.json")
-        ||!model.files.iter().all(|a|a.path.ends_with(".json")||a.path.ends_with(".safetensors")
-            ||a.path.ends_with(".txt")||a.path=="README.md"||a.path=="LICENSE")
-    {return Err(PackageError::UntrustedLock)}
+    let lock=verified_runtime(&runtime,s,pinned,c)?;
+    let model=model_pin(s,models)?;
     let data=provider.join("models").join(s.model_dir()).join(&model.revision);
     let assets=model.files.into_iter().map(|x|Asset{path:x.path,bytes:x.bytes,sha256:x.sha256}).collect::<Vec<_>>();
     verify_tree(&data,&assets,&[],c)?;
@@ -266,6 +361,30 @@ mod tests {
         assert!(matches!(verify_with_models(d.path(),s,None,&m,&c),Err(PackageError::NotProvisioned)));
         assert!(matches!(verify_with_models(d.path(),s,Some(&"0".repeat(64)),&m,&c),Err(PackageError::UntrustedLock)));
     }
+    #[test]
+    fn managed_download_stages_verified_runtime_and_model_without_running_programs(){
+        let (source,s,pin,models)=fixture();
+        let root=tempfile::tempdir().unwrap();
+        let dest=root.path().join("speech-providers");
+        let runtime=source.path().join("qwen-tts/runtime/cpu");
+        let c=AtomicBool::new(false);
+        let mut progress=0;
+        let transport=|url:&str,_:u64|->Result<Box<dyn Read>,crate::catalogue::CatalogueError>{
+            let data=if url.ends_with("/config.json"){b"{}".as_slice()}else{b"fixture-weight".as_slice()};
+            Ok(Box::new(std::io::Cursor::new(data)))
+        };
+        let ready=install_with_transport(&dest,&runtime,s,Some(&pin),&models,&c,|n|progress=n,&transport).unwrap();
+        assert_eq!(progress,16);
+        assert_eq!(fs::read(ready.model.join("model.safetensors")).unwrap(),b"fixture-weight");
+        let again=install_with_transport(&dest,&runtime,s,Some(&pin),&models,&c,|_|panic!("downloaded installed model"),&transport);
+        assert!(again.is_ok());
+        let other=tempfile::tempdir().unwrap();
+        let bad=|_:&str,_:u64|->Result<Box<dyn Read>,crate::catalogue::CatalogueError>{Ok(Box::new(std::io::Cursor::new(b"bad")))};
+        assert!(install_with_transport(&other.path().join("speech-providers"),&runtime,s,Some(&pin),&models,&c,|_|{},&bad).is_err());
+        let folder=other.path().join("speech-providers/qwen-tts/models/quality");
+        assert_eq!(fs::read_dir(folder).unwrap().count(),0);
+    }
+
     #[test]
     fn accepts_exact_runtime_and_model_and_detects_damage_without_launching(){
         let (d,s,p,m)=fixture();
