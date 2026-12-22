@@ -66,7 +66,7 @@ fn add_prompt_message(prompt:&mut Vec<ChatMessage>,message:ChatMessage) {
     }
     prompt.push(message);
 }
-fn phrase_boundary(text:&str)->Option<usize>{
+fn phrase_boundary(text:&str,early_clause:bool)->Option<usize>{
     let mut last_space=None;
     let mut count=0;
     for (idx,ch) in text.char_indices(){
@@ -77,6 +77,15 @@ fn phrase_boundary(text:&str)->Option<usize>{
             // splitting decimal numbers or domain names.
             let end=idx+ch.len_utf8();
             if text[end..].chars().next().is_none_or(char::is_whitespace) || matches!(ch,'。'|'！'|'？') {
+                return Some(end);
+            }
+        }
+        // Begin the first spoken phrase at a real clause break when the
+        // reply is long enough. Require actual following whitespace so an
+        // incremental decimal like 3,14 cannot trigger premature synthesis.
+        if early_clause&&count>=40&&matches!(ch,','|';'|':'|'，'|'；'|'、'){
+            let end=idx+ch.len_utf8();
+            if text[end..].chars().next().is_some_and(char::is_whitespace)||matches!(ch,'，'|'；'|'、'){
                 return Some(end);
             }
         }
@@ -204,12 +213,14 @@ impl TalkCoordinator {
                             }
                         };
                         let mut pending=String::new();
+                        let mut queued_any=false;
                         runtime.reply_stream(prompt_ref,cancel,&mut |delta|{
                             self.verify(job_ref).map_err(|e|e.to_string())?;
                             pending.push_str(delta);
-                            while let Some(end)=phrase_boundary(&pending){
+                            while let Some(end)=phrase_boundary(&pending,!queued_any){
                                 let tail=pending.split_off(end);
                                 enqueue(std::mem::replace(&mut pending,tail))?;
+                                queued_any=true;
                             }
                             Ok(())
                         })?;
@@ -292,5 +303,20 @@ impl TalkCoordinator {
         if let Some(job)=state.active.take(){job.cancel();}
         state.history.clear();
         state.pending_output=None;
+    }
+}
+
+#[cfg(test)]
+mod early_clause_tests{
+    use super::*;
+    #[test]fn first_phrase_can_begin_at_a_real_clause_boundary(){
+        let text="Questa è una prima parte ragionata e naturale, mentre il resto arriva.";
+        assert_eq!(&text[..phrase_boundary(text,true).unwrap()],"Questa è una prima parte ragionata e naturale,");
+        assert_eq!(phrase_boundary(text,false),Some(text.len()));
+    }
+    #[test]fn unfinished_decimal_is_not_a_clause(){
+        let text="Il valore esatto della misurazione di prova è 3,";
+        assert!(phrase_boundary(text,true).is_none());
+        assert!(phrase_boundary(&format!("{text}14"),true).is_none());
     }
 }

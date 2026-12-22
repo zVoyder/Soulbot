@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
   'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','status-pill','status-label',
-  'status-message','speech-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
+  'status-message','latency-breakdown','speech-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
   'local-profile','local-profile-avatar','local-profile-name',
@@ -190,6 +190,15 @@ function monotonicNow() { return performance.now(); }
 function feedbackLatency(turn, session) {
   const elapsed = Math.max(0, monotonicNow() - turn.speechEndedAt);
   session.lastLatencyMs = Math.round(elapsed);
+  const parts=[];
+  const span=(name,start,end)=>{if(Number.isFinite(start)&&Number.isFinite(end)&&end>=start)parts.push(name+' '+Math.round(end-start)+' ms');};
+  const started=turn.requestAt??turn.submittedAt;
+  span('Pause + handoff',turn.speechEndedAt,started);
+  span('ASR',started,turn.asrDoneAt);
+  span('Reply prefix',turn.asrDoneAt,turn.synthesisAt);
+  span('Voice first block',turn.synthesisAt,turn.firstAudioAt);
+  span('Playback buffer',turn.firstAudioAt,monotonicNow());
+  ui['latency-breakdown'].textContent=parts.length?parts.join(' · ')+' · Total '+Math.round(elapsed)+' ms':'Total '+Math.round(elapsed)+' ms';
   ui['status-message'].textContent = `Speaking · First audio ${(elapsed / 1000).toFixed(2)} s after speech.`;
 }
 const stages = {
@@ -710,7 +719,7 @@ async function submit(session, segment) {
   }
   const wav = wavFromChunks(segment.parts, session.context.sampleRate);
   const id = crypto.randomUUID();
-  const turn = {id, session, captionShown:false, speechEndedAt: segment.lastVoicedAt, chunks:new Map(), nextSequence:0, playingThrough:0, expectedChunks:null, queuedBytes:0, completedBlocks:0, bufferSince:null, bufferTimer:null, underruns:0, starved:false, packetRate:null, lastPacketAt:null, lastPacketSequence:-1, firstPlaying:false, phase:"transcribing", resumeSegment:segment};
+  const turn = {id, session, captionShown:false, speechEndedAt: segment.lastVoicedAt, chunks:new Map(), nextSequence:0, playingThrough:0, expectedChunks:null, queuedBytes:0, completedBlocks:0, bufferSince:null, bufferTimer:null, underruns:0, starved:false, packetRate:null, lastPacketAt:null, lastPacketSequence:-1, firstPlaying:false, phase:"transcribing", submittedAt:monotonicNow(), resumeSegment:segment};
   session.lastLatencyMs = undefined;
   session.lastRequestId = id;
   active = turn;
@@ -719,6 +728,7 @@ async function submit(session, segment) {
     if(session.turnSettlement) await session.turnSettlement;
     await previewCancelled;
     if (active !== turn || session !== capture) return;
+    turn.requestAt=monotonicNow();
     const reply = await api.talk({ wav, requestId:id });
     if (active !== turn || session !== capture) return;
     if(!turn.captionShown)append('user', reply?.transcript);
@@ -953,6 +963,8 @@ media?.addEventListener?.('devicechange', () => { void refreshDevices().catch(()
 const unsub = api?.onStatus?.(event => {
   if (!active || active.id !== event?.requestId || !Object.hasOwn(stages,event.stage)) return;
   active.phase=event.stage;
+  if(event.stage==='thinking'&&active.asrDoneAt==null)active.asrDoneAt=monotonicNow();
+  if(event.stage==='synthesizing'&&active.synthesisAt==null)active.synthesisAt=monotonicNow();
   if(event.stage==='thinking'&&typeof event.message==='string'&&!active.captionShown){
     append('user',event.message);
     active.captionShown=true;
@@ -974,6 +986,7 @@ const unsubChunks=api?.onAudioChunk?.(event=>{
     }
     turn.lastPacketAt=now;turn.lastPacketSequence=event.sequence;
   }
+  if(turn.firstAudioAt==null)turn.firstAudioAt=monotonicNow();
   turn.chunks.set(event.sequence,{wav:event.wav,pcm,streaming});turn.queuedBytes+=event.wav.byteLength;
   pumpStream(turn);
 });
