@@ -1,0 +1,210 @@
+//! Conservative, transient voice-room social policy. No private memory,
+//! account names, transcripts, voiceprints or model inference enter this state.
+use soulbot_core::discord::{Snowflake,VoiceRoute};
+use std::{collections::{BTreeMap,BTreeSet},time::{Duration,Instant}};
+
+const MAX_HUMANS:usize=3;
+const MAX_KNOWN:usize=256;
+const QUIET:Duration=Duration::from_secs(2);
+const JOIN_WINDOW:Duration=Duration::from_secs(35);
+const ROOM_COOLDOWN:Duration=Duration::from_secs(30);
+const PERSON_COOLDOWN:Duration=Duration::from_secs(90);
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum GreetingKind {Introduction,WelcomeBack}
+#[derive(Clone,Debug)]
+pub(crate) struct GreetingTicket {
+    pub route:VoiceRoute,
+    pub members:BTreeSet<Snowflake>,
+    pub kind:GreetingKind,
+    epoch:u64,
+    reserved:Instant,
+}
+struct Room {
+    route:VoiceRoute,
+    members:Option<BTreeSet<Snowflake>>,
+    greeted:BTreeSet<Snowflake>,
+    pending:BTreeSet<Snowflake>,
+    changed:Instant,
+    activity:Instant,
+    epoch:u64,
+    observed_once:bool,
+}
+#[derive(Default)]
+pub(crate) struct SocialState {
+    room:Option<Room>,
+    // Session-only first-contact marker. A user's explicit opt-out deletes it.
+    known:BTreeMap<Snowflake,Instant>,
+    last_greeting:Option<Instant>,
+    last_target:BTreeMap<Snowflake,Instant>,
+}
+impl SocialState {
+    pub fn clear_room(&mut self){self.room=None;}
+    pub fn observe(&mut self,route:VoiceRoute,members:Option<BTreeSet<Snowflake>>,now:Instant){
+        let members=members.filter(|set|!set.is_empty()&&set.len()<=MAX_HUMANS&&!set.contains(&0));
+        if self.room.as_ref().is_none_or(|r|r.route!=route){
+            let observed_once=members.is_some();
+            self.room=Some(Room{route,pending:members.clone().unwrap_or_default(),members,greeted:BTreeSet::new(),changed:now,activity:now,epoch:1,observed_once});
+            return;
+        }
+        let room=self.room.as_mut().unwrap();
+        if room.members==members{return;}
+        let previous=room.members.take();
+        room.pending.retain(|id|members.as_ref().is_some_and(|m|m.contains(id)));
+        // A participant already greeted in this route never receives another
+        // greeting just because their voice state briefly disconnects.
+        if let Some(set)=members.as_ref(){
+            if let Some(previous)=previous.as_ref(){
+                for id in set.difference(previous){if !room.greeted.contains(id){room.pending.insert(*id);}}
+            }else if !room.observed_once{
+                room.pending.extend(set.iter().filter(|id|!room.greeted.contains(id)).copied());
+            }
+            room.observed_once=true;
+        }else{room.pending.clear();}
+        room.members=members;room.changed=now;room.activity=now;
+        room.epoch=room.epoch.saturating_add(1);
+    }
+    // Uses speaking/activity metadata only; no unconsented audio is inspected.
+    pub fn activity(&mut self,route:VoiceRoute,now:Instant){
+        if let Some(room)=self.room.as_mut().filter(|r|r.route==route){room.activity=now;}
+    }
+    pub fn mark_known(&mut self,account:Snowflake,now:Instant){
+        if account==0{return;}
+        if !self.known.contains_key(&account)&&self.known.len()>=MAX_KNOWN{
+            if let Some(old)=self.known.iter().min_by_key(|(_,time)|*time).map(|(&id,_)|id){self.known.remove(&old);}
+        }
+        self.known.insert(account,now);
+    }
+    pub fn forget(&mut self,account:Snowflake){self.known.remove(&account);self.last_target.remove(&account);}
+    pub fn single_member(&self,route:VoiceRoute,account:Snowflake)->bool{
+        self.room.as_ref().is_some_and(|r|r.route==route&&r.members.as_ref().is_some_and(|m|m.len()==1&&m.contains(&account)))
+    }
+    pub fn reserve(&mut self,now:Instant,consented:&BTreeSet<Snowflake>)->Option<GreetingTicket>{
+        let room=self.room.as_mut()?;
+        let members=room.members.as_ref()?;
+        if now.saturating_duration_since(room.changed)>JOIN_WINDOW {room.pending.clear();return None;}
+        if room.greeted.len().saturating_add(room.pending.len())>MAX_KNOWN{
+            room.pending.clear();return None;
+        }
+        if room.pending.is_empty()||members!=consented||
+            now.saturating_duration_since(room.activity)<QUIET||
+            now.saturating_duration_since(room.changed)<QUIET||
+            self.last_greeting.is_some_and(|t|now.saturating_duration_since(t)<ROOM_COOLDOWN){
+            return None;
+        }
+        let targets=room.pending.iter().copied().filter(|id|
+            self.last_target.get(id).is_none_or(|t|now.saturating_duration_since(*t)>=PERSON_COOLDOWN))
+            .collect::<BTreeSet<_>>();
+        if targets.is_empty(){return None;}
+        let kind=if targets.iter().all(|id|self.known.contains_key(id)){GreetingKind::WelcomeBack}else{GreetingKind::Introduction};
+        // Reserve once (even if speech later interrupts synthesis). No delayed
+        // retries or repeated greetings after a failed/aborted greeting.
+        room.greeted.extend(room.pending.iter().copied());
+        room.pending.clear();
+        self.last_greeting=Some(now);
+        self.last_target.retain(|_,time|now.saturating_duration_since(*time)<PERSON_COOLDOWN);
+        for id in &targets{self.last_target.insert(*id,now);}
+        Some(GreetingTicket{route:room.route,members:members.clone(),kind,epoch:room.epoch,reserved:now})
+    }
+    pub fn allowed(&self,ticket:&GreetingTicket,consented:&BTreeSet<Snowflake>)->bool{
+        self.room.as_ref().is_some_and(|room|room.route==ticket.route&&room.epoch==ticket.epoch&&
+            room.activity<=ticket.reserved&&room.members.as_ref()==Some(&ticket.members)&&consented==&ticket.members)
+    }
+}
+
+fn tokens(value:&str)->Vec<String>{
+    value.split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// A bare name is a wake word. A name in reported speech is not. Accept a
+/// greeting prefix, explicit vocative punctuation, or a direct question after
+/// the exact full name, not a substring or incidental third-person reference.
+pub(crate) fn addressed(name:&str,phrase:&str)->bool{
+    let wanted=tokens(name);
+    if wanted.is_empty(){return false;}
+    let words=tokens(phrase);
+    let greeting=words.first().is_some_and(|s|matches!(s.as_str(),"hey"|"hi"|"hello"|"ciao"|"ehi"|"ok"|"salve"));
+    let offset=usize::from(greeting);
+    if !words.get(offset..).is_some_and(|tail|tail.starts_with(&wanted)){return false;}
+    let remaining=&words[offset+wanted.len()..];
+    if remaining.is_empty(){return true;}
+    // Placing the name first (optionally after a greeting) with punctuation
+    // is the usual vocative. "Hey Mario is here" is not a request.
+    let normalized=phrase.trim_start().to_lowercase();
+    let lowercase_name=name.to_lowercase();
+    if normalized.find(&lowercase_name).and_then(|index|normalized.get(index+lowercase_name.len()..)).is_some_and(|tail|
+        tail.starts_with([',',':','!','?','.'])){return true;}
+    matches!(remaining[0].as_str(),"can"|"could"|"would"|"what"|"how"|"why"|"where"|"when"|"please"|"tell"|
+        "puoi"|"potresti"|"come"|"cosa"|"perché"|"perche"|"dove"|"quando"|"dimmi"|"mi")
+}
+
+/// Only use this in an already established same-speaker reciprocal exchange
+/// with an unambiguous room. Unaddressed assertions are not questions.
+pub(crate) fn reciprocal(phrase:&str)->bool{
+    let words=tokens(phrase);
+    let Some(first)=words.first() else{return false};
+    let direct=|word:&str|matches!(word,"what"|"how"|"why"|"where"|"when"|"can"|"could"|"would"|
+        "come"|"cosa"|"perché"|"perche"|"dove"|"quando"|"puoi"|"potresti"|"dimmi"|"quanto");
+    let continuation=matches!(first.as_str(),"and"|"also"|"then"|"e"|"anche"|"allora"|"quindi");
+    (direct(first)&&words.len()>=2)||(continuation&&words.len()>=2&&
+        (phrase.contains('?')||words.get(1).is_some_and(|word|direct(word))))
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soulbot_core::discord::{Channel,DiscordPolicy};
+    fn route()->VoiceRoute{
+        let channel=Channel{guild:1,channel:2};
+        DiscordPolicy::new(0,1,[1],[channel]).join_voice(channel,1,true,true).unwrap()
+    }
+    fn ids(values:&[u64])->BTreeSet<u64>{values.iter().copied().collect()}
+    #[test]
+    fn explicit_names_and_reciprocal_context_are_conservative(){
+        assert!(addressed("Mario Rossi","Ciao Mario Rossi, come va?"));
+        assert!(addressed("Mario","Mario, puoi aiutarmi?"));
+        assert!(addressed("Mario","Mario can you help"));
+        assert!(!addressed("Mario","Mario is going home"));
+        assert!(!addressed("Mario","Hey Mario is here"));
+        assert!(!addressed("Mario","Marion is going home"));
+        assert!(!addressed("Mario","Non ti ho chiamato, Mario"));
+        assert!(reciprocal("E quanto costa?"));
+        assert!(!reciprocal("Sto parlando con Luca."));
+        assert!(!reciprocal("And then I went home."));
+    }
+    #[test]
+    fn greetings_need_small_quiet_all_consented_room_and_dedup(){
+        let now=Instant::now();let r=route();let mut social=SocialState::default();
+        social.observe(r,Some(ids(&[1,2])),now);
+        assert!(social.reserve(now+QUIET,&ids(&[1])).is_none());
+        social.activity(r,now+QUIET);
+        assert!(social.reserve(now+QUIET,&ids(&[1,2])).is_none());
+        let ticket=social.reserve(now+QUIET*2,&ids(&[1,2])).unwrap();
+        assert_eq!(ticket.kind,GreetingKind::Introduction);
+        assert!(social.allowed(&ticket,&ids(&[1,2])));
+        assert!(!social.allowed(&ticket,&ids(&[1])));
+        social.activity(r,now+QUIET*2+Duration::from_millis(1));
+        assert!(!social.allowed(&ticket,&ids(&[1,2])));
+        assert!(social.reserve(now+ROOM_COOLDOWN,&ids(&[1,2])).is_none());
+        social.observe(r,Some(ids(&[1,2,3,4])),now+ROOM_COOLDOWN);
+        assert!(social.reserve(now+ROOM_COOLDOWN+QUIET,&ids(&[1,2,3,4])).is_none());
+    }
+    #[test]
+    fn recognition_is_account_bound_transient_and_newcomer_revokes_ticket(){
+        let now=Instant::now();let r=route();let mut social=SocialState::default();
+        social.mark_known(11,now);
+        social.observe(r,Some(ids(&[11])),now);
+        assert!(social.single_member(r,11));
+        assert!(!social.single_member(r,12));
+        let ticket=social.reserve(now+QUIET,&ids(&[11])).unwrap();
+        assert_eq!(ticket.kind,GreetingKind::WelcomeBack);
+        social.observe(r,Some(ids(&[11,12])),now+QUIET*2);
+        assert!(!social.single_member(r,11));
+        assert!(!social.allowed(&ticket,&ids(&[11,12])));
+        assert!(social.reserve(now+QUIET*3,&ids(&[11,12])).is_none());
+        social.forget(11);social.clear_room();
+        social.observe(r,Some(ids(&[11])),now+PERSON_COOLDOWN);
+        assert_eq!(social.reserve(now+PERSON_COOLDOWN+QUIET,&ids(&[11])).unwrap().kind,GreetingKind::Introduction);
+    }
+}

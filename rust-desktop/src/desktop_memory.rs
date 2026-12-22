@@ -223,6 +223,7 @@ impl DesktopMemory {
         if !current()||!self.legacy_enabled(&record.identity).map_err(|e|e.to_string())?{return Ok(false);}
         Ok(self.with_person(false,|db|{
             if !db.still_authorized(&record.recall,&record.identity.id,DELIVERY,SCOPE){return Ok(false);}
+            if db.learn_local_alias(&record.identity.id,DELIVERY,transcript)?{return Ok(true)}
             db.learn_local_preference(&record.identity.id,DELIVERY,transcript)
         }).map_err(|e|e.to_string())?.unwrap_or(false))
     }

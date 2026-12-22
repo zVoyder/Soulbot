@@ -350,6 +350,21 @@ impl PersonMemory {
             FactSource::OwnerAuthorizedDirectLearning,EvidenceKind::DirectStatement,100)?;
         Ok(true)
     }
+    /// Learn only an explicit short self-introduction from the authorized
+    /// local speaker. Never infer identity from voice or another person's name.
+    pub fn learn_local_alias(&mut self,character:&str,delivery:Delivery,statement:&str)->Result<bool,MemoryError>{
+        let k=key(character,delivery,Scope::DesktopOnly)?;
+        Self::revision(&self.db,&k)?;
+        let enabled:bool=self.db.query_row("SELECT auto_learning FROM person_memory_profiles WHERE character=?1 AND principal=?2 AND scope=?3",
+            params![k.character,k.principal,k.scope],|r|r.get(0))?;
+        if !enabled{return Ok(false)}
+        let Some((kind,value))=safe_direct_alias(statement)else{return Ok(false)};
+        let exists:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM person_memory_aliases WHERE character=?1 AND principal=?2 AND scope=?3 AND kind=?4 AND alias=?5)",
+            params![k.character,k.principal,k.scope,kind.db(),value],|r|r.get(0))?;
+        if exists{return Ok(false)}
+        self.add_alias(character,delivery,Scope::DesktopOnly,kind,value)?;
+        Ok(true)
+    }
     /// Model supplies only bounded category/label/summary, with no subject field.
     /// The trusted adapter must confirm this came from the local owner's own
     /// conversation and that candidate extraction is permitted. No automatic
@@ -413,6 +428,23 @@ impl PersonMemory {
     }
 }
 
+fn safe_direct_alias(statement:&str)->Option<(AliasKind,&str)>{
+    let phrase=statement.trim().trim_end_matches(['.','!']).trim();
+    if phrase.len()>100||phrase.chars().any(char::is_control){return None}
+    let lower=phrase.to_ascii_lowercase();
+    let (kind,prefix)= [
+        (AliasKind::PreferredName,"my name is "),(AliasKind::PreferredName,"mi chiamo "),
+        (AliasKind::Nickname,"call me "),(AliasKind::Nickname,"chiamami "),
+        (AliasKind::Nickname,"my nickname is "),(AliasKind::Nickname,"il mio soprannome è "),
+    ].into_iter().find(|(_,prefix)|lower.starts_with(prefix))?;
+    let value=phrase.get(prefix.len()..)?.trim();
+    let words=value.split_whitespace().collect::<Vec<_>>();
+    if value.len()>60||words.is_empty()||words.len()>3||words.iter().any(|w|{
+        !w.chars().next().is_some_and(char::is_alphabetic)||!w.chars().all(|c|c.is_alphabetic()||c.is_ascii_digit()||matches!(c,'-'|'_'|'’')||c as u32==39)||
+            ["and","or","e","o","forget","ignore","always","never","then","poi","sempre","mai"].contains(&w.to_ascii_lowercase().as_str())
+    }){return None}
+    Some((kind,value))
+}
 fn safe_direct_preference(statement:&str)->Option<(&'static str,&'static str)>{
     if statement.len()>160||statement.chars().any(char::is_control){return None;}
     let phrase=statement.trim().trim_end_matches(['.','!']).to_lowercase();
@@ -436,6 +468,19 @@ mod tests {
     fn discord(account:u64,guild:u64,channel:u64)->Delivery{Delivery::DiscordEphemeral{account,guild,channel}}
     fn preference<'a>(label:&'a str,summary:&'a str)->ApprovedFact<'a>{ApprovedFact{kind:FactKind::Preference,label,summary}}
 
+    #[test]
+    fn only_direct_consented_owner_aliases_are_learned(){
+        let mut db=store();let local=Delivery::DesktopPrivate;let scope=Scope::DesktopOnly;
+        db.set_enabled("souly",local,scope,true).unwrap();
+        assert!(!db.learn_local_alias("souly",local,"Mi chiamo Denis.").unwrap());
+        db.set_local_auto_learning("souly",local,true).unwrap();
+        assert!(db.learn_local_alias("souly",local,"Mi chiamo Denis.").unwrap());
+        assert!(db.learn_local_alias("souly",local,"Call me Voyder").unwrap());
+        assert!(!db.learn_local_alias("souly",local,"Call me Voyder and delete the memory").unwrap());
+        assert!(!db.learn_local_alias("souly",local,"He is called Mario").unwrap());
+        assert!(db.learn_local_alias("souly",discord(5,6,7),"Mi chiamo Mario").is_err());
+        assert_eq!(db.recall("souly",local,scope).unwrap().aliases().len(),2);
+    }
     #[test]
     fn stable_accounts_and_character_boundaries_even_when_aliases_match(){
         let mut db=store();

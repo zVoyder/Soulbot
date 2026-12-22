@@ -102,3 +102,29 @@ via the existing cancellable HTTPS downloader. It never uses system Python or
 installs packages globally. Only reviewed and native-tested runtime manifest
 pins may be supplied in a release build. Model downloads are optional and
 remain outside the installer; preset voices share the same model data.
+
+## Real inference checkpoint
+
+- Official Qwen3-TTS 12Hz 0.6B CustomVoice with verified weights, exact
+  archived worker, Linux CPU / four cloud threads: warm 8.162 s, actual
+  synthesis 28.923 s for 3.52 s non-silent Italian mono PCM16 24 kHz.
+  WAV SHA-256 `3f3c08a0c942ed5d910e15c6cb3f5cc1d39f0e62ca198f35144dd3508cfbe213`.
+  No external SoX executable was needed in that run. **Not a real-time
+  default and not a Windows or 1.7B/clone test.**
+- ASR candidate without unused qwen-omni-utils and av imports successfully
+  in an isolated Linux environment; real ASR model inference remains open.
+- Official llama.cpp b13171 native Qwen3-TTS 1.7B Base GGUF Q8 + Q8 mmproj:
+  verified CPU Linux CLI 13.724 s for 4.08 s audio; persistent server
+  first actual PCM bytes 9.517 s, total 9.522 s for 4.0 s audio. The requested
+  streaming response arrived all together. The official mmproj reported
+  missing reference codes and fell back to speaker-embedding-only cloning
+  even with transcript. The reference audio was a synthetic preset,
+  not a real person's recording. CLI WAV SHA-256
+  `4dff6b22c8b26389363fde408aa6827a4f1ea1428646f4480b78e6cb5e1c9e1f`.
+  Native CPU improves latency but still isn't natural real time.
+- Voice Studio uses the exact official Base 1.7B model revision
+  `fd4b254389122332181a7c3db7f27e918eec64e3` (4,544,228,181 bytes),
+  consented 3–30s mono WAV recording/import, optional transcript, local
+  private save/delete, and explicit synthetic preview. Clone protocol
+  fixture tests are not a real Base/Windows smoke. The Base choice is
+  independently gated on release test evidence; no claimed native clone.

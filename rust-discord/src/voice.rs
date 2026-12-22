@@ -1,6 +1,7 @@
 //! Voice transport for a self-hosted application account. Songbird owns all
 //! Discord voice signaling, packet handling, codecs and encryption.
 
+use crate::social::{GreetingTicket,SocialState};
 use serenity::all::{
     Cache, ChannelId, ChannelType, CommandDataOptionValue, CommandInteraction, CommandOptionType,
     Context, CreateCommand, CreateCommandOption, CreateInteractionResponse,
@@ -70,6 +71,8 @@ struct Session {
     entries: BTreeMap<Snowflake, ConsentEntry>,
     stamp: u64,
     closing: bool,
+    social: SocialState,
+    room_cache: Option<(Arc<Cache>,Snowflake)>,
 }
 
 impl Session {
@@ -108,8 +111,20 @@ impl Session {
         if self.policy.gateway_disconnected(route).is_ok() {
             self.route = None;
             self.entries.clear();
+            self.room_cache=None;
+            self.social.clear_room();
         }
     }
+    fn refresh_social(&mut self,now:Instant){
+        let Some(route)=self.route else {self.social.clear_room();return};
+        let people=self.room_cache.as_ref().and_then(|(cache,bot)|room_people(cache,route.channel,*bot));
+        self.social.observe(route,people,now);
+    }
+    fn current_consent(&self,route:VoiceRoute,now:Instant)->BTreeSet<Snowflake>{
+        self.entries.iter().filter_map(|(&account,entry)|
+            (entry.capture_after<=now&&self.consent(route,account)!=VoiceConsent::None).then_some(account)).collect()
+    }
+
 }
 
 #[derive(Clone)]
@@ -119,10 +134,57 @@ pub struct VoiceEndpoint {
     ctrl: Arc<AsyncMutex<Control>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct GreetingAuthorization {
+    pub ticket:GreetingTicket,
+    stamps:BTreeMap<Snowflake,u64>,
+}
+impl GreetingAuthorization {
+    pub(crate) fn speaker(&self)->Snowflake{self.ticket.members.iter().next().copied().unwrap_or(0)}
+}
+
 /// An opaque handle for sending audio to the same current route. It rejects
 /// turn output when the target session expired or moved.
 impl VoiceEndpoint {
     /// Revoke all capture and disconnect before ending the official gateway.
+    /// The route has been explicitly opened by the host, the join notice
+    /// succeeded, and every present human has opted in. No audio analysis
+    /// or private facts are needed for a greeting.
+    pub(crate) fn reserve_greeting(&self,now:Instant)->Option<GreetingAuthorization>{
+        let mut session=self.sessions.lock().ok()?;
+        if session.closing{return None;}
+        let route=session.route?;
+        session.refresh_social(now);
+        let consent=session.current_consent(route,now);
+        // Entries may include a user whose voice state just left. Fail closed
+        // on any membership mismatch; the voice-state event revokes them.
+        let ticket=session.social.reserve(now,&consent)?;
+        let stamps=ticket.members.iter().filter_map(|id|session.entries.get(id).map(|entry|(*id,entry.stamp))).collect();
+        Some(GreetingAuthorization{ticket,stamps})
+    }
+    pub(crate) fn greeting_allowed(&self,auth:&GreetingAuthorization,now:Instant)->bool{
+        let Ok(mut session)=self.sessions.lock() else{return false};
+        if session.closing||session.route!=Some(auth.ticket.route){return false;}
+        session.refresh_social(now);
+        let consent=session.current_consent(auth.ticket.route,now);
+        auth.stamps.len()==auth.ticket.members.len()&&auth.stamps.iter().all(|(id,stamp)|
+            session.entries.get(id).is_some_and(|entry|entry.stamp==*stamp))&&
+            session.social.allowed(&auth.ticket,&consent)
+    }
+    pub(crate) fn reciprocal_allowed(&self,route:VoiceRoute,account:Snowflake)->bool{
+        let Ok(mut session)=self.sessions.lock() else{return false};
+        if session.closing||session.route!=Some(route)||session.consent(route,account)==VoiceConsent::None{return false;}
+        session.refresh_social(Instant::now());
+        session.social.single_member(route,account)
+    }
+    pub(crate) fn remember_contact(&self,frame:&VoiceFrame){
+        if let Ok(mut session)=self.sessions.lock(){
+            if session.route==Some(frame.route)&&session.entries.get(&frame.speaker).is_some_and(|entry|entry.stamp==frame.stamp)
+                &&session.consent(frame.route,frame.speaker)!=VoiceConsent::None{
+                session.social.mark_known(frame.speaker,Instant::now());
+            }
+        }
+    }
     pub async fn shutdown(&self) {
         if let Ok(mut session) = self.sessions.lock() {
             session.closing = true;
@@ -200,6 +262,22 @@ fn can_participate(cache: &Cache, route: Channel, bot: Snowflake) -> bool {
     )
 }
 
+/// Trust only Discord's current authoritative voice membership. A missing
+/// member record or another bot makes spontaneous output ambiguous; silence.
+fn room_people(cache:&Cache,route:Channel,bot:Snowflake)->Option<BTreeSet<Snowflake>>{
+    if !can_participate(cache,route,bot)||!account_in_channel(cache,route,bot){return None;}
+    let guild=cache.guild(GuildId::new(route.guild))?;
+    let mut people=BTreeSet::new();
+    for (id,state) in &guild.voice_states{
+        if state.channel_id!=Some(ChannelId::new(route.channel))||id.get()==bot{continue;}
+        let member=state.member.as_ref().or_else(||guild.members.get(id))?;
+        if member.user.bot{return None;}
+        people.insert(id.get());
+        if people.len()>3{return None;}
+    }
+    (!people.is_empty()).then_some(people)
+}
+
 #[async_trait]
 impl EventHandler for FrameCapture {
     async fn act(&self, event: &EventContext<'_>) -> Option<Event> {
@@ -231,9 +309,15 @@ impl EventHandler for FrameCapture {
                 let Ok(speakers) = self.speakers.lock() else {
                     return None;
                 };
-                let Ok(session) = self.sessions.lock() else {
+                let Ok(mut session) = self.sessions.lock() else {
                     return None;
                 };
+                // Quiet-room gating needs only the speaking packet metadata.
+                // Unknown speakers also count as activity; never examine
+                // their unconsented PCM.
+                if tick.speaking.keys().any(|ssrc|speakers.get(ssrc).is_none_or(|id|*id!=self.bot)){
+                    session.social.activity(self.route,Instant::now());
+                }
                 for (ssrc, data) in &tick.speaking {
                     let Some(&speaker) = speakers.get(ssrc) else {
                         continue;
@@ -321,6 +405,8 @@ impl VoiceRuntime {
             entries: BTreeMap::new(),
             stamp: 0,
             closing: false,
+            social:SocialState::default(),
+            room_cache:None,
         }));
         let ctrl = Arc::new(AsyncMutex::new(Control::default()));
         let endpoint = VoiceEndpoint {
@@ -461,8 +547,9 @@ impl VoiceRuntime {
         if !session.set_consent(route, requester, mode) {
             return "Consent could not be updated.";
         }
+        if mode==VoiceConsent::None {session.social.forget(requester);}
         match mode {
-            VoiceConsent::None => "Future transcription is off for you in this call.",
+            VoiceConsent::None => "Future transcription is off for you in this call. Session contact recognition forgotten.",
             VoiceConsent::LiveOnly => {
                 "Live transcription is on for you. Future transcripts will not be archived."
             }
@@ -519,7 +606,7 @@ impl VoiceRuntime {
         // Notify the room before joining. If an announcement cannot be posted,
         // refuse to start a potentially surprising capture session.
         if room.send_message(&ctx.http, CreateMessage::new().content(
-            "Soulbot is joining. By default it does not transcribe anyone. Use /voice-consent to opt in to live transcription, optionally allow a local transcript archive, or turn transcription back off. Preferences expire when you leave or when the call changes.",
+            "Soulbot is joining. By default it does not transcribe anyone. Use /voice-consent to opt in to live transcription, optionally allow a local transcript archive, or turn transcription back off. Preferences expire when you leave or when the call changes. In a small quiet room, after everyone opts in, Soulbot may briefly introduce itself or greet a consenting acquaintance. It keeps a session-only contact marker, not private memories; choose off to forget it.",
         )).await.is_err() || self.permitted_route(ctx, guild, bot) != Some(channel) {
             return false;
         }
@@ -566,6 +653,8 @@ impl VoiceRuntime {
         let activated = self.sessions.lock().is_ok_and(|mut session| {
             if session.closing { return false; }
             session.route = Some(route);
+            session.room_cache=Some((Arc::clone(&ctx.cache),bot));
+            session.refresh_social(Instant::now());
             true
         });
         drop(call);
@@ -698,6 +787,8 @@ mod tests {
             entries: BTreeMap::new(),
             stamp: 0,
             closing: false,
+            social:SocialState::default(),
+            room_cache:None,
         }));
         let record = |consent, sessions: &Arc<Mutex<Session>>| {
             let mut session = sessions.lock().unwrap();
@@ -751,6 +842,8 @@ pub(crate) fn test_frame() -> (Arc<VoiceFrame>, impl Fn()) {
         entries: BTreeMap::new(),
         stamp: 0,
         closing: false,
+        social:SocialState::default(),
+        room_cache:None,
     };
     assert!(state.set_consent(route, speaker, VoiceConsent::LiveOnly));
     let stamp = state.stamp;

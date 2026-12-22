@@ -13,3 +13,6 @@ pub mod memory;
 
 #[cfg(feature = "gateway")]
 pub mod invite;
+
+#[cfg(feature = "voice")]
+mod social;

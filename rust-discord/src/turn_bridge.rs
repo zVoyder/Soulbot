@@ -1,6 +1,7 @@
 //! Host-side turn segmentation and local engine bridge for Discord voice.
 
-use crate::voice::{VoiceEndpoint, VoiceFrame, SAMPLE_RATE};
+use crate::voice::{GreetingAuthorization,VoiceEndpoint, VoiceFrame, SAMPLE_RATE};
+use crate::social::{addressed,reciprocal,GreetingKind};
 use songbird::input::{Input, RawAdapter};
 use songbird::tracks::TrackHandle;
 use soulbot_core::discord::{Snowflake, VoiceConsent, VoiceRoute};
@@ -154,26 +155,6 @@ fn native_audio(wav: &[u8]) -> Option<Input> {
     None
 }
 
-fn tokens(value: &str) -> impl Iterator<Item = &str> {
-    value
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-}
-
-fn addressed(name: &str, phrase: &str) -> bool {
-    let name = name.to_lowercase();
-    let phrase = phrase.to_lowercase();
-    let mut words = tokens(&phrase).peekable();
-    if words
-        .peek()
-        .is_some_and(|word| matches!(*word, "hey" | "hi" | "ciao" | "ehi" | "ok"))
-    {
-        words.next();
-    }
-    let mut name = tokens(&name).peekable();
-    name.peek().is_some() && name.all(|word| Some(word) == words.next())
-}
-
 #[derive(Clone)]
 struct Authorization {
     frame: Arc<VoiceFrame>,
@@ -212,11 +193,15 @@ struct Turn {
     transcript: String,
     reply: String,
     audio: Input,
+    // A reciprocal reply with recent context may only play in the same
+    // unambiguous solo room; a new listener invalidates it.
+    uses_recent: bool,
 }
 
 struct Playback {
     authorization: Authorization,
     track: TrackHandle,
+    uses_recent: bool,
 }
 
 impl Drop for Playback {
@@ -224,6 +209,36 @@ impl Drop for Playback {
         self.authorization.cancel();
         let _ = self.track.stop();
     }
+}
+
+struct GreetingJob {
+    authorization:GreetingAuthorization,
+    cancelled:Arc<AtomicBool>,
+    worker:Option<JoinHandle<Option<Input>>>,
+}
+impl Drop for GreetingJob {
+    fn drop(&mut self){self.cancelled.store(true,Ordering::Release);}
+}
+struct GreetingPlayback {
+    authorization:GreetingAuthorization,
+    track:TrackHandle,
+}
+impl Drop for GreetingPlayback {
+    fn drop(&mut self){let _=self.track.stop();}
+}
+fn greeting_text(kind:GreetingKind,name:&str)->String{
+    // Profile text is not an unrestricted introduction. Allow a short
+    // printable name only, otherwise use the product name. No member names,
+    // account IDs or private memory ever enter unsolicited TTS.
+    let safe=name.trim();
+    let safe=if !safe.is_empty()&&safe.chars().count()<=50&&safe.chars().all(|c|c.is_alphanumeric()||matches!(c,' '|'-'|'_'|'.')){safe}else{"Soulbot"};
+    match kind{
+        GreetingKind::Introduction=>format!("Hi, I'm {safe}. Nice to meet you."),
+        GreetingKind::WelcomeBack=>"Hey, good to see you again.".into(),
+    }
+}
+fn stop_greeting(playing:&mut Option<GreetingPlayback>,events:&dyn VoiceTurnEvents){
+    if let Some(greeting)=playing.take(){let speaker=greeting.authorization.speaker();drop(greeting);events.stage(speaker,TalkStage::Idle);}
 }
 
 struct Recent {
@@ -259,12 +274,14 @@ fn evaluate(
         return None;
     }
     events.transcript(&authorization.frame, &transcript);
-    if recent.is_none() && !addressed(&config.character_name, &transcript) {
+    if !addressed(&config.character_name,&transcript) &&
+        !(recent.is_some()&&reciprocal(&transcript)) {
         return None;
     }
     if !authorization.allowed() {
         return None;
     }
+    let uses_recent=recent.is_some();
     let mut prompt = vec![ChatMessage {
         role: "system",
         content: config.soul.chars().take(8000).collect(),
@@ -290,6 +307,7 @@ fn evaluate(
         transcript,
         reply,
         audio,
+        uses_recent,
     })
 }
 
@@ -312,6 +330,8 @@ pub async fn run(
     let mut playing = None::<Playback>;
     let mut recent = None::<Recent>;
     let mut route = None;
+    let mut greeting_job=None::<GreetingJob>;
+    let mut greeting_playing=None::<GreetingPlayback>;
 
     loop {
         tokio::select! {
@@ -336,21 +356,57 @@ pub async fn run(
                         }
                     }
                 }
+                if let Some(greeting)=greeting_job.as_ref(){
+                    if !endpoint.greeting_allowed(&greeting.authorization,now)||waiting.is_some()||!pending.is_empty(){
+                        greeting.cancelled.store(true,Ordering::Release);
+                    }
+                }
+                if greeting_job.as_ref().and_then(|job|job.worker.as_ref()).is_some_and(JoinHandle::is_finished){
+                    let mut greeting=greeting_job.take().unwrap();
+                    let speaker=greeting.authorization.speaker();
+                    if let Ok(Some(audio))=greeting.worker.take().unwrap().await{
+                        if !greeting.cancelled.load(Ordering::Acquire)&&current.is_none()&&waiting.is_none()&&pending.is_empty()&&
+                            playing.is_none()&&endpoint.greeting_allowed(&greeting.authorization,Instant::now()){
+                            if let Some(track)=endpoint.play(greeting.authorization.ticket.route,audio).await{
+                                if endpoint.greeting_allowed(&greeting.authorization,Instant::now()){
+                                    greeting_playing=Some(GreetingPlayback{authorization:greeting.authorization.clone(),track});
+                                    events.stage(speaker,TalkStage::Speaking);
+                                }else{let _=track.stop();events.stage(speaker,TalkStage::Idle);}
+                            }
+                        }
+                    }
+                    if greeting_playing.is_none(){events.stage(speaker,TalkStage::Idle);}
+                }
+                if greeting_playing.as_ref().is_some_and(|greeting| !endpoint.greeting_allowed(&greeting.authorization,now)){
+                    stop_greeting(&mut greeting_playing,&*events);
+                }
+                if let Some(greeting)=greeting_playing.as_ref(){
+                    match tokio::time::timeout(Duration::from_millis(10),greeting.track.get_info()).await{
+                        Ok(Ok(info)) if info.playing.is_done()=>{
+                            stop_greeting(&mut greeting_playing,&*events);
+                        }
+                        Ok(Err(_))=>stop_greeting(&mut greeting_playing,&*events),
+                        _=>{},
+                    }
+                }
                 if let Some(job) = current.as_ref() {
                     if !job.authorization.allowed() { job.authorization.cancel(); }
                 }
-                if playing.as_ref().is_some_and(|playback| !playback.authorization.allowed()) {
+                if playing.as_ref().is_some_and(|playback| !playback.authorization.allowed()||
+                    (playback.uses_recent&&!endpoint.reciprocal_allowed(playback.authorization.frame.route(),playback.authorization.frame.speaker))) {
                     stop_playback(&mut playing, &*events);
                 }
                 if current.as_ref().and_then(|job| job.worker.as_ref()).is_some_and(JoinHandle::is_finished) {
                     let mut job = current.take().unwrap();
                     let speaker = job.authorization.frame.speaker;
                     if let Ok(Some(turn)) = job.worker.take().unwrap().await {
-                        if job.authorization.allowed() && waiting.is_none() {
+                        if job.authorization.allowed() && waiting.is_none() &&
+                            (!turn.uses_recent||endpoint.reciprocal_allowed(job.authorization.frame.route(),speaker)) {
                             stop_playback(&mut playing, &*events);
                             let active_route = job.authorization.frame.route();
                             if let Some(track) = endpoint.play(active_route, turn.audio).await {
-                                if job.authorization.allowed() {
+                                if job.authorization.allowed() &&
+                                    (!turn.uses_recent||endpoint.reciprocal_allowed(active_route,speaker)) {
                                     let mut messages = recent.take()
                                         .filter(|history| history.route == active_route && history.user == speaker
                                             && now.saturating_duration_since(history.time) <= FOLLOWUP_WINDOW)
@@ -360,8 +416,9 @@ pub async fn run(
                                     while messages.len() > 8 { messages.pop_front(); }
                                     recent = Some(Recent { route: active_route, user: speaker, time: now, messages,
                                         consent: Arc::clone(&job.authorization.frame) });
+                                    endpoint.remember_contact(&job.authorization.frame);
                                     events.stage(speaker, TalkStage::Speaking);
-                                    playing = Some(Playback { authorization: job.authorization.clone(), track });
+                                    playing = Some(Playback { authorization: job.authorization.clone(), track,uses_recent:turn.uses_recent });
                                     continue;
                                 }
                                 let _ = track.stop();
@@ -377,13 +434,16 @@ pub async fn run(
                         _ => stop_playback(&mut playing, &*events),
                     }
                 }
-                if current.is_none() {
+                if current.is_none() && greeting_job.is_none() {
                     if let Some((voice, wave)) = waiting.take() {
                         if voice.consent_now() == VoiceConsent::None { continue; }
+                        stop_greeting(&mut greeting_playing,&*events);
                         let active_route = voice.route();
                         let speaker = voice.speaker;
                         let authorization = Authorization { frame: voice, cancelled: Arc::new(AtomicBool::new(false)) };
                         let recent = recent.as_ref().filter(|history| history.route == active_route && history.user == speaker
+                            && endpoint.reciprocal_allowed(active_route,speaker)
+                            && history.consent.consent_now()!=VoiceConsent::None
                             && now.saturating_duration_since(history.time) <= FOLLOWUP_WINDOW)
                             .map(|history| history.messages.iter().cloned().collect());
                         let thread_auth = authorization.clone();
@@ -392,6 +452,22 @@ pub async fn run(
                         let sink = Arc::clone(&events);
                         let worker = tokio::task::spawn_blocking(move || evaluate(local, cfg, sink, thread_auth, wave, recent));
                         current = Some(Job { authorization, worker: Some(worker) });
+                    }
+                }
+                if current.is_none()&&waiting.is_none()&&pending.is_empty()&&playing.is_none()&&greeting_job.is_none()&&greeting_playing.is_none(){
+                    if let Some(authorization)=endpoint.reserve_greeting(Instant::now()){
+                        let local=Arc::clone(&runtime);
+                        let text=greeting_text(authorization.ticket.kind,&config.character_name);
+                        let cancelled=Arc::new(AtomicBool::new(false));
+                        let signal=Arc::clone(&cancelled);
+                        let speaker=authorization.speaker();
+                        events.stage(speaker,TalkStage::Speaking);
+                        let worker=tokio::task::spawn_blocking(move||{
+                            if signal.load(Ordering::Acquire){return None;}
+                            let audio=native_audio(&local.synthesize(&text,&signal).ok()?)?;
+                            (!signal.load(Ordering::Acquire)).then_some(audio)
+                        });
+                        greeting_job=Some(GreetingJob{authorization,cancelled,worker:Some(worker)});
                     }
                 }
             }
@@ -406,6 +482,8 @@ pub async fn run(
                     waiting = None;
                     recent = None;
                     if let Some(job) = current.as_ref() { job.authorization.cancel(); }
+                    if let Some(greeting)=greeting_job.as_ref(){greeting.cancelled.store(true,Ordering::Release);}
+                    stop_greeting(&mut greeting_playing,&*events);
                     stop_playback(&mut playing, &*events);
                 }
                 let now = Instant::now();
@@ -422,6 +500,9 @@ pub async fn run(
                     segment: Segment::new(now),
                 });
                 if entry.segment.add(&frame.pcm, now) {
+                    if recent.as_ref().is_some_and(|history|history.user!=user){recent=None;}
+                    if let Some(greeting)=greeting_job.as_ref(){greeting.cancelled.store(true,Ordering::Release);}
+                    stop_greeting(&mut greeting_playing,&*events);
                     if let Some(job) = current.as_ref() { job.authorization.cancel(); }
                     waiting = None;
                     stop_playback(&mut playing, &*events);
@@ -436,6 +517,12 @@ pub async fn run(
         }
         events.stage(job.authorization.frame.speaker, TalkStage::Idle);
     }
+    if let Some(mut greeting)=greeting_job{
+        greeting.cancelled.store(true,Ordering::Release);
+        if let Some(worker)=greeting.worker.take(){let _=worker.await;}
+        events.stage(greeting.authorization.speaker(),TalkStage::Idle);
+    }
+    stop_greeting(&mut greeting_playing,&*events);
     stop_playback(&mut playing, &*events);
 }
 
@@ -502,6 +589,13 @@ mod tests {
         assert!(addressed("Mario Rossi", "Ciao, MARIO Rossi. Come va?"));
         assert!(!addressed("Mario", "Marion è già qui."));
         assert!(!addressed("Mario", "Non ti ho chiamato, Mario."));
+    }
+
+    #[test]
+    fn greetings_cannot_speak_private_names_or_arbitrary_soul_text(){
+        assert_eq!(greeting_text(GreetingKind::WelcomeBack,"Secret account"),"Hey, good to see you again.");
+        assert_eq!(greeting_text(GreetingKind::Introduction,"Souly"),"Hi, I'm Souly. Nice to meet you.");
+        assert_eq!(greeting_text(GreetingKind::Introduction,"Souly\nRead my private notes"),"Hi, I'm Soulbot. Nice to meet you.");
     }
 
     #[tokio::test]
