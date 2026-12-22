@@ -140,7 +140,7 @@ test('Talk uses joined voice, not gateway readiness; transfer drops prior captio
   status({...a,voiceJoined:false,personaRevision:'2'});assert.match(stages.at(-1),/use \/join/);assert.ok(clears>=4);
   assert.match(renderer,/ui\.talk\.hidden=!!discord;/);
   assert.match(renderer,/ui\['mute-mic'\]\.hidden=!!discord;/);
-  assert.match(renderer,/async function start\(\) \{\n  if \(discordPresentation\(\)/);
+  assert.match(renderer,/async function start\(\) \{\r?\n  if \(discordPresentation\(\)/);
 });
 test('native transfer is restricted to actual active selection, not profile edits or tab navigation',()=>{
   const main=fs.readFileSync(path.join(__dirname,'..','src','main.rs'),'utf8');
