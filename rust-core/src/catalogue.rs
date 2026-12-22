@@ -601,6 +601,22 @@ mod tests{
         assert!(catalogue().package(ID).unwrap().extra["futureMetadata"].as_bool().unwrap());
     }
     #[test]
+    fn optional_piper_voices_stay_download_only_and_language_specific(){
+        let c=ModelCatalogue::bundled().unwrap();
+        let root=Fixture::new();
+        let voices:Vec<_>=c.packages().iter().filter(|p| p.engine=="Piper").collect();
+        assert!(voices.len()>=17);
+        for p in voices {
+            assert!(p.languages.len()==1);
+            assert!(p.files.iter().any(|f| f.path.ends_with("/MODEL_CARD")));
+            assert_eq!(c.status(root.path(),&p.id).unwrap(),InstallStatus::NotInstalled);
+        }
+        let serena=c.package("piper-it-serena-medium").unwrap();
+        assert_eq!(serena.languages,vec!["it-IT".to_string()]);
+        assert!(serena.total_bytes()<70_000_000);
+        assert!(root.empty());
+    }
+    #[test]
     fn install_is_atomic_and_verified_resolve_detects_same_size_tampering(){
         let c=catalogue();let root=Fixture::new();let running=AtomicBool::new(false);
         assert_eq!(c.status(root.path(),ID).unwrap(),InstallStatus::NotInstalled);
