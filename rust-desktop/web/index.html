@@ -52,26 +52,17 @@
       <p id="sidebar-characters-empty" class="detail">Loading characters…</p>
       <p id="sidebar-character-feedback" class="feedback" role="status"></p>
     </aside>
-    <footer class="sidebar-footer" aria-label="Local profile">
-      <button id="local-profile" class="local-profile" type="button" aria-label="Edit local profile" title="Edit local profile">
+    <footer class="sidebar-footer" aria-label="Windows account">
+      <div id="local-profile" class="local-profile" aria-label="Windows account" title="Windows account">
         <span id="local-profile-avatar" class="local-profile-avatar" aria-hidden="true">LU</span>
-        <span class="local-profile-copy"><strong id="local-profile-name">Local user</strong><small>On this device</small></span>
-      </button>
+        <span class="local-profile-copy"><strong id="local-profile-name">Local user</strong><small>Windows account</small></span>
+      </div>
 
     </footer>
     </div>
 
     <section id="screen-settings" class="workspace-pane" aria-labelledby="workspace-settings-title" hidden>
       <div class="page-heading"><div><p class="eyebrow">YOUR PREFERENCES</p><h2 id="workspace-settings-title">Settings</h2></div></div>
-      <div class="card settings-card">
-        <h3>Profile</h3>
-        <form id="local-profile-form" class="character-form">
-          <label for="local-display-name">Your display name<input type="text" id="local-display-name" maxlength="80" placeholder="Local user" autocomplete="off"></label>
-          <p class="device-note">Stored only on this device. It does not change Discord or any character's remembered aliases.</p>
-          <button type="submit" class="button button-primary">Save profile</button>
-          <p id="local-profile-feedback" class="feedback" role="status"></p>
-        </form>
-      </div>
       <div class="card settings-card">
         <h3>Audio</h3>
         <p class="detail">Choose your microphone and playback device. Audio starts only when you choose Talk.</p>

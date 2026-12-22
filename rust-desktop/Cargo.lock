@@ -5197,6 +5197,8 @@ name = "soulbot-desktop"
 version = "0.1.2"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
+ "image",
  "reqwest 0.13.5",
  "serde",
  "soulbot-core",
@@ -5205,6 +5207,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-updater",
  "tokio",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "zeroize",
 ]

@@ -8,6 +8,7 @@
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
+    "allow-local-identity",
     "allow-capture-begin",
     "allow-capture-cancel-pending",
     "allow-capture-end",

@@ -8,6 +8,7 @@ use bundled_engines::EnginePaths;
 mod library;
 mod qwen_speech;
 mod desktop_memory;
+mod windows_identity;
 #[cfg(feature = "discord")]
 mod discord_service;
 
@@ -723,6 +724,12 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+async fn local_identity(window:WebviewWindow)->Result<windows_identity::WindowsIdentity,String>{
+    require_main(&window)?;
+    tauri::async_runtime::spawn_blocking(windows_identity::current_identity)
+        .await.map_err(|_|"Windows account information is unavailable.".to_owned())
+}
 #[tauri::command]
 async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String,speech_language:Option<String>) -> Result<u64, String> {
     require_main(&window)?;
@@ -1599,7 +1606,7 @@ async fn update_from_native(app: AppHandle) {
 fn main() {
     let builder = tauri::Builder::default();
     let app = builder.invoke_handler(tauri::generate_handler![
-            capture_begin,
+            local_identity, capture_begin,
             capture_cancel_pending,
             capture_end,
             talk_interrupt, talk_output_finished,

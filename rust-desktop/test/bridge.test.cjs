@@ -15,7 +15,7 @@ class Element extends EventTarget {
   append(...n){this.children.push(...n)}
 }
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
-function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null) {
+function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null, identity=null) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
   let processor, elapsed=0, animationFrame=0, width=1000, timerSeq=0;
   const timers=new Map();
@@ -58,7 +58,7 @@ function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLangu
     AudioContext:Context,
     matchMedia:query=>({matches:query.includes('prefers-reduced-motion')?false:width<=Number(query.match(/(\d+)px/)[1])}),
     __TAURI__:{
-      core:{invoke:(name,body)=>{commands.push([name,body]);return invoke(name,body);}},
+      core:{invoke:(name,body)=>{if(name==="local_identity"){calls.identity=(calls.identity||0)+1;return Promise.resolve(identity);}commands.push([name,body]);return invoke(name,body);}},
       event:{listen:async(name,cb)=>{events.set(name,cb);return ()=>events.delete(name);}},
     },
   });
@@ -415,20 +415,23 @@ test('muting cancels preview and stale data never becomes a final transcript',as
   assert.equal(shell.calls.track.enabled,false);
 });
 
-test('local profile and settings use editable local preference, never native credentials or mic',()=>{
-  const shell=preview(async()=>undefined),el=shell.elements;
-  assert.equal(el.get('local-profile-name').textContent,'Local user');
-  assert.equal(el.get('local-profile-avatar').textContent,'LU');
-  el.get('local-profile').dispatchEvent(new Event('click'));
-  assert.equal(el.get('local-display-name').value,'');
-  el.get('local-display-name').value='Denis Faraci';
-  el.get('local-profile-form').dispatchEvent(new Event('submit',{cancelable:true}));
-  assert.equal(el.get('local-profile-name').textContent,'Denis Faraci');
-  assert.equal(el.get('local-profile-avatar').textContent,'DF');
-  assert.equal(shell.stored.get('soulbot:owner-display-name'),'Denis Faraci');
+test('Windows identity is displayed read-only without saving or starting capture',async()=>{
+  const shell=preview(async()=>undefined,null,false,null,{displayName:'Fixture Account',avatarDataUrl:null}),el=shell.elements;
+  await ticks();
+  assert.equal(el.get('local-profile-name').textContent,'Fixture Account');
+  assert.equal(el.get('local-profile-avatar').textContent,'FA');
+  assert.equal(shell.calls.identity,1);
+  assert.equal(shell.stored.has('soulbot:owner-display-name'),false);
   assert.equal(shell.commands.length,0);
   assert.equal(shell.calls.mic,0);
-  assert.equal(shell.calls.mic,0);
+});
+test('account photo only accepts bounded embedded PNG; invalid URI falls back to initials',async()=>{
+  const good=preview(async()=>undefined,null,false,null,{displayName:'Fixture Account',avatarDataUrl:'data:image/png;base64,AAAA'});await ticks();
+  assert.equal(good.elements.get('local-profile-avatar').children[0].src,'data:image/png;base64,AAAA');
+  const bad=preview(async()=>undefined,null,false,null,{displayName:'Fixture Account',avatarDataUrl:'https://example.test/avatar.png'});await ticks();
+  assert.equal(bad.elements.get('local-profile-avatar').children.length,0);
+  assert.equal(bad.elements.get('local-profile-avatar').textContent,'FA');
+  assert.equal(bad.calls.mic,0);
 });
 
 function pcmPacket(seconds, sample=100, rate=24000) {

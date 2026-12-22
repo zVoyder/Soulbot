@@ -12,6 +12,7 @@
     return () => { disposed = true; if (detach) detach(); };
   }
   window.soulbot = Object.freeze({
+    localIdentity(){return app.core.invoke("local_identity");},
     async armCapture(speechLanguage=null) {
       const current = ++version;
       const nonce = 'capture-' + current;

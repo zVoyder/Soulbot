@@ -6,7 +6,7 @@ const ui = Object.fromEntries([
   'status-message','speech-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
-  'local-profile','local-profile-avatar','local-profile-name','local-profile-form','local-display-name','local-profile-feedback',
+  'local-profile','local-profile-avatar','local-profile-name',
 ].map(id => [id, $(id)]));
 const api = window.soulbot;
 const media = navigator.mediaDevices;
@@ -315,39 +315,29 @@ ui['sidebar-toggle'].addEventListener('click',()=>{
 window.addEventListener('resize',syncSidebar);
 syncSidebar();
 
-// The host's global display name is a workspace preference, not a guessed
-// OS username and not a character-scoped remembered alias.
-const ownerNameKey='soulbot:owner-display-name';
-let ownerName='';
-try{ownerName=(localStorage.getItem(ownerNameKey)||'').trim().slice(0,80);}catch{}
-function renderOwner(){
-  const text=ownerName||'Local user';
+// Host-local Windows account display only. Do not copy identity into memory,
+ // persist its image, or use it for Discord names.
+function renderOwner(identity){
+  const supplied=typeof identity?.displayName==='string'?identity.displayName.trim():'';
+  const text=supplied.length>0&&supplied.length<=120&&!/[\u0000-\u001f\u007f]/u.test(supplied)?supplied:'Local user';
   ui['local-profile-name'].textContent=text;
   const initials=text.split(/\s+/).filter(Boolean).slice(0,2).map(word=>Array.from(word)[0]).join('').toUpperCase();
-  ui['local-profile-avatar'].textContent=initials||'LU';
-  ui['local-profile'].setAttribute('aria-label','Edit local profile: '+text);
-  ui['local-profile'].title='Edit local profile: '+text;
+  const target=ui['local-profile-avatar'];
+  target.textContent=initials||'LU';
+  const avatar=identity?.avatarDataUrl;
+  if(typeof avatar==='string'&&avatar.length<=350000&&/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(avatar)){
+    const image=document.createElement('img');image.alt='';image.src=avatar;
+    image.addEventListener('error',()=>{target.replaceChildren();target.textContent=initials||'LU';},{once:true});
+    target.replaceChildren(image);
+  }
+  ui['local-profile'].setAttribute('aria-label','Windows account: '+text);
+  ui['local-profile'].title=text;
 }
-function refreshLocalProfile(){
-  ui['local-display-name'].value=ownerName;
-  ui['local-profile-feedback'].textContent='';
-}
-ui['local-profile'].addEventListener('click',()=>{
-  window.dispatchEvent(new Event('soulbot:open-settings'));
-});
 window.addEventListener('soulbot:workspace-page',event=>{
-  if(event.detail?.screen==='settings')refreshLocalProfile();
-  else stopMicTest();
+  if(event.detail?.screen!=='settings')stopMicTest();
 });
-ui['local-profile-form'].addEventListener('submit',event=>{
-  event.preventDefault();
-  const value=ui['local-display-name'].value.trim();
-  if(value.length>80||/[\u0000-\u001f\u007f]/u.test(value)){ui['local-profile-feedback'].textContent='Use a display name up to 80 characters.';return;}
-  try{localStorage.setItem(ownerNameKey,value);}catch{ui['local-profile-feedback'].textContent='Could not save the profile on this device.';return;}
-  ownerName=value;renderOwner();ui['local-profile-feedback'].textContent='Profile saved on this device.';
-});
-renderOwner();
-refreshLocalProfile();
+renderOwner(null);
+if(typeof api?.localIdentity==='function')void Promise.resolve(api.localIdentity()).then(renderOwner).catch(()=>undefined);
 
 function setDeviceChoices(target, devices, kind, fallbackName) {
   const available = devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== 'default');

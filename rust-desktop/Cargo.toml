@@ -25,6 +25,9 @@ zeroize = { version = "1", optional = true }
 async-trait = { version = "0.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = ["Foundation", "System", "Storage_Streams", "Win32_System_WinRT"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_UI_Shell"], optional = true }
 reqwest = { version = "0.13", default-features = false, optional = true }
 tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["native-tls"], optional = true }
