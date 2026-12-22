@@ -2,7 +2,8 @@
   "bundle": {
     "resources": {
       "provisioned/engines/": "engines/",
-      "provisioned/qwen/": "qwen/"
+      "provisioned/qwen/": "qwen/",
+      "provisioned/notices/": "notices/"
     }
   }
 }
