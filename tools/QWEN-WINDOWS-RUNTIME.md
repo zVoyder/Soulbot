@@ -137,3 +137,7 @@ remain outside the installer; preset voices share the same model data.
   private save/delete, and explicit synthetic preview. Clone protocol
   fixture tests are not a real Base/Windows smoke. The Base choice is
   independently gated on release test evidence; no claimed native clone.
+
+### Slim ASR rebuild input
+
+The exact 94-wheel candidate omits the unused `av` and `qwen-omni-utils` dependencies, and has been imported and smoke-tested in an independent Linux environment. The build-input file `tools/locks/windows-cp313-asr-slim-wheel-candidates.json` has SHA-256 `5dc7dc79de6704b1bed326ac2b6eaf22c0a9aac92374b956ae282b0e9c379abc`; this is not a trusted runtime inventory. Rebuild with the official CPython 3.13.14 x64 embed ZIP (size 10,964,839 bytes, SHA-256 `90b4e5b9898b72d744650524bff92377c367f44bd5fbd09e3148656c080ad907`) and `tools/vendor/sox-1.5.0-py3-none-any.whl`. An existing Python 3.12+ with pip is sufficient as the build tool; the generated runtime uses the embedded CPython 3.13, not the system Python. Use `--runtime-only` to avoid an extra archive. Native Windows import/inference and redistribution notices must pass before setting runtime manifest pins.
