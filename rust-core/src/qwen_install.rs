@@ -75,7 +75,7 @@ fn relative(v:&str)->bool{
     let parts=v.split('/').collect::<Vec<_>>();
     parts.len()<=16 && parts.iter().all(|part|{
         if part.is_empty()||part.starts_with('.')||part.ends_with('.')||part.len()>128
-            ||!part.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.".contains(&b)){return false}
+            ||!part.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_.+".contains(&b)){return false}
         let stem=part.split('.').next().unwrap_or("").to_ascii_uppercase();
         !matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"COM1"|"COM2"|"COM3"|"COM4"|"COM5"|"COM6"|"COM7"|"COM8"|"COM9"|
             "LPT1"|"LPT2"|"LPT3"|"LPT4"|"LPT5"|"LPT6"|"LPT7"|"LPT8"|"LPT9")
@@ -247,6 +247,16 @@ mod tests {
             "repository":s.model(),"revision":rev,
             "files":[asset("config.json",b"{}"),asset("model.safetensors",b"fixture-weight")]}]});
         (dir,s,pin,models.to_string())
+    }
+    #[test]
+    fn windows_runtime_paths_allow_wheel_plus_without_unsafe_components(){
+        for good in ["torch-2.11.0+cpu.dist-info/METADATA", "torch/include/c10/util/C++17.h"] {
+            assert!(relative(good), "{good}");
+        }
+        for bad in ["../x", "x/CON+suffix/../y", "NUL.+x", "C:/x", "x/y:ads",
+            "x\\y", "x/\0y", "x./y", "/x", "x//y"] {
+            assert!(!relative(bad), "{bad:?}");
+        }
     }
     #[test]
     fn missing_trust_pin_does_not_accept_local_self_signed_lock(){

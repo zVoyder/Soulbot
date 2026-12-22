@@ -45,6 +45,13 @@ class StageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 stage.check_lock(lock, "qwen-asr", "cpu")
 
+    def test_wheel_plus_paths_and_windows_restrictions(self):
+        for good in ("torch-2.11.0+cpu.dist-info/METADATA", "torch/include/c10/util/C++17.h"):
+            self.assertTrue(stage.safe_relative(good), good)
+        for bad in ("../x", "x/CON+suffix/../y", "NUL.+x", "C:/x", "x/y:ads",
+                    "x\\y", "x/\0y", "x./y", "/x", "x//y"):
+            self.assertFalse(stage.safe_relative(bad), repr(bad))
+
     def test_traversal_device_and_duplicate_zip_entries_are_rejected(self):
         for unsafe in ("../outside.exe", "folder/../outside.exe", "folder//outside.exe", "NUL.exe", "python.EXE"):
             with tempfile.TemporaryDirectory() as tmp:

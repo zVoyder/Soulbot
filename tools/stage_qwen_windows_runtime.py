@@ -34,7 +34,7 @@ def safe_relative(name):
         and all(
             1 <= len(part) <= 128
             and not part.startswith(".") and not part.endswith(".")
-            and re.fullmatch(r"[A-Za-z0-9._-]+", part)
+            and re.fullmatch(r"[A-Za-z0-9._+-]+", part)
             and part.split(".")[0].casefold() not in WINDOWS_NAMES
             for part in parts
         )
