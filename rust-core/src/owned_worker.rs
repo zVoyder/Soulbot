@@ -146,19 +146,45 @@ mod windows {
         #[test]
         fn closing_job_terminates_only_the_owned_worker() {
             let job = Job::new().expect("Windows Job Object");
+            use std::{io::{BufRead,BufReader}, process::Stdio,time::{Duration,Instant}};
+            #[link(name="kernel32")]
+            extern "system"{fn IsProcessInJob(process:Handle,job:Handle,result:*mut i32)->i32;}
             let mut worker = job.spawn(
                 Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "owned_worker::windows::tests::wait_in_worker"])
-                    .env("SOULBOT_TEST_WAIT_IN_WORKER", "1")
+                    .args(["--exact", "owned_worker::windows::tests::wait_in_worker", "--nocapture"])
+                    .env("SOULBOT_TEST_WAIT_IN_WORKER", "1").stdout(Stdio::piped())
             ).expect("assign test child");
+            let mut member=0;
+            assert_ne!(unsafe{IsProcessInJob(worker.as_raw_handle(),job.0.as_raw_handle(),&mut member)},0);
+            assert_ne!(member,0,"worker is in the scoped job");
+            let pipe=worker.stdout.take().unwrap();
+            let (send,recv)=std::sync::mpsc::channel();
+            let reader=std::thread::spawn(move||{
+                for line in BufReader::new(pipe).lines().map_while(Result::ok){
+                    if line.contains("SOULBOT_TEST_WORKER_READY"){let _=send.send(());break;}
+                }
+            });
+            recv.recv_timeout(Duration::from_secs(5)).expect("child actually reached long-running test");
             assert!(worker.try_wait().unwrap().is_none());
-            drop(job);
-            assert!(!worker.wait().unwrap().success());
+            let start=Instant::now();drop(job);
+            let status=loop{
+                if let Some(status)=worker.try_wait().unwrap(){break status;}
+                if start.elapsed()>Duration::from_secs(5){let _=worker.kill();let _=worker.wait();panic!("scoped Job close did not terminate active worker");}
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // Windows can return exit code zero when closing a kill-on-close
+            // job. The synchronized long-running child ending promptly is the
+            // invariant, not its platform-specific termination status.
+            println!("job membership confirmed; elapsed={:?}, status={status}",start.elapsed());
+            let _=reader.join();
         }
 
         #[test]
         fn wait_in_worker() {
             if std::env::var_os("SOULBOT_TEST_WAIT_IN_WORKER").is_some() {
+                use std::io::Write;
+                println!("SOULBOT_TEST_WORKER_READY");
+                std::io::stdout().flush().unwrap();
                 std::thread::sleep(std::time::Duration::from_secs(30));
             }
         }
