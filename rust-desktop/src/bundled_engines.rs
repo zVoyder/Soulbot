@@ -20,6 +20,7 @@ pub struct EnginePaths {
     pub native_tts:Option<PathBuf>,
     pub native_tts_accelerated:Option<PathBuf>,
     pub piper: PathBuf,
+    pub linnet: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -83,7 +84,8 @@ impl EnginePaths {
         // Keep native CPU and Vulkan dependencies isolated: an absent Vulkan
         // loader must not make the CPU-only DLL tree unloadable.
         let native_tts_accelerated=engine(&engines,"qwentts-vulkan","soulbot-qwentts-sidecar.exe","Native Qwen speech Vulkan").ok();
-        Ok(Self { whisper, llama, llama_accelerated, native_tts,native_tts_accelerated,piper })
+        let linnet=standalone_engine(&engines,"linnet","soulbot-linnet.exe","Linnet speech").ok();
+        Ok(Self { whisper, llama, llama_accelerated, native_tts,native_tts_accelerated,piper,linnet })
     }
 }
 
@@ -171,6 +173,16 @@ fn engine(
     Ok(canonical)
 }
 
+fn standalone_engine(root:&Path,subdir:&str,executable:&str,label:&'static str)->Result<PathBuf,LayoutError>{
+    let dir=root.join(subdir);directory(&dir,label)?;
+    let path=dir.join(executable);image(&path,label,false)?;
+    file(&dir.join("LICENSE"),label)?;file(&dir.join("NOTICE"),label)?;
+    let mut items=0;let mut sibling_dll=false;
+    inspect_tree(&dir,label,0,&mut items,&mut sibling_dll)?;
+    let canonical=path.canonicalize().map_err(|_|LayoutError::Unsafe(label))?;
+    if !local_absolute(&canonical)||canonical!=path{return Err(LayoutError::Unsafe(label))}
+    Ok(canonical)
+}
 fn inspect_tree(
     dir: &Path, label: &'static str, depth: usize, seen: &mut usize, sibling_dll: &mut bool,
 ) -> Result<(), LayoutError> {
@@ -273,6 +285,16 @@ mod tests {
         f.put("engines/qwentts-vulkan/qwen.dll",b"broken");
         let fallback=EnginePaths::from_resources(&f.0).unwrap();
         assert!(fallback.native_tts.is_some());assert!(fallback.native_tts_accelerated.is_none());
+    }
+    #[test]
+    fn optional_linnet_standalone_requires_notices_and_valid_image(){
+        let f=Fixture::new();f.complete();
+        f.put("engines/linnet/soulbot-linnet.exe",&fixture_image(false));
+        assert!(EnginePaths::from_resources(&f.0).unwrap().linnet.is_none());
+        f.put("engines/linnet/LICENSE",b"license");f.put("engines/linnet/NOTICE",b"notice");
+        assert!(EnginePaths::from_resources(&f.0).unwrap().linnet.is_some());
+        f.put("engines/linnet/soulbot-linnet.exe",b"invalid");
+        assert!(EnginePaths::from_resources(&f.0).unwrap().linnet.is_none());
     }
     #[test]
     fn fails_closed_for_missing_fixed_executable_sibling_or_data() {

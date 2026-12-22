@@ -76,6 +76,19 @@
         "ggml-vulkan.dll"
       ],
       "stage": "Optional, independently qualified source build. Use Vulkan backend plus CPU, private process-local SDK on builder only; never bundle the graphics driver or SDK. Separate from CPU tree. Preserve audited MSVC/OpenMP redistributables and source notices, verify every staged SHA."
+    },
+    {
+      "id": "linnet",
+      "source": "https://github.com/VoxRT/LinnetTTS/tree/v0.3.0",
+      "sourceArchive": "https://codeload.github.com/VoxRT/LinnetTTS/tar.gz/refs/tags/v0.3.0",
+      "archiveSha256": "29ea2e453c2d0e06e8ca48db335f9d029258ad2e2143577241ab783457d2fe34",
+      "resourceExecutable": "engines/linnet/soulbot-linnet.exe",
+      "requiredSiblings": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "stage": "Optional independently qualified private stdio source build; stage only the exact tested executable and notices; no model weights.",
+      "license": "Apache-2.0"
     }
   ],
   "models": "No weights, voices, downloads, credentials or user data in this resource tree."

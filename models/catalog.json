@@ -728,6 +728,51 @@
           "sha256": "f2c1697b528901ba7e7178500d6d06da6fc93ba43129b2f40d13ff1c197d0884"
         }
       ]
+    },
+    {
+      "id": "linnet-en-35m",
+      "kind": "tts",
+      "engine": "Linnet",
+      "title": "Linnet 35M · English (streaming, 2 voices)",
+      "languages": [
+        "en"
+      ],
+      "source": "VoxRT/linnet-en-35m",
+      "revision": "220f0a5d0b414fdcf6b1eb7bf26e105a2cbd45ea",
+      "license": "Apache-2.0",
+      "routingPreset": "fast",
+      "files": [
+        {
+          "path": "linnet-en-35m.fp16.safetensors",
+          "bytes": 83075668,
+          "sha256": "c532bb167f7b676357dc06ef40270b933c1e45a02de9187b112afb717673f0e3"
+        },
+        {
+          "path": "tokenizer.model",
+          "bytes": 102075,
+          "sha256": "359994b0d226d0aa0b13d3a8401d6ad064ef2605b338ab7283bc64a67696850d"
+        },
+        {
+          "path": "voices/linnet-en-f1.npy",
+          "bytes": 14720,
+          "sha256": "fa3496447599a5a2f8075168c9795b8b8dc3f30490a35c0b4ad79c5aaf376145"
+        },
+        {
+          "path": "voices/linnet-en-m1.npy",
+          "bytes": 14720,
+          "sha256": "86e3ec59fb7de1cb13362638df5504b4c9d99670c3b0263c2f1642452a6e42d0"
+        },
+        {
+          "path": "LICENSE",
+          "bytes": 11358,
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "NOTICE",
+          "bytes": 574,
+          "sha256": "0bdb3ef3742a259c610da171c0912b428daa5840e449f8ad0919fdb05b2e55cf"
+        }
+      ]
     }
   ]
 }
