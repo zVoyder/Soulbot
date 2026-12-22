@@ -25,7 +25,7 @@ test('cloud panel requests read-only snapshot and opens fixed native dialogue wi
   shell.get('open-settings').dispatchEvent(new Event('click'));
   assert.equal(shell.navigation[0],'https://tauri.localhost/cloud-dialog/refresh');
   shell.listener.get('soulbot:cloud-state')({payload:{settings:shell.settings,providers:[{provider:'groq',name:'Groq',portal:'https://console.groq.com/keys',hasKey:false,status:'available to try',verifiedPlan:'Account plan not verified'}],lastRoute:'Local'}});
-  assert.equal(shell.get('cloud-mode').textContent,'Mode: Local · Free models only');
+  assert.equal(shell.get('cloud-mode').textContent,'Mode: Local Only · Free models only');
   const items=descendants(shell.get('cloud-provider-list'));
   assert.ok(items.some(e=>e.textContent==='Configure provider'));
   assert.ok(!items.some(e=>e.type==='password'));
@@ -34,7 +34,18 @@ test('cloud panel requests read-only snapshot and opens fixed native dialogue wi
 });
 test('cloud mode asks native dialog, never includes a configuration payload',()=>{
   const shell=fixture();
-  shell.get('cloud-mode-auto').dispatchEvent(new Event('click'));
+  shell.get('cloud-mode-select').value='automatic';shell.get('cloud-mode-select').dispatchEvent(new Event('change'));
   assert.equal(shell.navigation[0],'https://tauri.localhost/cloud-dialog/automatic');
   assert.ok(!shell.navigation[0].includes('?'));
+});
+
+test('AI mode and cloud budget update separately and only configured providers can be selected',()=>{
+  const shell=fixture();shell.settings.providers[0].enabled=true;
+  shell.listener.get('soulbot:cloud-state')({payload:{settings:{...shell.settings,cloudAutomatic:true,preferredProvider:'groq'},providers:[{provider:'groq',name:'Groq',hasKey:true}],lastRoute:'Groq'}});
+  assert.equal(shell.get('cloud-mode-select').value,'select/groq');
+  assert.ok(shell.get('cloud-mode-select').children.some(e=>e.value==='select/groq'));
+  shell.get('cloud-mode-select').value='local';shell.get('cloud-mode-select').dispatchEvent(new Event('change'));
+  assert.equal(shell.navigation.at(-1),'https://tauri.localhost/cloud-dialog/local');
+  shell.get('cloud-billing-select').checked=true;shell.get('cloud-billing-select').dispatchEvent(new Event('change'));
+  assert.equal(shell.navigation.at(-1),'https://tauri.localhost/cloud-dialog/free-only');
 });

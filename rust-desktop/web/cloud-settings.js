@@ -6,16 +6,18 @@
   const events=window.__TAURI__?.event;
   const panel=document.getElementById('cloud-settings');
   if(!events?.listen||!panel)return;
+  const modeSelect=document.getElementById('cloud-mode-select'),budget=document.getElementById('cloud-billing-select');
   const mode=document.getElementById('cloud-mode'),list=document.getElementById('cloud-provider-list'),
     status=document.getElementById('cloud-status'),lastRoute=document.getElementById('cloud-last-route'),
     open=document.getElementById('open-settings');
   const dialogs=new Set(['refresh','local','automatic','free-only','potentially-paid']);
   const providers=new Map([['gemini','Google Gemini'],['groq','Groq'],['cloudflare','Cloudflare Workers AI'],['openrouter','OpenRouter'],['cohere','Cohere (evaluation or paid)'],['openai','OpenAI'],['anthropic','Anthropic Claude'],['nvidia','NVIDIA NIM'],['custom','Custom OpenAI-compatible']]);
-  for(const p of providers.keys()){for(const verb of ['configure','disable','forget','verify'])dialogs.add(verb+'/'+p);}
+  for(const p of providers.keys()){for(const verb of ['configure','disable','forget','verify','select'])dialogs.add(verb+'/'+p);}
   const request=action=>{
     if(!dialogs.has(action))return;
     // The Rust navigation callback rejects the navigation and opens only the
     // requested native dialog; the renderer never writes settings or keys.
+    if(action!=='refresh')status.textContent='Applying settings…';
     window.location.href=new URL('/cloud-dialog/'+action,window.location.href).href;
   };
   const elem=(tag,text,klass)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(klass)e.className=klass;return e;};
@@ -25,7 +27,13 @@
   }
   function paint(data){
     if(!data?.settings||!Array.isArray(data.providers))return;
-    panel.hidden=false;mode.textContent='Mode: '+(data.settings.cloudAutomatic?'Cloud Automatic':'Local')+' · '+(data.settings.freeOnly?'Free models only':'Explicitly enabled paid or custom models permitted');
+    panel.hidden=false;
+    const selected=data.settings.cloudAutomatic?(data.settings.preferredProvider?'select/'+String(data.settings.preferredProvider).toLowerCase():'automatic'):'local';
+    mode.textContent='Mode: '+(selected==='local'?'Local Only':selected==='automatic'?'Cloud Automatic':providers.get(selected.slice(7)))+' · '+(data.settings.freeOnly?'Free models only':'Explicitly enabled paid or custom models permitted');
+    modeSelect.replaceChildren();
+    for(const [value,label] of [['local','Local Only'],['automatic','Cloud Automatic']]){const e=elem('option',label);e.value=value;modeSelect.append(e);}
+    for(const config of data.settings.providers){const id=String(config.provider).toLowerCase(),view=data.providers.find(v=>v.provider===config.provider);if(config.enabled&&view?.hasKey){const e=elem('option',providers.get(id));e.value='select/'+id;modeSelect.append(e);}}
+    modeSelect.value=selected;budget.checked=Boolean(data.settings.freeOnly);
     lastRoute.textContent='Last used: '+(data.lastRoute||'Local');
     list.replaceChildren();
     for(const config of data.settings.providers){
@@ -47,9 +55,8 @@
       list.append(card);
     }
   }
-  for(const [id,action] of [['cloud-mode-local','local'],['cloud-mode-auto','automatic'],['cloud-free-only','free-only'],['cloud-allow-paid','potentially-paid']]){
-    document.getElementById(id)?.addEventListener('click',()=>request(action));
-  }
+  modeSelect?.addEventListener('change',()=>request(modeSelect.value));
+  budget?.addEventListener('change',()=>request(budget.checked?'free-only':'potentially-paid'));
   void events.listen('soulbot:cloud-state',event=>paint(event.payload));
   void events.listen('soulbot:cloud-status',event=>{status.textContent=String(event.payload||'').slice(0,320);});
   open?.addEventListener('click',()=>request('refresh'));

@@ -1459,10 +1459,16 @@ fn cloud_dialog(app:AppHandle,action:cloud_service::DialogAction){
     let state=app.state::<Desktop>();
     let cloud=Arc::clone(&state.cloud);
     if action!=cloud_service::DialogAction::Refresh&&(state.active_capture.load(Ordering::Acquire)!=0||state.pending_capture.lock().is_ok_and(|s|s.is_some())){
-        let _=app.emit_to(MAIN_WINDOW,"soulbot:cloud-status","End Talk before changing cloud settings.");return;
+        let _=app.emit_to(MAIN_WINDOW,"soulbot:cloud-status","End Talk before changing cloud settings.");
+        if let Ok(snapshot)=cloud.snapshot(){let _=app.emit_to(MAIN_WINDOW,"soulbot:cloud-state",snapshot);}
+        return;
     }
+    #[cfg(windows)]
+    let owner=app.get_webview_window(MAIN_WINDOW).and_then(|window|window.hwnd().ok()).map(|hwnd|hwnd.0 as usize).unwrap_or(0);
+    #[cfg(not(windows))]
+    let owner=0usize;
     tauri::async_runtime::spawn_blocking(move||{
-        let result=cloud.run_dialog(action);
+        let result=cloud.run_dialog(action,owner);
         let status=result.as_ref().map(|message|message.as_str()).unwrap_or_else(|error|error.as_str());
         let _=app.emit_to(MAIN_WINDOW,"soulbot:cloud-status",status);
         if let Ok(snapshot)=cloud.snapshot(){let _=app.emit_to(MAIN_WINDOW,"soulbot:cloud-state",snapshot);}

@@ -84,8 +84,8 @@ impl ProviderConfig {
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
-pub struct CloudSettings{pub cloud_automatic:bool,pub free_only:bool,pub providers:Vec<ProviderConfig>}
-impl Default for CloudSettings{fn default()->Self{Self{cloud_automatic:false,free_only:true,providers:Provider::all().into_iter().enumerate().map(|(i,p)|ProviderConfig::default_for(p,(i+1) as u8)).collect()}}}
+pub struct CloudSettings{pub cloud_automatic:bool,#[serde(default)] pub preferred_provider:Option<Provider>,pub free_only:bool,pub providers:Vec<ProviderConfig>}
+impl Default for CloudSettings{fn default()->Self{Self{cloud_automatic:false,preferred_provider:None,free_only:true,providers:Provider::all().into_iter().enumerate().map(|(i,p)|ProviderConfig::default_for(p,(i+1) as u8)).collect()}}}
 impl CloudSettings{
     pub fn validate(&self)->Result<(),String>{
         if self.providers.len()!=Provider::all().len(){return Err("Invalid provider list.".into());}
@@ -98,7 +98,7 @@ impl CloudSettings{
     }
     pub fn ordered(&self)->Vec<&ProviderConfig>{
         if !self.cloud_automatic{return vec![];}
-        let mut configs=self.providers.iter().filter(|p|p.eligible(self.free_only)).collect::<Vec<_>>();
+        let mut configs=self.providers.iter().filter(|p|p.eligible(self.free_only)&&self.preferred_provider.is_none_or(|selected|p.provider==selected)).collect::<Vec<_>>();
         configs.sort_by_key(|p|(p.priority,p.provider));configs
     }
 }
@@ -225,6 +225,12 @@ mod tests{
         for p in &mut s.providers{p.enabled=true;p.allow_paid=true;} // does not change Free only.
         assert_eq!(s.ordered().iter().map(|p|p.provider).collect::<Vec<_>>(),vec![Provider::OpenRouter]);
         s.providers[1].free_account_confirmed=true;assert_eq!(s.ordered()[0].provider,Provider::Groq);
+    }
+    #[test]fn selected_provider_never_routes_to_another_cloud_provider(){
+        let mut s=CloudSettings::default();s.cloud_automatic=true;s.preferred_provider=Some(Provider::Gemini);
+        for p in &mut s.providers{p.enabled=true;p.free_account_confirmed=true;}
+        assert_eq!(s.ordered().iter().map(|p|p.provider).collect::<Vec<_>>(),vec![Provider::Gemini]);
+        s.cloud_automatic=false;assert!(s.ordered().is_empty());
     }
     #[test]fn route_falls_back_in_priority_and_does_not_retry_partial_output(){
         let mut s=CloudSettings::default();s.cloud_automatic=true;
