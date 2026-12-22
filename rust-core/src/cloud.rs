@@ -106,10 +106,10 @@ impl CloudSettings{
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Failure{Quota,QuotaUntil(u64),Auth,Unavailable,Timeout,Interrupted,Cancelled}
-impl Failure{fn cooldown(self)->Duration{match self{Self::Quota=>Duration::from_secs(300),Self::QuotaUntil(seconds)=>Duration::from_secs(seconds.clamp(5,86400)),Self::Auth=>Duration::from_secs(1800),_=>Duration::from_secs(25)}}}
+impl Failure{fn cooldown(self)->Duration{match self{Self::Quota=>Duration::from_secs(300),Self::QuotaUntil(seconds)=>Duration::from_secs(seconds.clamp(5,86400)),Self::Auth=>Duration::from_secs(1800),Self::Timeout=>Duration::from_secs(3),_=>Duration::from_secs(12)}}}
 /// Events belong to an individual route; only the committed winner may
 /// forward any text. Closing a worker aborts its HTTP future and body stream.
-pub enum CloudEvent { Text(Provider,String), Model(Provider,String), Finished(Provider,Result<String,Failure>) }
+pub enum CloudEvent { Text(Provider,String), Progress(Provider), Model(Provider,String), Finished(Provider,Result<String,Failure>) }
 pub struct CloudAttempt(Option<Box<dyn FnOnce()+Send>>);
 impl CloudAttempt { pub fn new(cancel:impl FnOnce()+Send+'static)->Self{Self(Some(Box::new(cancel)))} }
 impl Drop for CloudAttempt {fn drop(&mut self){if let Some(cancel)=self.0.take(){cancel();}}}
@@ -141,7 +141,11 @@ impl CloudRouter{
     where F:FnMut(&ProviderConfig,mpsc::Sender<CloudEvent>)->Result<Option<CloudAttempt>,Failure>{
         self.route_stream_attributed(settings,limits,cancel,start,emit).map(|result|result.map(|(provider,_,text)|(provider,text)))
     }
-    pub fn route_stream_attributed<F>(&self,settings:&CloudSettings,limits:RaceLimits,cancel:&AtomicBool,mut start:F,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<Option<(Provider,String,String)>,String>
+    pub fn route_stream_attributed<F>(&self,settings:&CloudSettings,limits:RaceLimits,cancel:&AtomicBool,start:F,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<Option<(Provider,String,String)>,String>
+    where F:FnMut(&ProviderConfig,mpsc::Sender<CloudEvent>)->Result<Option<CloudAttempt>,Failure>{
+        self.route_stream_with_source(settings,limits,cancel,start,&mut |_,_|{},emit)
+    }
+    pub fn route_stream_with_source<F>(&self,settings:&CloudSettings,limits:RaceLimits,cancel:&AtomicBool,mut start:F,source:&mut dyn FnMut(Provider,&str),emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<Option<(Provider,String,String)>,String>
     where F:FnMut(&ProviderConfig,mpsc::Sender<CloudEvent>)->Result<Option<CloudAttempt>,Failure>{
         let width=if settings.race_free&&settings.free_only&&settings.preferred_provider.is_none(){2}else{1};
         let (tx,rx)=mpsc::channel();let mut candidates=settings.ordered().into_iter();
@@ -154,7 +158,7 @@ impl CloudRouter{
             if let Some(selected)=winner{
                 if now>=idle_deadline||now>=max_deadline{self.block(selected,Failure::Timeout);return Ok(Some((selected,winner_model,output)));}
             }else{
-                if now>=deadline{return Ok(None);}
+                if now>=deadline{for provider in active.keys(){self.block(*provider,Failure::Timeout);}return Ok(None);}
                 let expired=active.iter().filter(|(_,job)|now>=job.deadline).map(|(p,_)|*p).collect::<Vec<_>>();
                 for provider in expired{active.remove(&provider);self.block(provider,Failure::Timeout);}
                 while active.len()<width&&!exhausted{
@@ -170,12 +174,18 @@ impl CloudRouter{
             let next=if winner.is_some(){idle_deadline.min(max_deadline)}else{active.values().map(|job|job.deadline).min().unwrap_or(deadline).min(deadline)};
             let wait=next.saturating_duration_since(Instant::now()).min(Duration::from_millis(25));
             let event=match rx.recv_timeout(wait){Ok(event)=>event,Err(mpsc::RecvTimeoutError::Timeout)=>continue,Err(mpsc::RecvTimeoutError::Disconnected)=>return Ok(winner.map(|p|(p,winner_model,output)))};
-            let provider=match &event{CloudEvent::Text(p,_)|CloudEvent::Model(p,_)|CloudEvent::Finished(p,_)=>*p};
+            let provider=match &event{CloudEvent::Text(p,_)|CloudEvent::Progress(p)|CloudEvent::Model(p,_)|CloudEvent::Finished(p,_)=>*p};
             if !active.contains_key(&provider)||winner.is_some_and(|p|p!=provider){continue;}
             match event{
+                CloudEvent::Progress(_)=>{
+                    // Real answer tokens (not reasoning or control markers) show
+                    // the route is responsive. Give it a modest moving deadline
+                    // for a complete sentence; never exceed the global deadline.
+                    if winner.is_none(){if let Some(job)=active.get_mut(&provider){job.deadline=job.deadline.max((Instant::now()+Duration::from_millis(1200)).min(deadline));}}
+                },
                 CloudEvent::Model(_,model)=>{
                     if let Some(job)=active.get_mut(&provider){job.model=model.clone();}
-                    if winner==Some(provider){winner_model=model;}
+                    if winner==Some(provider){winner_model=model;source(provider,&winner_model);}
                 },
                 CloudEvent::Text(_,part)=>{
                     if winner.is_none(){
@@ -183,7 +193,7 @@ impl CloudRouter{
                         if !useful_spoken(&job.pending){continue;}
                         let first=std::mem::take(&mut job.pending);winner_model=job.model.clone();
                         active.retain(|p,_|*p==provider);winner=Some(provider);max_deadline=Instant::now()+limits.max_after_speech;
-                        emit(&first)?;output.push_str(&first);
+                        source(provider,&winner_model);emit(&first)?;output.push_str(&first);
                     }else{emit(&part)?;output.push_str(&part);}
                     idle_deadline=Instant::now()+limits.idle_after_speech;
                 },
@@ -192,7 +202,7 @@ impl CloudRouter{
                     match (winner,result){
                         (Some(p),Ok(_))=>return Ok(Some((p,winner_model,output))),
                         (Some(p),Err(f))=>{self.block(p,if f==Failure::Interrupted{Failure::Unavailable}else{f});return Ok(Some((p,winner_model,output)));},
-                        (None,Ok(text)) if useful_spoken(&text)=>{emit(&text)?;return Ok(Some((provider,model,text)));},
+                        (None,Ok(text)) if useful_spoken(&text)=>{source(provider,&model);emit(&text)?;return Ok(Some((provider,model,text)));},
                         (None,Ok(_))=>self.block(provider,Failure::Unavailable),
                         (None,Err(f))=>self.block(provider,f),
                     }
@@ -264,6 +274,11 @@ pub fn start_stream_completion(config:&ProviderConfig,key:&str,messages:&[ChatMe
     if config.provider==Provider::Gemini&&(config.model.starts_with("gemini-3")||config.model.starts_with("gemini-4"))&&!config.model.contains("lite"){
         body["reasoning_effort"]=json!("low");
     }
+    // Gemma 4 explicitly supports disabling internal reasoning in its chat
+    // template. Normal spoken conversation does not need hidden thinking.
+    if config.provider==Provider::Cloudflare&&config.model=="@cf/google/gemma-4-26b-a4b-it"{
+        body["chat_template_kwargs"]=json!({"enable_thinking":false});
+    }
     let request=request.json(&body);let provider=config.provider;let spoken=crate::voice_reply::spoken_request(messages);
     Ok(launch_stream(http,request,provider,spoken,events))
 }
@@ -287,11 +302,11 @@ fn launch_stream(http:&CloudHttp,request:reqwest::RequestBuilder,provider:Provid
                     if end>262144{return Err(decoder.failure());}
                     let line=std::str::from_utf8(&pending[..end]).map_err(|_|decoder.failure())?;
                     if !reported_model{if let Some(model)=reported_sse_model(line){let _=events.send(CloudEvent::Model(provider,model));reported_model=true;}}
-                    decoder.line(line,&mut emit)?;pending.drain(..=end);if decoder.done{break;}
+                    if decoder.line(line,&mut emit)?{let _=events.send(CloudEvent::Progress(provider));}pending.drain(..=end);if decoder.done{break;}
                 }
                 if pending.len()>262144&&!decoder.done{return Err(decoder.failure());}
             }
-            if !decoder.done&&!pending.is_empty(){let line=std::str::from_utf8(&pending).map_err(|_|decoder.failure())?;if !reported_model{if let Some(model)=reported_sse_model(line){let _=events.send(CloudEvent::Model(provider,model));}}decoder.line(line,&mut emit)?;}
+            if !decoder.done&&!pending.is_empty(){let line=std::str::from_utf8(&pending).map_err(|_|decoder.failure())?;if !reported_model{if let Some(model)=reported_sse_model(line){let _=events.send(CloudEvent::Model(provider,model));}}if decoder.line(line,&mut emit)?{let _=events.send(CloudEvent::Progress(provider));}}
             decoder.finish(&mut emit)
         }.await;
         let _=events.send(CloudEvent::Finished(provider,result));
@@ -304,18 +319,18 @@ fn reported_sse_model(line:&str)->Option<String>{
     if raw.is_empty()||raw.len()>160||raw.chars().any(|c|c.is_control())||raw=="openrouter/free"{return None;}
     Some(raw.to_owned())
 }
-struct SseDecoder{provider:Provider,spoken:bool,result:String,done:bool,tail:crate::voice_reply::SpokenTail}
+struct SseDecoder{provider:Provider,spoken:bool,result:String,done:bool,tail:crate::voice_reply::SpokenTail,raw_prefix:String}
 impl SseDecoder{
-    fn new(provider:Provider,spoken:bool)->Self{Self{provider,spoken,result:String::new(),done:false,tail:Default::default()}}
+    fn new(provider:Provider,spoken:bool)->Self{Self{provider,spoken,result:String::new(),done:false,tail:Default::default(),raw_prefix:String::new()}}
     fn failure(&self)->Failure{if self.result.is_empty(){Failure::Unavailable}else{Failure::Interrupted}}
     fn push(&mut self,part:String,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<(),Failure>{
         if !part.is_empty(){emit(&part).map_err(|_|Failure::Interrupted)?;self.result.push_str(&part);}Ok(())
     }
-    fn line(&mut self,line:&str,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<(),Failure>{
-        if self.done{return Ok(());}
-        let Some(data)=line.trim().strip_prefix("data:").map(str::trim)else{return Ok(());};
-        if data=="[DONE]"{self.done=true;return Ok(());}
-        let Ok(value)=serde_json::from_str::<Value>(data)else{return Ok(());};
+    fn line(&mut self,line:&str,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<bool,Failure>{
+        if self.done{return Ok(false);}
+        let Some(data)=line.trim().strip_prefix("data:").map(str::trim)else{return Ok(false);};
+        if data=="[DONE]"{self.done=true;return Ok(false);}
+        let Ok(value)=serde_json::from_str::<Value>(data)else{return Ok(false);};
         if value.get("error").is_some()||value["type"].as_str()==Some("error"){return Err(self.failure());}
         let choice=&value["choices"][0];let event=value["type"].as_str().unwrap_or("");
         let (delta,finish)=match self.provider{
@@ -323,10 +338,14 @@ impl SseDecoder{
             Provider::Anthropic=>(if event=="content_block_delta"{value["delta"]["text"].as_str().unwrap_or("")}else{""},if event=="message_delta"{value["delta"]["stop_reason"].as_str()}else if event=="message_stop"{Some("end_turn")}else{None}),
             _=>(choice["delta"]["content"].as_str().unwrap_or(""),choice["finish_reason"].as_str())
         };
+        if self.raw_prefix.len()<256{self.raw_prefix.push_str(&delta.chars().take(256-self.raw_prefix.chars().count().min(256)).collect::<String>());}
+        let prefix=self.raw_prefix.trim();
+        let reserved_prefix=["CONTINUE","END_CALL"].iter().any(|marker|marker.starts_with(prefix));
+        let progress=!reserved_prefix&&useful_spoken(&self.raw_prefix)&&delta.chars().any(|c|c.is_alphanumeric());
         if !delta.is_empty(){let part=if self.spoken{self.tail.push(delta)}else{delta.to_owned()};self.push(part,emit)?;}
         if let Some(reason)=finish{
             let part=if self.spoken{std::mem::take(&mut self.tail).finish(matches!(reason,"length"|"MAX_TOKENS"|"max_tokens"))}else{String::new()};self.push(part,emit)?;self.done=true;
-        }Ok(())
+        }Ok(progress)
     }
     fn finish(mut self,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,Failure>{
         if !self.done{return Err(self.failure());}
@@ -374,6 +393,25 @@ mod tests{
         assert_eq!(reply,(Provider::Groq,"openai/gpt-oss-120b-actual".into(),"Winner.".into()));assert_eq!(output,"Winner.");
         assert_eq!(reported_sse_model(r#"data: {"model":"qwen/qwen3:free","choices":[]}"#).as_deref(),Some("qwen/qwen3:free"));
         assert_eq!(reported_sse_model(r#"data: {"model":"openrouter/free"}"#),None);
+    }
+    #[test]fn visible_token_progress_is_not_mistaken_for_a_stalled_provider(){
+        use std::thread;
+        let mut settings=race_settings();settings.race_free=false;
+        let router=CloudRouter::default();let mut calls=vec![];let mut output=String::new();
+        let reply=router.route_stream_attributed(&settings,race_limits(),&AtomicBool::new(false),|p,tx|{
+            let provider=p.provider;calls.push(provider);
+            thread::spawn(move||{thread::sleep(Duration::from_millis(70));let _=tx.send(CloudEvent::Progress(provider));thread::sleep(Duration::from_millis(90));let _=tx.send(CloudEvent::Text(provider,"Complete sentence.".into()));let _=tx.send(CloudEvent::Finished(provider,Ok("Complete sentence.".into())));});
+            Ok(Some(CloudAttempt::new(||{})))
+        },&mut|part|{output.push_str(part);Ok(())}).unwrap().unwrap();
+        assert_eq!(calls,vec![Provider::Gemini]);assert_eq!(reply.0,Provider::Gemini);assert_eq!(output,"Complete sentence.");
+    }
+    #[test]fn raw_progress_does_not_count_reasoning_or_a_partial_control_marker(){
+        let mut decoder=SseDecoder::new(Provider::Gemini,true);let mut output=String::new();let mut emit=|part:&str|{output.push_str(part);Ok(())};
+        assert!(!decoder.line(r#"data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}"#,&mut emit).unwrap());
+        assert!(!decoder.line(r#"data: {"choices":[{"delta":{"content":"CONT"}}]}"#,&mut emit).unwrap());
+        assert!(!decoder.line(r#"data: {"choices":[{"delta":{"content":"INUE\n"}}]}"#,&mut emit).unwrap());
+        assert!(decoder.line(r#"data: {"choices":[{"delta":{"content":"Ciao, come"}}]}"#,&mut emit).unwrap());
+        assert!(output.is_empty());
     }
     #[test]fn race_first_meaningful_answer_cancels_loser_without_mixing(){
         use std::{sync::Arc,thread};

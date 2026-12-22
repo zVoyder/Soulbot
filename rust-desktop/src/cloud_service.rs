@@ -5,11 +5,11 @@ use serde::Serialize;
 use std::{path::PathBuf,sync::{Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},time::Instant};
 
 pub(crate) struct CloudService{
-    path:PathBuf,settings:Mutex<CloudSettings>,router:CloudRouter,last_route:Mutex<&'static str>,first_text_ms:AtomicU64,dialog_busy:AtomicBool,
+    path:PathBuf,settings:Mutex<CloudSettings>,router:CloudRouter,last_route:Mutex<String>,first_text_ms:AtomicU64,attempt_ms:AtomicU64,dialog_busy:AtomicBool,
 }
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
-pub(crate) struct CloudState {settings:CloudSettings,providers:Vec<ProviderView>,last_route:&'static str,first_text_ms:Option<u64>}
+pub(crate) struct CloudState {settings:CloudSettings,providers:Vec<ProviderView>,last_route:String,first_text_ms:Option<u64>,attempt_ms:Option<u64>}
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
 struct ProviderView{provider:Provider,name:&'static str,portal:&'static str,has_key:bool,status:&'static str,free_model:bool,verified_plan:&'static str}
@@ -44,7 +44,7 @@ impl CloudService{
         // Old fixed-provider configurations must not silently expand to
         // other providers. A user can choose Automatic explicitly now.
         if settings.preferred_provider.is_some(){settings.preferred_provider=None;settings.cloud_automatic=false;settings.cloud_mode_approved=false;}
-        Self{path,settings:Mutex::new(settings),router:CloudRouter::default(),last_route:Mutex::new("Local"),first_text_ms:AtomicU64::new(u64::MAX),dialog_busy:AtomicBool::new(false)}
+        Self{path,settings:Mutex::new(settings),router:CloudRouter::default(),last_route:Mutex::new("Local".into()),first_text_ms:AtomicU64::new(u64::MAX),attempt_ms:AtomicU64::new(u64::MAX),dialog_busy:AtomicBool::new(false)}
     }
     fn current(&self)->Result<CloudSettings,String>{self.settings.lock().map(|s|s.clone()).map_err(|_|"Cloud settings are unavailable.".into())}
     pub(crate) fn snapshot(&self)->Result<CloudState,String>{
@@ -55,7 +55,7 @@ impl CloudService{
                 has_key:key.is_some(),status:self.router.state(p.provider),free_model:p.free_model(),
                 verified_plan:if p.provider==Provider::OpenRouter&&p.free_model(){"Zero-priced model selected; account plan not verified"}else{"Account plan not verified"}}
         }).collect();
-        Ok(CloudState{settings,providers,last_route:self.last_route.lock().map(|value|*value).unwrap_or("Local"),first_text_ms:match self.first_text_ms.load(Ordering::Acquire){u64::MAX=>None,n=>Some(n)}})
+        Ok(CloudState{settings,providers,last_route:self.last_route.lock().map(|value|value.clone()).unwrap_or("Local".into()),first_text_ms:match self.first_text_ms.load(Ordering::Acquire){u64::MAX=>None,n=>Some(n)},attempt_ms:match self.attempt_ms.load(Ordering::Acquire){u64::MAX=>None,n=>Some(n)}})
     }
     fn save(&self,mut settings:CloudSettings,owner:usize)->Result<(),String>{
         settings.validate()?;
@@ -101,7 +101,7 @@ impl CloudService{
         let mut settings=self.current()?;
         match action{
             DialogAction::Refresh=>unreachable!(),
-            DialogAction::Local=>{settings.cloud_automatic=false;settings.preferred_provider=None;self.persist(settings)?;if let Ok(mut route)=self.last_route.lock(){*route="Local";}Ok("Local only.".into())},
+            DialogAction::Local=>{settings.cloud_automatic=false;settings.preferred_provider=None;self.persist(settings)?;if let Ok(mut route)=self.last_route.lock(){*route="Local".into();}Ok("Local only.".into())},
             DialogAction::Automatic=>{
                 settings.cloud_automatic=true;settings.preferred_provider=None;
                 let has_route=settings.ordered().iter().any(|p|p.key_slot().ok().is_some_and(|slot|native::read(&slot).is_ok()));
@@ -178,21 +178,35 @@ impl CloudService{
     /// Only owner-private local Talk explicitly put in cloud mode enters here.
     /// Discord participants' data and local consolidation remain on-device.
     pub(crate) fn stream(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<Option<(String,String)>,String>{
+        self.stream_scoped(messages,request,cancel,&||true,&mut |_|{},emit)
+    }
+    pub(crate) fn stream_scoped(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,allow_cloud:&dyn Fn()->bool,source:&mut dyn FnMut(&str),emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<Option<(String,String)>,String>{
         let settings=self.current()?;
-        self.first_text_ms.store(u64::MAX,Ordering::Release);
-        if !settings.cloud_automatic{if let Ok(mut route)=self.last_route.lock(){*route="Local";}return Ok(None);}
+        self.first_text_ms.store(u64::MAX,Ordering::Release);self.attempt_ms.store(u64::MAX,Ordering::Release);
+        if !settings.cloud_automatic||!allow_cloud(){if let Ok(mut route)=self.last_route.lock(){*route="Local".into();}return Ok(None);}
         let mut plan=voice_reply::voice_reply_plan(messages,request);
         if !matches!(plan.purpose,ReplyPurpose::Opening|ReplyPurpose::Conversation){return Ok(None);}
         crate::clock_context::add_clock(&mut plan.messages);
-        let started=Instant::now();let mut measured_emit=|part:&str|{let elapsed=started.elapsed().as_millis().min(u128::from(u64::MAX-1)) as u64;let _=self.first_text_ms.compare_exchange(u64::MAX,elapsed,Ordering::AcqRel,Ordering::Acquire);emit(part)};
-        self.router.route_stream_attributed(&settings,RaceLimits::default(),cancel,|p,events|{
+        let started=Instant::now();let mut missing=Vec::new();
+        let mut measured_emit=|part:&str|{if !allow_cloud(){return Err("Cloud reply scope changed.".into());}let elapsed=started.elapsed().as_millis().min(u128::from(u64::MAX-1)) as u64;let _=self.first_text_ms.compare_exchange(u64::MAX,elapsed,Ordering::AcqRel,Ordering::Acquire);emit(part)};
+        let result=self.router.route_stream_with_source(&settings,RaceLimits::default(),cancel,|p,events|{
+            if !allow_cloud(){return Err(Failure::Cancelled);}
             let slot=p.key_slot().map_err(|_|Failure::Unavailable)?;
-            let Ok(key)=native::read(&slot)else{return Ok(None);};
+            let Ok(key)=native::read(&slot)else{missing.push(p.provider);return Ok(None);};
+            // Recheck the live authorization immediately before dispatch.
+            if !allow_cloud(){return Err(Failure::Cancelled);}
             start_stream_completion(p,&key,&plan.messages,plan.max_tokens,events).map(Some)
-        },&mut measured_emit).map(|result|{
-            if let Ok(mut route)=self.last_route.lock(){*route=result.as_ref().map(|(p,_,_)|p.name()).unwrap_or("Local fallback");}
-            result.map(|(provider,model,text)|(format!("{} · {}",provider.name(),model),text))
-        })
+        },&mut |provider,model|source(&format!("{} · {}",provider.name(),model)),&mut measured_emit)?;
+        self.attempt_ms.store(started.elapsed().as_millis().min(u128::from(u64::MAX-1)) as u64,Ordering::Release);
+        if !allow_cloud(){return Err("Cloud reply scope changed.".into());}
+        if let Ok(mut route)=self.last_route.lock(){
+            *route=if let Some((provider,_,_))=result.as_ref(){provider.name().into()}else{
+                let eligible=settings.ordered();
+                let reasons=eligible.iter().map(|p|format!("{}: {}",p.provider.name(),if missing.contains(&p.provider){"no saved key"}else{self.router.state(p.provider)})).collect::<Vec<_>>().join("; ");
+                if reasons.is_empty(){"Local fallback · no eligible cloud provider".into()}else{format!("Local fallback · {reasons}")}
+            };
+        }
+        Ok(result.map(|(provider,model,text)|(format!("{} · {}",provider.name(),model),text)))
     }
     pub(crate) fn reply(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool)->Result<Option<(String,String)>,String>{
         self.stream(messages,request,cancel,&mut |_|Ok(()))

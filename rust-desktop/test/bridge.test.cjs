@@ -81,7 +81,7 @@ function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLangu
   const sandbox=vm.createContext({
     window,Event,navigator:{mediaDevices:{
       enumerateDevices:async()=>[{kind:'audiooutput',deviceId:'speaker-test',label:'Speaker'}],
-      getUserMedia:async()=>{calls.mic++;return stream;},
+      getUserMedia:async constraints=>{calls.mic++;calls.micConstraints=constraints;return stream;},
     }},
     ArrayBuffer,Uint8Array,DataView,Audio,HTMLMediaElement:Audio,URL,Blob,crypto:{randomUUID},performance:{now:()=>elapsed},
     requestAnimationFrame:callback=>{const id=++animationFrame;animationCallbacks.set(id,callback);return id;},
@@ -316,6 +316,8 @@ test('voice presence follows microphone RMS, mute, actual playback and idle stat
   assert.ok(Number(el.get('voice-orb').dataset.level)>.25);
   el.get('mute-mic').dispatchEvent(new Event('click'));
   assert.equal(shell.calls.track.enabled,false);
+  assert.equal(el.get('mute-mic').attrs['aria-pressed'],'true');
+  assert.match(el.get('mute-mic').title,/Microphone muted/);
   assert.equal(el.get('talk-stage').dataset.stage,'muted');
   assert.equal(el.get('voice-orb').dataset.level,'0.000');
   shell.frames(voicedSamples(512,.10),80);
@@ -323,6 +325,8 @@ test('voice presence follows microphone RMS, mute, actual playback and idle stat
   assert.equal(shell.commands.filter(([name])=>name==='talk').length,0);
   el.get('mute-mic').dispatchEvent(new Event('click'));
   assert.equal(shell.calls.track.enabled,true);
+  assert.equal(el.get('mute-mic').attrs['aria-pressed'],'false');
+  assert.match(el.get('mute-mic').title,/Microphone active/);
   shell.frames(voicedSamples(512,.08),40);
   shell.frames(new Float32Array(512),76);await ticks();
   assert.ok(shell.calls.playing);
@@ -462,6 +466,25 @@ async function beginStream(shell){
 function sendPacket(shell,requestId,sequence,seconds,sample,streaming=true){
   shell.events.get('soulbot:audio-chunk')({payload:{requestId,sequence,streaming,wav:pcmPacket(seconds,sample)}});
 }
+test('live reply caption follows actual phrase playback and drops unplayed suffix on interruption',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(()=>{}):undefined);
+  const id=await beginStream(shell),el=shell.elements;
+  const phrase=(firstSequence,endSequence,text)=>shell.events.get('soulbot:reply-phrase')({payload:{requestId:id,firstSequence,endSequence,text,modelLabel:'Gemini · model'}});
+  phrase(0,null,'First spoken sentence.');phrase(0,1,'First spoken sentence.');
+  phrase(1,null,'Second unheard sentence.');phrase(1,2,'Second unheard sentence.');
+  sendPacket(shell,id,0,.4,100,false);await ticks();
+  assert.equal(el.get('transcript-list').children.length,0);
+  shell.calls.playing.dispatchEvent(new Event('playing'));await ticks();
+  assert.equal(el.get('transcript-list').children.length,1);
+  assert.equal(el.get('transcript-list').children[0].children[1].textContent,'First spoken sentence.');
+  sendPacket(shell,id,1,.4,100,false);await ticks();
+  shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
+  shell.calls.playing.dispatchEvent(new Event('playing'));await ticks();
+  assert.match(el.get('transcript-list').children[0].children[1].textContent,/Second unheard/);
+  shell.frames(voicedSamples(512,.08),24);await ticks();
+  assert.equal(el.get('transcript-list').children[0].children[1].textContent,'First spoken sentence.');
+  assert.ok(shell.commands.some(([cmd,body])=>cmd==='talk_interrupt'&&body.requestId===id&&body.playedThrough===1));
+});
 test('short streaming PCM packets merge without changing samples or selected sink; ack waits for entire block',async()=>{
   let finish;
   const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(resolve=>{finish=resolve}):undefined);
@@ -575,6 +598,26 @@ test('call start and end synthesize short opposing two-note cues; disabling soun
   assert.equal(el.get('talk-stage').dataset.callTransition,'start');
 });
 
+test('local ringback plays during a slow call preparation and stops before microphone capture or cancellation',async()=>{
+  let lease;
+  const shell=preview(async name=>name==='capture_begin'?new Promise(resolve=>{lease=resolve;}):undefined,null,true);
+  const started=shell.start();await ticks();shell.advance(150);await ticks();
+  assert.equal(shell.calls.mic,0);
+  assert.deepEqual(shell.calls.cueNotes.map(n=>n.frequency),[425]);
+  shell.advance(2400);await ticks();
+  assert.deepEqual(shell.calls.cueNotes.map(n=>n.frequency),[425,425]);
+  lease(17);await started;await ticks();
+  assert.equal(shell.calls.mic,1);
+  assert.deepEqual(shell.calls.cueNotes.map(n=>n.frequency),[425,425,440,659.25]);
+  shell.advance(5000);await ticks();assert.equal(shell.calls.cueNotes.length,4);
+
+  const other=preview(async name=>name==='capture_begin'?new Promise(resolve=>{lease=resolve;}):undefined,null,true);
+  const pending=other.start();await ticks();other.advance(150);await ticks();
+  other.elements.get('talk').dispatchEvent(new Event('click'));await ticks();
+  other.advance(5000);lease(17);await pending;await ticks();
+  assert.equal(other.calls.mic,0);
+  assert.deepEqual(other.calls.cueNotes.map(n=>n.frequency),[425]);
+});
 test('explicit microphone settings test uses its own lease, meters voice and closes on navigation without model or transcript calls',async()=>{
   const shell=preview(async name=>name==='mic_test_begin'?91:undefined),el=shell.elements;
   assert.equal(shell.calls.mic,0);
@@ -620,7 +663,7 @@ test('legacy Italian preference is passed as fallback to the native capture leas
 });
 
 test('native ASR begins tentatively during a short pause and final utterance WAV is byte-identical',async()=>{
-  const shell=preview(async name=>name==='capture_begin'?17:name==='asr_prepare'?true:name==='talk'?{transcript:'test',reply:'Okay',wav:[]}:undefined);
+  const shell=preview(async name=>name==='capture_begin'?17:name==='asr_prepare'?{transcript:'Come va?'}:name==='talk'?{transcript:'test',reply:'Okay',wav:[]}:undefined);
   await shell.start();await ticks();
   shell.events.get('soulbot:speech-engine')({payload:'Qwen3-ASR Native Q8 · Italian'});
   const speech=voicedSamples(512,.04),silence=new Float32Array(512);
@@ -632,6 +675,65 @@ test('native ASR begins tentatively during a short pause and final utterance WAV
   const final=shell.commands.find(([cmd])=>cmd==='talk');
   assert.ok(final);
   assert.deepEqual(tentative[1].wav,final[1].wav);
+});
+
+test('qualified local denoiser batches frames, resets on mute, falls back on invalid output',async()=>{
+  let failed=false;
+  const shell=preview(async(name,body)=>{
+    if(name==='capture_begin')return {captureId:17,denoiseReady:true};
+    if(name==='denoise_capture')return body.reset?[]:failed?[]:body.samples;
+  });
+  await shell.start();await ticks();
+  assert.equal(shell.commands.find(([cmd])=>cmd==='capture_begin')[1].noiseFilter,true);
+  assert.equal(shell.calls.micConstraints.audio.noiseSuppression,false);
+  shell.frames(voicedSamples(512,.08),1);await ticks();
+  const first=shell.commands.find(([cmd])=>cmd==='denoise_capture')[1];
+  assert.equal(first.samples.length,480);
+  shell.elements.get('mute-mic').dispatchEvent(new Event('click'));await ticks();await ticks();
+  assert.ok(shell.commands.some(([cmd,body])=>cmd==='denoise_capture'&&body.reset&&body.samples.length===0));
+  const baseline=shell.commands.length;
+  shell.frames(voicedSamples(512,.08),4);await ticks();
+  assert.equal(shell.commands.length,baseline);
+  shell.elements.get('mute-mic').dispatchEvent(new Event('click'));await ticks();
+  failed=true;shell.frames(voicedSamples(512,.08),1);await ticks();
+  assert.match(shell.elements.get('noise-suppression-status').textContent,/WebRTC/);
+  const count=shell.commands.filter(([cmd])=>cmd==='denoise_capture').length;
+  shell.frames(voicedSamples(512,.08),4);await ticks();
+  assert.equal(shell.commands.filter(([cmd])=>cmd==='denoise_capture').length,count);
+});
+test('a longer narrative tolerates an internal sentence pause but an explicit question remains fast',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:name==='asr_prepare'?{transcript:'Il treno arriva alla stazione e poi parte verso un altro paese.'}:undefined);
+  await shell.start();await ticks();
+  shell.events.get('soulbot:speech-engine')({payload:'Qwen3-ASR Native Q8 · Italian'});
+  const speech=voicedSamples(512,.04),silence=new Float32Array(512);
+  shell.frames(speech,300);shell.frames(silence,21);await ticks();
+  shell.frames(silence,65);await ticks();
+  assert.equal(shell.commands.filter(([cmd])=>cmd==='talk').length,0);
+  shell.frames(speech,70);shell.frames(silence,21);await ticks();
+  shell.frames(silence,130);await ticks();
+  assert.equal(shell.commands.filter(([cmd])=>cmd==='talk').length,1);
+  assert.equal(vm.runInContext("narrativePause('Mi puoi spiegare come funziona il programma?', 4)",shell.sandbox),false);
+});
+test('partial ASR holds a hesitant Italian thought then reuses every fragment in one turn',async()=>{
+  let probes=0;
+  const shell=preview(async name=>{
+    if(name==='capture_begin')return 17;
+    if(name==='asr_prepare')return {transcript:++probes===1?'Stavo pensando che...':'Stavo pensando che possiamo provarlo.'};
+    if(name==='talk')return {transcript:'Stavo pensando che possiamo provarlo.',reply:'Va bene.',wav:[]};
+  });
+  await shell.start();await ticks();
+  shell.events.get('soulbot:speech-engine')({payload:'Qwen3-ASR Native Q8 · Italian'});
+  const speech=voicedSamples(512,.04),silence=new Float32Array(512);
+  shell.frames(speech,80);shell.frames(silence,21);await ticks();
+  const first=shell.commands.find(([cmd])=>cmd==='asr_prepare')[1];
+  shell.frames(silence,100);await ticks();
+  assert.equal(shell.commands.filter(([cmd])=>cmd==='talk').length,0);
+  shell.frames(speech,80);shell.frames(silence,21);await ticks();
+  shell.frames(silence,100);await ticks();
+  const finals=shell.commands.filter(([cmd])=>cmd==='talk');
+  assert.equal(finals.length,1);assert.equal(probes,2);
+  assert.ok(finals[0][1].wav.length>first.wav.length*2);
+  assert.deepEqual(finals[0][1].wav,shell.commands.filter(([cmd])=>cmd==='asr_prepare').at(-1)[1].wav);
 });
 
 test('PCM output uses one audio clock, contiguous scheduling, chosen sink, and only acknowledges actual completion',async()=>{
@@ -867,4 +969,14 @@ test('captions show the response source on its own row, not on user words',()=>{
   assert.equal(rows[1].children.length,3);
   assert.equal(rows[1].children[2].textContent,'Groq · openai/gpt-oss-120b');
   assert.equal(rows[1].dataset.model,'true');
+});
+
+
+test('interrupting PCM schedules a 25ms fade on only the old output lane',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(()=>{}):undefined,null,false,null,null,true);
+  const id=await beginStream(shell);sendPacket(shell,id,0,.8,100,false);await ticks();
+  vm.runInContext(`globalThis.fade=[];const gain=playback.gain.gain;gain.cancelScheduledValues=t=>fade.push(['cancel',t]);gain.setValueAtTime=(v,t)=>fade.push(['set',v,t]);gain.linearRampToValueAtTime=(v,t)=>fade.push(['ramp',v,t]);stopAudio(true);`,shell.sandbox);
+  const values=vm.runInContext('JSON.stringify(fade)',shell.sandbox);const fade=JSON.parse(values);
+  assert.equal(fade[2][0],'ramp');assert.equal(fade[2][1],0);assert.ok(Math.abs(fade[2][2]-fade[1][2]-.025)<1e-8);
+  assert.ok(shell.calls.scheduled.every(node=>node.stopped));
 });

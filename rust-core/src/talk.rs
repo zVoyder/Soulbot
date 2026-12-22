@@ -32,6 +32,8 @@ pub trait TalkRuntime: Send+Sync {
     fn ending_call(&self) -> bool { false }
     /// Actual model for the current/last inference on the calling thread, not a configured preference.
     fn generated_model(&self) -> Option<String> { None }
+    /// A UI-only phrase announcement; end is the exclusive completed PCM index.
+    fn live_phrase(&self,_first:u32,_end:Option<u32>,_text:&str) {}
 
     fn transcribe(&self, wav:&[u8], cancel:&AtomicBool)->Result<String,String>;
     fn reply(&self, messages:&[ChatMessage], cancel:&AtomicBool)->Result<String,String>;
@@ -41,6 +43,10 @@ pub trait TalkRuntime: Send+Sync {
         emit(&reply)?;
         Ok(reply)
     }
+    /// Discord can opt into cloud only through a trusted, live authorization
+    /// callback; other calls (including group classification) remain local.
+    fn discord_reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,_allow_cloud:&dyn Fn()->bool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{self.reply_stream(messages,cancel,emit)}
+    fn discord_opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool,_allow_cloud:&dyn Fn()->bool)->Result<String,String>{self.opening_reply(messages,cancel)}
     /// Internal opening request, not user speech or a call-ending instruction.
     fn opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
         self.reply(messages,cancel)
@@ -65,6 +71,7 @@ struct State {
     /// The latest rendered reply can be discarded until playback completes
     /// or a subsequent turn is accepted.
     pending_output:Option<String>,
+    phrase_ledger:Vec<(u32,String)>,
     /// Opening speech is assistant-only call context, not a fake user turn or
     /// durable conversation topic. Commit only after matching actual playout.
     opening_attempted:bool,
@@ -223,6 +230,50 @@ fn phrase_boundary(text:&str,early_clause:bool)->Option<usize>{
     }
     None
 }
+/// Defensive limit against a voice engine returning the same PCM loop
+/// indefinitely. Exact waveform repetition, not repeated spoken words, is
+/// the criterion; quiet padding and ordinary generated audio remain legal.
+pub struct SpeechLoopGuard {
+    history:std::collections::VecDeque<(u64,u32,bool)>,
+    duration_ms:u64,
+    ceiling_ms:u64,
+}
+impl SpeechLoopGuard {
+    pub fn new(text:&str)->Self{
+        let chars=text.chars().count() as u64;
+        Self{history:std::collections::VecDeque::with_capacity(96),duration_ms:0,
+            ceiling_ms:(3_000+chars.saturating_mul(210)).clamp(8_000,45_000)}
+    }
+    pub fn observe(&mut self,wav:&[u8])->Result<(),String>{
+        use std::hash::{Hash,Hasher};
+        let format=validate_wave(wav).map_err(|e|e.to_string())?;
+        let ms=((format.frames as u64*1000)/format.sample_rate as u64).max(1);
+        self.duration_ms=self.duration_ms.saturating_add(ms);
+        if self.duration_ms>self.ceiling_ms{return Err("Voice synthesis exceeded the expected phrase duration.".into());}
+        // Hash actual PCM, not the RIFF headers, and ignore all-silent blocks.
+        let mut p=12;let mut pcm=&[][..];
+        while p+8<=wav.len(){
+            let size=u32::from_le_bytes(wav[p+4..p+8].try_into().unwrap()) as usize;
+            if &wav[p..p+4]==b"data"{pcm=&wav[p+8..p+8+size];break;}
+            p+=8+size+(size&1);
+        }
+        let mut hash=std::collections::hash_map::DefaultHasher::new();
+        pcm.hash(&mut hash);
+        let active=pcm.chunks_exact(2).any(|s|i16::from_le_bytes([s[0],s[1]]).unsigned_abs()>64);
+        if self.history.len()==96{self.history.pop_front();}
+        self.history.push_back((hash.finish(),ms as u32,active));
+        let n=self.history.len();
+        for period in 1..=(n/3).min(32){
+            let start=n-3*period;
+            let duration:u32=(start..start+period).map(|i|self.history[i].1).sum();
+            if duration<350||!(start..start+period).any(|i|self.history[i].2){continue;}
+            if (0..period).all(|i|self.history[start+i]==self.history[start+period+i]&&self.history[start+i]==self.history[start+2*period+i]){
+                return Err("Repeated voice audio was stopped.".into());
+            }
+        }
+        Ok(())
+    }
+}
 #[derive(Clone)]
 struct Job { id:String, cancelled:Arc<AtomicBool> }
 impl Job {
@@ -266,6 +317,7 @@ impl TalkCoordinator {
                 return Ok(TalkReply{transcript:String::new(),reply:String::new(),wav:Vec::new()});
             }
             state.opening_attempted=true;
+            state.phrase_ledger.clear();
             state.active=Some(job.clone());
         }
         let mut sequence=0u32;let mut total=0usize;
@@ -276,15 +328,18 @@ impl TalkCoordinator {
             let normalized=normalize_spoken_text(&generated);
             let spoken=crate::voice_reply::fit_spoken(&normalized,180).trim().to_owned();
             if spoken.is_empty(){return Err(TalkError::Engine("Opening speech was not available.".into()));}
+            runtime.live_phrase(0,None,&spoken);
+            let mut loop_guard=SpeechLoopGuard::new(&spoken);
             runtime.synthesize_stream(&spoken,job.flags(),&mut |wav|{
                 self.verify(&job).map_err(|e|e.to_string())?;
-                validate_wave(wav).map_err(|e|e.to_string())?;
+                loop_guard.observe(wav)?;
                 total=total.checked_add(wav.len()).ok_or("Opening audio exceeded bounds.")?;
                 if total>4*1024*1024||sequence>=4096{return Err("Opening audio exceeded bounds.".into());}
                 emit(sequence,wav)?;sequence+=1;Ok(())
             }).map_err(TalkError::Engine)?;
             self.verify(&job)?;
             if sequence==0{return Err(TalkError::Engine("Opening speech produced no audio.".into()));}
+            runtime.live_phrase(0,Some(sequence),&spoken);
             Ok(TalkReply{transcript:String::new(),reply:spoken,wav:Vec::new()})
         })();
         let mut state=self.state();
@@ -309,6 +364,7 @@ impl TalkCoordinator {
         {
             let mut state=self.state();
             state.opening_attempted=true;
+            state.phrase_ledger.clear();
             state.pending_opening.take();
             // The player may fail before it can acknowledge completion.
             // Never use an unconfirmed assistant answer to guide a new turn.
@@ -360,10 +416,12 @@ impl TalkCoordinator {
                     self.verify(&job).map_err(|e|e.to_string())?;
                     if streamed_chunks==0{notify(TalkStage::Speaking,"");}
                     let first=streamed_chunks;
+                    runtime.live_phrase(first,None,text);
+                    let mut loop_guard=SpeechLoopGuard::new(&spoken);
                     let mut phrase_bytes=0usize;
                     runtime.synthesize_stream(&spoken,job.flags(),&mut |wav|{
                         self.verify(&job).map_err(|e|e.to_string())?;
-                        validate_wave(wav).map_err(|e|e.to_string())?;
+                        loop_guard.observe(wav)?;
                         phrase_bytes=phrase_bytes.checked_add(wav.len()).filter(|n|*n<=8*1024*1024)
                             .ok_or("Spoken phrase exceeded its bounded audio size.")?;
                         if streamed_chunks>=4096{return Err("Too many speech blocks.".into())}
@@ -373,6 +431,8 @@ impl TalkCoordinator {
                     })?;
                     self.verify(&job).map_err(|e|e.to_string())?;
                     if streamed_chunks==first{return Err("The voice engine produced no audio.".into())}
+                    {let mut state=self.state();if Self::is_current(&state,&job){state.phrase_ledger.push((streamed_chunks,text.to_owned()));}}
+                    runtime.live_phrase(first,Some(streamed_chunks),text);
                     if !delivered.is_empty(){delivered.push(' ');}
                     delivered.push_str(text);
                     Ok(())
@@ -492,15 +552,25 @@ impl TalkCoordinator {
     }
     /// Barge-in cancels active generation or removes the latest unplayed
     /// assistant contribution, while keeping the user's own utterance.
-    pub fn interrupt(&self,request_id:&str) {
+    pub fn interrupt(&self,request_id:&str) {self.interrupt_played(request_id,0);}
+    /// Only fully played phrase ranges can survive a barge-in. A partially
+    /// played phrase has no word timestamps, so do not claim it was spoken.
+    pub fn interrupt_played(&self,request_id:&str,played_through:u32) {
         let mut state=self.state();
-        if state.active.as_ref().is_some_and(|job|job.id==request_id){
-            if let Some(job)=state.active.take(){job.cancel();}
-        } else if state.pending_opening.as_ref().is_some_and(|(id,_)|id==request_id){
-            state.pending_opening.take();
-        } else if state.active.is_none() && state.pending_output.as_deref()==Some(request_id) {
-            state.pending_output=None;
-            if state.history.messages.last().is_some_and(|message|message.role=="assistant"){state.history.messages.pop();}
+        let running=state.active.as_ref().is_some_and(|job|job.id==request_id);
+        let pending=state.active.is_none()&&state.pending_output.as_deref()==Some(request_id);
+        if running||pending{
+            let prefix=state.phrase_ledger.iter().take_while(|(end,_)|*end<=played_through)
+                .map(|(_,text)|text.as_str()).collect::<Vec<_>>().join(" ");
+            if running{if let Some(job)=state.active.take(){job.cancel();}}
+            if pending{
+                state.pending_output=None;
+                if state.history.messages.last().is_some_and(|message|message.role=="assistant"){state.history.messages.pop();}
+            }
+            if !prefix.is_empty(){state.history.messages.push(ChatMessage{role:"assistant",content:prefix});}
+            state.phrase_ledger.clear();
+        }else if state.pending_opening.as_ref().is_some_and(|(id,_)|id==request_id){
+            state.pending_opening.take();state.phrase_ledger.clear();
         }
     }
 
@@ -508,7 +578,7 @@ impl TalkCoordinator {
     /// A delayed completion event cannot finalize any newer turn.
     pub fn output_finished(&self,request_id:&str){
         let mut state=self.state();
-        if state.pending_output.as_deref()==Some(request_id){state.pending_output=None;}
+        if state.pending_output.as_deref()==Some(request_id){state.pending_output=None;state.phrase_ledger.clear();}
         if state.pending_opening.as_ref().is_some_and(|(id,_)|id==request_id){
             state.opening=state.pending_opening.take().map(|(_,message)|message);
         }
@@ -525,7 +595,7 @@ impl TalkCoordinator {
         if let Some(job)=state.active.take(){job.cancel();}
         let pending=state.pending_output.is_some();
         let checkpoint=state.history.checkpoint(pending,true);
-        state.history.clear();state.pending_output=None;state.opening_attempted=false;state.pending_opening=None;state.opening=None;
+        state.history.clear();state.pending_output=None;state.phrase_ledger.clear();state.opening_attempted=false;state.pending_opening=None;state.opening=None;
         checkpoint
     }
     pub fn stop(&self) {let _=self.finish_conversation();}

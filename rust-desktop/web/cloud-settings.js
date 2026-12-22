@@ -33,7 +33,7 @@
     const paintMode=(button,active)=>{if(!button)return;button.className='button cloud-mode-choice'+(active?' is-active':'');button.setAttribute?.('aria-pressed',String(active));};
     paintMode(localMode,!isCloud);paintMode(autoMode,isCloud);
     budget.checked=Boolean(data.settings.freeOnly);if(race)race.checked=data.settings.raceFree!==false;
-    lastRoute.textContent='Last used: '+(data.lastRoute||'Local')+(Number.isFinite(data.firstTextMs)?' · First text: '+data.firstTextMs+' ms':'');
+    lastRoute.textContent='Last used: '+(data.lastRoute||'Local')+(Number.isFinite(data.firstTextMs)?' · First text: '+data.firstTextMs+' ms':'')+(Number.isFinite(data.attemptMs)?' · Cloud attempt: '+data.attemptMs+' ms':'');
     list.replaceChildren();
     const viewFor=config=>data.providers.find(v=>v.provider===config.provider);
     // Bound cards are always grouped above unused providers. Within that

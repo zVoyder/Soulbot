@@ -18,7 +18,6 @@ pub(crate) struct GreetingTicket {
     pub members:BTreeSet<Snowflake>,
     pub kind:GreetingKind,
     epoch:u64,
-    reserved:Instant,
 }
 struct Room {
     route:VoiceRoute,
@@ -164,11 +163,11 @@ impl SocialState {
         self.last_greeting=Some(now);
         self.last_target.retain(|_,time|now.saturating_duration_since(*time)<PERSON_COOLDOWN);
         for id in &targets{self.last_target.insert(*id,now);}
-        Some(GreetingTicket{route:room.route,members:members.clone(),kind,epoch:room.epoch,reserved:now})
+        Some(GreetingTicket{route:room.route,members:members.clone(),kind,epoch:room.epoch})
     }
     pub fn allowed(&self,ticket:&GreetingTicket,consented:&BTreeSet<Snowflake>)->bool{
         self.room.as_ref().is_some_and(|room|room.route==ticket.route&&room.epoch==ticket.epoch&&
-            room.activity<=ticket.reserved&&room.members.as_ref()==Some(&ticket.members)&&consented==&ticket.members)
+            room.members.as_ref()==Some(&ticket.members)&&consented==&ticket.members)
     }
 }
 
@@ -245,7 +244,8 @@ mod tests {
         assert!(social.allowed(&ticket,&ids(&[1,2])));
         assert!(!social.allowed(&ticket,&ids(&[1])));
         social.activity(r,now+QUIET*2+Duration::from_millis(1));
-        assert!(!social.allowed(&ticket,&ids(&[1,2])));
+        // Audio activity alone does not interrupt an authorized greeting.
+        assert!(social.allowed(&ticket,&ids(&[1,2])));
         assert!(social.reserve(now+ROOM_COOLDOWN,&ids(&[1,2])).is_none());
         social.observe(r,Some(ids(&[1,2,3,4])),now+ROOM_COOLDOWN);
         assert!(social.reserve(now+ROOM_COOLDOWN+QUIET,&ids(&[1,2,3,4])).is_none());

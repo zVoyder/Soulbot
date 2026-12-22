@@ -77,6 +77,7 @@ struct ActiveRuntime {
     coordinator:Arc<TalkCoordinator>,
     conversation_ticket:Option<Arc<ConversationTicket>>,
     engine: Arc<DesktopVoiceRuntime>,
+    denoise:Option<Arc<Mutex<soulbot_core::denoise::DeepFilter>>>,
     warm_cancel: Arc<AtomicBool>,
     soul: Arc<str>,
     archive_ticket: Option<ArchiveTicket>,
@@ -224,6 +225,10 @@ struct TalkStatus<'a> {
 #[derive(Clone,Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AudioChunk<'a>{request_id:&'a str,sequence:u32,wav:&'a [u8],streaming:bool}
+
+#[derive(Clone,Serialize)]
+#[serde(rename_all="camelCase")]
+struct ReplyPhrase<'a>{request_id:&'a str,first_sequence:u32,end_sequence:Option<u32>,text:&'a str,model_label:Option<String>}
 
 #[derive(Serialize)]
 struct Reply {
@@ -895,7 +900,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
     };
-    Ok(ActiveRuntime { coordinator:Arc::new(TalkCoordinator::new()),conversation_ticket:None,engine: Arc::new(engine), warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None, person_identity: None,speech_model_label,opening_language })
+    Ok(ActiveRuntime { coordinator:Arc::new(TalkCoordinator::new()),conversation_ticket:None,engine: Arc::new(engine), denoise:None, warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None, person_identity: None,speech_model_label,opening_language })
 }
 
 struct CaptureRuntime<'a> {
@@ -908,6 +913,7 @@ struct CaptureRuntime<'a> {
     person: Option<(&'a DesktopMemory, &'a DesktopPersonRecall)>,
     call_end: &'a AtomicBool,
     model_label: &'a Mutex<Option<String>>,
+    caption: (&'a WebviewWindow, &'a str),
 }
 
 impl CaptureRuntime<'_> {
@@ -941,6 +947,11 @@ fn with_call_intent(mut messages:Vec<ChatMessage>)->Vec<ChatMessage>{
 
 impl TalkRuntime for CaptureRuntime<'_> {
     fn ending_call(&self)->bool { self.call_end.load(Ordering::Acquire) }
+    fn live_phrase(&self,first:u32,end:Option<u32>,text:&str){
+        if self.check().is_err(){return;}
+        let model_label=self.model_label.lock().ok().and_then(|label|label.clone());
+        let _=self.caption.0.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:reply-phrase",ReplyPhrase{request_id:self.caption.1,first_sequence:first,end_sequence:end,text,model_label});
+    }
 
     fn opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
         self.check()?;
@@ -982,8 +993,13 @@ impl TalkRuntime for CaptureRuntime<'_> {
             if !spoken.is_empty(){emit(&spoken)?;response.push_str(&spoken);}
             Ok(())
         };
-        let source=if let Some((source,_))=self.cloud.stream(&scoped,&request.content,cancel,&mut deliver)?{Some(source)}else{
-            self.runtime.stream_for_request(&scoped,&request.content,cancel,&mut deliver)?;
+        let source=if let Some((source,_))=self.cloud.stream_scoped(&scoped,&request.content,cancel,&||self.check().is_ok(),&mut |source|{
+            if let Ok(mut label)=self.model_label.lock(){*label=Some(source.to_owned());}
+        },&mut deliver)?{Some(source)}else{
+            self.runtime.stream_for_request(&scoped,&request.content,cancel,&mut |delta|{
+                if let Some(model)=self.runtime.generated_model(){if let Ok(mut label)=self.model_label.lock(){*label=Some(model);}}
+                deliver(delta)
+            })?;
             self.runtime.generated_model()
         };
         if let Ok(mut label)=self.model_label.lock(){*label=source;}
@@ -1092,8 +1108,11 @@ fn companion_cancel(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String)
     desktop.cancel_companion(Some(&nonce));Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct CaptureStarted{capture_id:u64,denoise_ready:bool}
 #[tauri::command]
-async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String,speech_language:Option<String>) -> Result<u64, String> {
+async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String,speech_language:Option<String>,noise_filter:Option<bool>) -> Result<CaptureStarted, String> {
     require_main(&window)?;
     if desktop.cloud.dialog_active(){return Err("Close the native AI settings dialog before starting Talk.".into());}
     if desktop.companion_host_conflict(){return Err("Stop Discord hosting before starting a local call.".into());}
@@ -1132,6 +1151,8 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     };
     let memory=Arc::clone(&desktop.memory);
     let memory_identity=DesktopMemoryIdentity::from_profile(character.as_ref());
+    let denoise_dir=desktop.engine_resources.as_ref().map(|root|root.join("engines").join("deepfilternet"));
+    let want_denoise=noise_filter==Some(true);
     let result=tauri::async_runtime::spawn_blocking(move || {
         let notes=memory.recall(memory_identity.clone())?;
         let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|"Local time unavailable.")?.as_nanos();
@@ -1141,6 +1162,11 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
         let mut runtime=prepared;
         if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
         runtime.warm_cancel=Arc::clone(&cancel);
+        // A missing/unqualified optional worker never blocks microphone use.
+        if want_denoise{if let (Some(dir),Some(hash))=(denoise_dir.as_ref(),option_env!("SOULBOT_DFN3_WORKER_SHA256")){
+            if let Ok(worker)=soulbot_core::denoise::DeepFilter::start(dir,hash){runtime.denoise=Some(Arc::new(Mutex::new(worker)));}
+        }}
+        if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
         runtime.memory_recall=notes.map(Arc::new);
         runtime.conversation_ticket=conversation.map(Arc::new);
         runtime.person_identity=Some(memory_identity);
@@ -1156,9 +1182,37 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     let mut runtime=result?;
     runtime.archive_ticket=archive_ticket;
     let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:speech-engine",runtime.speech_model_label.clone());
+    let denoise_ready=runtime.denoise.is_some();
     *slot=Some(runtime);
     desktop.active_capture.store(id,Ordering::SeqCst);
-    Ok(id)
+    Ok(CaptureStarted{capture_id:id,denoise_ready})
+}
+
+/// The only permitted input is a bounded sequence of local 48kHz mono frames
+/// for the current capture lease. No model selection, shell, files or network.
+#[tauri::command]
+async fn denoise_capture(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64,samples:Vec<f32>,reset:Option<bool>)->Result<Vec<f32>,String>{
+    require_main(&window)?;
+    use soulbot_core::denoise::{FRAME_SIZE,MAX_BATCH};
+    let reset=reset==Some(true);
+    let invalid=if reset{!samples.is_empty()}else{samples.is_empty()||samples.len()>FRAME_SIZE*MAX_BATCH||samples.len()%FRAME_SIZE!=0||samples.iter().any(|sample|!sample.is_finite()||sample.abs()>1.01)};
+    if capture_id==0||invalid{return Err("Invalid local denoiser input.".into());}
+    let (worker,cancel)={
+        let slot=desktop.runtime_slot();if desktop.active_capture.load(Ordering::Acquire)!=capture_id{return Err("Talk is not active.".into());}
+        let live=slot.as_ref().ok_or("Talk is not active.")?;
+        (Arc::clone(live.denoise.as_ref().ok_or("DeepFilterNet3 is not available in this build.")?),Arc::clone(&live.warm_cancel))
+    };
+    let active=Arc::clone(&desktop.active_capture);
+    tauri::async_runtime::spawn_blocking(move||->Result<Vec<f32>,String>{
+        if active.load(Ordering::Acquire)!=capture_id||cancel.load(Ordering::Acquire){return Err("Talk is not active.".into());}
+        let mut worker=worker.try_lock().map_err(|_|"DeepFilterNet3 is already processing a frame.")?;
+        if reset{worker.reset(&cancel).map_err(|e|e.to_string())?;return Ok(Vec::new());}
+        let mut frames=Vec::with_capacity(samples.len()/FRAME_SIZE);
+        for chunk in samples.chunks_exact(FRAME_SIZE){let mut frame=[0.0;FRAME_SIZE];for (dest,src) in frame.iter_mut().zip(chunk){*dest=src.clamp(-1.0,1.0);}frames.push(frame);}
+        let output=worker.process(&frames,&cancel).map_err(|e|e.to_string())?;
+        if active.load(Ordering::Acquire)!=capture_id||cancel.load(Ordering::Acquire){return Err("Talk is not active.".into());}
+        Ok(output.into_iter().flatten().collect())
+    }).await.map_err(|_|"Local denoiser stopped.".to_owned())?
 }
 
 #[tauri::command]
@@ -1189,7 +1243,7 @@ fn validate_talk_callback(window:&WebviewWindow,request_id:&str)->Result<(),Stri
 
 #[tauri::command]
 fn talk_interrupt(
-    window:WebviewWindow, desktop:State<'_,Desktop>, capture_id:u64, request_id:String,
+    window:WebviewWindow, desktop:State<'_,Desktop>, capture_id:u64, request_id:String,played_through:Option<u32>,
 )->Result<(),String>{
     validate_talk_callback(&window,&request_id)?;
     let slot=desktop.runtime_slot();
@@ -1198,7 +1252,7 @@ fn talk_interrupt(
         // After a barge-in, restore the quick model while the person is still
         // speaking; the capture-level flag cancels warm-up on Stop.
         if let Some(live)=slot.as_ref(){
-            live.coordinator.interrupt(&request_id);
+            live.coordinator.interrupt_played(&request_id,played_through.unwrap_or(0).min(4096));
             let engine=Arc::clone(&live.engine);
             let cancel=Arc::clone(&live.warm_cancel);
             tauri::async_runtime::spawn_blocking(move||{let _=engine.warm(&cancel);});
@@ -1241,7 +1295,7 @@ fn caption_cancel_preview(window:WebviewWindow,desktop:State<'_,Desktop>,capture
     Ok(())
 }
 #[tauri::command]
-async fn asr_prepare(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64,request_id:String,wav:Vec<u8>,verify_interruption:Option<bool>)->Result<bool,String>{
+async fn asr_prepare(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64,request_id:String,wav:Vec<u8>,verify_interruption:Option<bool>)->Result<serde_json::Value,String>{
     validate_talk_callback(&window,&request_id)?;
     if capture_id==0||wav.len()>FRAME_LIMIT{return Err("Invalid local ASR preparation.".into());}
     let format=soulbot_core::validate_wave(&wav).map_err(|_|"Invalid local ASR audio.")?;
@@ -1256,20 +1310,21 @@ async fn asr_prepare(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u
     // local ASR input. The optional probe does only ASR and a read-only
     // turn-taking classification, never starts a conversation or an action.
     let active=Arc::clone(&desktop.active_capture);
-    tauri::async_runtime::spawn_blocking(move||->Result<bool,String>{
+    tauri::async_runtime::spawn_blocking(move||->Result<serde_json::Value,String>{
         if verify_interruption==Some(true){
-            if format.frames<1600||format.frames>480000||active.load(Ordering::SeqCst)!=capture_id||cancel.load(Ordering::Acquire){return Ok(false);}
+            if format.frames<1600||format.frames>480000||active.load(Ordering::SeqCst)!=capture_id||cancel.load(Ordering::Acquire){return Ok(serde_json::json!(false));}
             let text=engine.transcribe(&wav,&cancel)?;
             let accepted=soulbot_core::voice_reply::intentional_interruption(engine.as_ref(),&text,&cancel);
             if accepted && engine.prepared_asr.begin(&wav){engine.prepared_asr.finish(&wav,Ok(text));}
-            return Ok(accepted&&active.load(Ordering::SeqCst)==capture_id&&!cancel.load(Ordering::Acquire));
+            return Ok(serde_json::json!(accepted&&active.load(Ordering::SeqCst)==capture_id&&!cancel.load(Ordering::Acquire)));
         }
-        let Transcriber::Native{runtime,language}=&engine.transcriber else{return Ok(false);};
-        if !runtime.is_accelerated()||cancel.load(Ordering::Acquire)||!engine.prepared_asr.begin(&wav){return Ok(false);}
+        let Transcriber::Native{runtime,language}=&engine.transcriber else{return Ok(serde_json::json!(false));};
+        if !runtime.is_accelerated()||cancel.load(Ordering::Acquire)||!engine.prepared_asr.begin(&wav){return Ok(serde_json::json!(false));}
         let result=runtime.transcribe_audio(&wav,*language,&cancel).map_err(|e|e.to_string());
-        let success=result.is_ok();
+        let preview=result.as_ref().ok().map(|text|text.chars().take(4000).collect::<String>());
         engine.prepared_asr.finish(&wav,result);
-        Ok(success)
+        if active.load(Ordering::SeqCst)!=capture_id||cancel.load(Ordering::Acquire){return Ok(serde_json::json!(false));}
+        Ok(match preview{Some(transcript)=>serde_json::json!({"transcript":transcript}),None=>serde_json::json!(false)})
     }).await.map_err(|_|"Local ASR preparation stopped.".to_owned())?
 }
 #[tauri::command]
@@ -1330,7 +1385,7 @@ async fn companion_greet(window:WebviewWindow,desktop:State<'_,Desktop>,capture_
         let scoped=CaptureRuntime{runtime:&runtime,cloud:&cloud,capture:&active,id:capture_id,
             memory:recall.as_deref().map(|r|(memory.as_ref(),r)),
             conversation:ticket.as_deref().map(|r|(memory.as_ref(),r)),
-            person:person.as_ref().map(|r|(memory.as_ref(),r)),call_end:&no_end,model_label:&model_label};
+            person:person.as_ref().map(|r|(memory.as_ref(),r)),call_end:&no_end,model_label:&model_label,caption:(&window,&request_id)};
         scoped.check()?;
         let language=local_speech_language(Some(language))?.map(|l|l.qwen).unwrap_or("the companion profile or remembered conversation language; otherwise English");
         let greeting=soulbot_core::voice_reply::opening_messages(&soul,language,false,false);
@@ -1389,7 +1444,7 @@ async fn talk(
         };
         let call_end=AtomicBool::new(false);let model_label=Mutex::new(None);
         let scoped_runtime=CaptureRuntime {
-            runtime:&runtime,cloud:&cloud,capture:&active,id:capture_id,call_end:&call_end,model_label:&model_label,
+            runtime:&runtime,cloud:&cloud,capture:&active,id:capture_id,call_end:&call_end,model_label:&model_label,caption:(&window,&request_id),
             memory:memory_recall.as_deref().map(|recall|(memory.as_ref(),recall)),
             conversation:conversation_ticket.as_deref().map(|ticket|(memory.as_ref(),ticket)),
             person:person_recall.as_ref().map(|recall|(memory.as_ref(),recall)),
@@ -2115,7 +2170,7 @@ struct DiscordEvents(AppHandle);
 #[cfg(all(feature="discord",windows))]
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
-struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,speaker_name:Option<String>,role:&'static str,text:&'a str,model_label:Option<&'a str>,persona_revision:String}
+struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,speaker_name:Option<String>,role:&'static str,text:&'a str,model_label:Option<&'a str>,persona_revision:String,caption_id:Option<String>,caption_state:Option<&'static str>}
 #[cfg(all(feature="discord",windows))]
 impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
     fn stage(&self,_speaker:u64,stage:soulbot_core::TalkStage){
@@ -2131,12 +2186,17 @@ impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
         if frame.consent_now()==soulbot_core::discord::VoiceConsent::None{return;}
         // This live-caption callback does not archive text or retain raw audio.
         let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
-            guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),speaker_name:frame.speaker_display_name(),role:"user",text,model_label:None,persona_revision:revision.to_string(),
+            guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),speaker_name:frame.speaker_display_name(),role:"user",text,model_label:None,persona_revision:revision.to_string(),caption_id:None,caption_state:None,
         });
     }
     fn hosted_assistant_caption(&self,channel:soulbot_core::discord::Channel,text:&str,model:Option<&str>,revision:u64){
         let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
-            guild:channel.guild.to_string(),channel:channel.channel.to_string(),speaker:"companion".into(),speaker_name:None,role:"assistant",text,model_label:model,persona_revision:revision.to_string(),
+            guild:channel.guild.to_string(),channel:channel.channel.to_string(),speaker:"companion".into(),speaker_name:None,role:"assistant",text,model_label:model,persona_revision:revision.to_string(),caption_id:None,caption_state:None,
+        });
+    }
+    fn hosted_assistant_caption_update(&self,channel:soulbot_core::discord::Channel,id:u64,state:soulbot_discord::turn_bridge::AssistantCaptionState,text:Option<&str>,model:Option<&str>,revision:u64){
+        let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
+            guild:channel.guild.to_string(),channel:channel.channel.to_string(),speaker:"companion".into(),speaker_name:None,role:"assistant",text:text.unwrap_or(""),model_label:model,persona_revision:revision.to_string(),caption_id:Some(id.to_string()),caption_state:Some(state.as_str()),
         });
     }
 }
@@ -2157,6 +2217,43 @@ async fn discord_invite(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desk
     {let _=(app,desktop);Err("Discord hosting is not included in this build.".into())}
 }
 #[cfg(all(feature="discord",windows))]
+thread_local!{static DISCORD_CLOUD_MODEL:std::cell::RefCell<Option<String>>=const{std::cell::RefCell::new(None)};}
+#[cfg(all(feature="discord",windows))]
+struct DiscordCloudRuntime{inner:Arc<DesktopVoiceRuntime>,cloud:Arc<cloud_service::CloudService>}
+#[cfg(all(feature="discord",windows))]
+impl DiscordCloudRuntime{
+    fn clear_model(){DISCORD_CLOUD_MODEL.with(|slot|*slot.borrow_mut()=None);}
+    fn record_cloud_model(label:&str){DISCORD_CLOUD_MODEL.with(|slot|*slot.borrow_mut()=Some(label.to_owned()));}
+}
+#[cfg(all(feature="discord",windows))]
+impl TalkRuntime for DiscordCloudRuntime{
+    fn generated_model(&self)->Option<String>{DISCORD_CLOUD_MODEL.with(|slot|slot.borrow().clone()).or_else(||self.inner.generated_model())}
+    fn transcribe(&self,wav:&[u8],cancel:&AtomicBool)->Result<String,String>{self.inner.transcribe(wav,cancel)}
+    // Classifiers, summaries, ordinary group replies and memory always stay local.
+    fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{Self::clear_model();self.inner.reply(messages,cancel)}
+    fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{Self::clear_model();self.inner.reply_stream(messages,cancel,emit)}
+    fn opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{Self::clear_model();self.inner.opening_reply(messages,cancel)}
+    fn discord_reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,allow_cloud:&dyn Fn()->bool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
+        Self::clear_model();if !allow_cloud(){return self.inner.reply_stream(messages,cancel,emit);}
+        let request=messages.iter().rev().find(|msg|msg.role=="user").map(|msg|msg.content.as_str()).unwrap_or("");
+        if let Some((label,text))=self.cloud.stream_scoped(messages,request,cancel,allow_cloud,&mut Self::record_cloud_model,emit)?{
+            Self::record_cloud_model(&label);return Ok(text);
+        }
+        if !allow_cloud(){return Err("Discord cloud authorization changed.".into());}
+        self.inner.reply_stream(messages,cancel,emit)
+    }
+    fn discord_opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool,allow_cloud:&dyn Fn()->bool)->Result<String,String>{
+        Self::clear_model();if !allow_cloud(){return self.inner.opening_reply(messages,cancel);}
+        if let Some((label,text))=self.cloud.stream_scoped(messages,"",cancel,allow_cloud,&mut Self::record_cloud_model,&mut |_|Ok(()))?{
+            Self::record_cloud_model(&label);return Ok(text);
+        }
+        if !allow_cloud(){return Err("Discord cloud authorization changed.".into());}
+        self.inner.opening_reply(messages,cancel)
+    }
+    fn synthesize(&self,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{self.inner.synthesize(text,cancel)}
+    fn synthesize_stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{self.inner.synthesize_stream(text,cancel,emit)}
+}
+#[cfg(all(feature="discord",windows))]
 fn transfer_discord_host(app:&AppHandle,desktop:&Desktop,profile:Option<Profile>){
     let Ok(data)=app.path().app_data_dir() else{return};
     let identity=discord_service::HostSelection{
@@ -2167,6 +2264,7 @@ fn transfer_discord_host(app:&AppHandle,desktop:&Desktop,profile:Option<Profile>
     let Some(cancel)=desktop.discord.switch_cancellation(id) else{return};
     let service=Arc::clone(&desktop.discord);
     let library=Arc::clone(&desktop.library);
+    let cloud=Arc::clone(&desktop.cloud);
     let engine_resources=desktop.engine_resources.clone();
     let serial=Arc::clone(&desktop.companion_serial);
     tauri::async_runtime::spawn(async move {
@@ -2182,7 +2280,7 @@ fn transfer_discord_host(app:&AppHandle,desktop:&Desktop,profile:Option<Profile>
                 let prepared=configured_runtime(library,profile,None,&cancel,Arc::clone(&activity),engine_resources)
                     .and_then(|engine|{engine.engine.warm(&cancel)?;Ok(engine)});
                 let result=prepared.map(|engine|{
-                    let runtime:Arc<dyn TalkRuntime>=engine.engine;
+                    let runtime:Arc<dyn TalkRuntime>=Arc::new(DiscordCloudRuntime{inner:engine.engine,cloud:Arc::clone(&cloud)});
                     let config=soulbot_discord::turn_bridge::VoiceTurnConfig{character_name:identity.name,soul:engine.soul.to_string(),opening_language:local_speech_language(Some(engine.opening_language)).ok().flatten().map(|l|l.qwen).unwrap_or("the companion profile or remembered conversation language; otherwise English").into()};
                     let memory=discord_service::MemoryConfig {path:data.join("character-memory.sqlite3"),persona:identity.id};
                     (runtime,config,activity,memory)
@@ -2247,7 +2345,7 @@ async fn start_discord_host(app:AppHandle,desktop:&Desktop,application:soulbot_d
         }
         service.start_discovered(
             application,
-            engine.engine,
+            Arc::new(DiscordCloudRuntime{inner:engine.engine,cloud:Arc::clone(&desktop.cloud)}),
             soulbot_discord::turn_bridge::VoiceTurnConfig{character_name,soul:engine.soul.to_string(),opening_language:local_speech_language(Some(engine.opening_language)).ok().flatten().map(|l|l.qwen).unwrap_or("the companion profile language; otherwise English").into()},
             Arc::new(DiscordEvents(app)),
             activity,
@@ -2302,7 +2400,7 @@ fn main() {
             companion_prepare, companion_cancel, companion_greet,
             capture_end,
             talk_interrupt, talk_output_finished,
-            talk, asr_prepare, caption_preview, caption_cancel_preview,
+            talk, asr_prepare, caption_preview, caption_cancel_preview, denoise_capture,
             mic_test_begin,mic_test_end,voice_studio_capture_begin,voice_studio_capture_end,voice_studio_snapshot,voice_studio_create,voice_studio_preview,voice_studio_remove,characters, save_character, activate_character, delete_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_open_view, memory_set_consent, memory_save_note, memory_forget_note, memory_forget_conversation, memory_clear,

@@ -147,6 +147,20 @@ impl VoiceFrame {
         self.sessions.lock().is_ok_and(|mut session| session.solo_valid(self))
     }
 
+    /// Only the verified application owner in a continuously verified solo
+    /// room may opt into the host's configured cloud intelligence. The
+    /// ordinary live consent is not third-party cloud authorization.
+    pub(crate) fn cloud_owner_now(&self) -> bool {
+        self.sessions.lock().is_ok_and(|mut session|
+            session.owner != 0 && session.owner == self.speaker && session.solo_valid(self))
+    }
+
+    /// No earlier group exchange may be uploaded after a member departs.
+    pub(crate) fn same_cloud_scope(&self,other:&VoiceFrame)->bool{
+        self.same_consent_generation(other)&&self.solo_epoch.is_some()&&
+            self.solo_epoch==other.solo_epoch&&self.cloud_owner_now()
+    }
+
     pub(crate) fn quiet_group_now(&self) -> Option<QuietGroup> {
         self.sessions.lock().ok()?.quiet_group(self)
     }
@@ -178,6 +192,8 @@ struct ConsentEntry {
 }
 
 struct Session {
+    // Verified platform application owner, never a transcript or display name.
+    owner: Snowflake,
     policy: DiscordPolicy,
     route: Option<VoiceRoute>,
     entries: BTreeMap<Snowflake, ConsentEntry>,
@@ -418,6 +434,11 @@ impl VoiceEndpoint {
             session.entries.get(id).is_some_and(|entry|entry.stamp==*stamp))&&
             session.social.allowed(&auth.ticket,&consent)
     }
+    pub(crate) fn greeting_cloud_owner_now(&self,auth:&GreetingAuthorization)->bool {
+        let owner=match self.sessions.lock(){Ok(session)=>session.owner,Err(_)=>return false};
+        owner!=0&&auth.ticket.members.len()==1&&auth.ticket.members.contains(&owner)&&
+            self.greeting_allowed(auth,Instant::now())
+    }
     /// Opening greetings know the verified room without identifying specific
     /// listeners. Reservation/consent is checked again after the cache read.
     pub(crate) fn greeting_room_metadata(&self,auth:&GreetingAuthorization)->Option<RoomMetadata>{
@@ -543,7 +564,7 @@ impl VoiceEndpoint {
         session.active_reply = Some((frame.speaker, handle.clone(), solo_only, contextual.is_some()));
         Some(handle)
     }
-    pub(crate) async fn play_greeting(&self, auth: &GreetingAuthorization, input: songbird::input::Input)
+    pub(crate) async fn play_greeting(&self, auth: &GreetingAuthorization, track: songbird::tracks::Track)
         -> Option<songbird::tracks::TrackHandle>
     {
         let route = auth.ticket.route;
@@ -560,7 +581,7 @@ impl VoiceEndpoint {
             || !auth.stamps.iter().all(|(id,stamp)| session.entries.get(id).is_some_and(|entry| entry.stamp == *stamp))
             || !session.social.allowed(&auth.ticket,&consent)
         { return None; }
-        let handle = call.play_input(input);
+        let handle = call.play(track);
         session.active_greeting = Some((auth.ticket.members.clone(),handle.clone()));
         Some(handle)
     }
@@ -851,6 +872,7 @@ impl VoiceRuntime {
             songbird::Config::default().decode_mode(DecodeMode::Decode(Default::default())),
         );
         let sessions = Arc::new(Mutex::new(Session {
+            owner,
             policy: DiscordPolicy::new(
                 0,
                 owner,
@@ -1430,10 +1452,28 @@ mod tests {
     };
 
     #[test]
+    fn cloud_owner_requires_current_solo_owner_consent_and_roster_epoch(){
+        let (owner,disconnect,newcomer)=test_audio_frame_as(1,1);
+        assert!(owner.cloud_owner_now());
+        assert!(owner.same_cloud_scope(&owner.test_next()));
+        newcomer();
+        assert!(!owner.cloud_owner_now());
+        assert!(!owner.same_cloud_scope(&owner.test_next()));
+        disconnect();
+        assert!(!owner.cloud_owner_now());
+        let (other,_,_)=test_audio_frame_as(1,2);
+        assert!(other.solo_peer_now());
+        assert!(!other.cloud_owner_now());
+        let (group,_,_)=test_audio_frame_as(2,1);
+        assert!(!group.cloud_owner_now());
+        let (unknown,_,_)=test_audio_frame_as(0,1);
+        assert!(!unknown.cloud_owner_now());
+    }
+    #[test]
     fn loaded_durable_contact_requires_current_consent_and_revoke_invalidates_greeting(){
         let mut policy=DiscordPolicy::new(0,1,[10],[CHANNEL]);
         let route=policy.join_voice(CHANNEL,1,true,true).unwrap();
-        let mut session=Session{policy,route:Some(route),entries:BTreeMap::new(),stamp:0,closing:false,
+        let mut session=Session{owner:1,policy,route:Some(route),entries:BTreeMap::new(),stamp:0,closing:false,
             social:SocialState::default(),room_cache:None,room_http:None,contact_store:None,contact_revisions:BTreeMap::new(),contact_epoch:0,voice_consent_store:None,persistent_reads_disabled:false,active_reply:None,active_greeting:None,consent_revisions:BTreeMap::new()};
         let account=3;
         let now=Instant::now();
@@ -1532,6 +1572,7 @@ mod tests {
         let mut policy = DiscordPolicy::new(0, 1, [10], [CHANNEL]);
         let route = policy.join_voice(CHANNEL, 1, true, true).unwrap();
         let sessions = Arc::new(Mutex::new(Session {
+            owner:1,
             policy,
             route: Some(route),
             entries: BTreeMap::new(),
@@ -1693,14 +1734,18 @@ pub(crate) fn test_frame_with_roster(solo:bool) -> (Arc<VoiceFrame>, impl Fn(), 
 }
 #[cfg(test)]
 pub(crate) fn test_audio_frame(humans:usize) -> (Arc<VoiceFrame>, impl Fn(), impl Fn()) {
+    test_audio_frame_as(humans,2)
+}
+#[cfg(test)]
+pub(crate) fn test_audio_frame_as(humans:usize,speaker:Snowflake) -> (Arc<VoiceFrame>, impl Fn(), impl Fn()) {
     let source = Channel {
         guild: 10,
         channel: 100,
     };
-    let speaker = 2;
     let mut policy = DiscordPolicy::new(0, 1, [10], [source]);
     let route = policy.join_voice(source, 1, true, true).unwrap();
     let mut state = Session {
+        owner:1,
         policy,
         route: Some(route),
         entries: BTreeMap::new(),

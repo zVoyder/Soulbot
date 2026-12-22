@@ -783,6 +783,14 @@ body { min-width:0; }
 .talk-call[data-call-active="true"]:hover:not(:disabled){background:#c05a63;border-color:#f18a90;}
 .talk-call .call-icon-end,.talk-call[data-call-active="true"] .call-icon-start{display:none;}
 .talk-call[data-call-active="true"] .call-icon-end{display:block;}
+/* Make the live/muted state unambiguous without relying on colour alone. */
+#mute-mic .mic-icon-muted,#mute-mic[aria-pressed="true"] .mic-icon-live{display:none;}
+#mute-mic[aria-pressed="true"] .mic-icon-muted{display:block;}
+#mute-mic:not(:disabled)[aria-pressed="false"]{color:#b9f4d0;background:#254b3b;border-color:#65bd95;box-shadow:0 0 12px #65bd9525;}
+#mute-mic:not(:disabled)[aria-pressed="false"]:hover{background:#356449;border-color:#a8eac5;}
+#mute-mic:not(:disabled)[aria-pressed="true"]{color:#ffe09b;background:#463922;border-color:#d6aa59;box-shadow:0 0 12px #d6aa5930;}
+#mute-mic:not(:disabled)[aria-pressed="true"]:hover{background:#604a27;border-color:#ffe09b;}
+
 .caption-tools .caption-link:disabled{visibility:hidden;}
 @media(max-height:570px){.talk-control{height:46px;width:46px;min-width:46px;}}
 /* Empty captions do not reserve a large invisible box or displace Souly. */
@@ -855,6 +863,9 @@ body { min-width:0; }
 #screen-talk .caption-scroll{height:clamp(110px,26vh,280px);scrollbar-width:none;scrollbar-gutter:auto;}
 #screen-talk .caption-scroll::-webkit-scrollbar{display:none;}
 #screen-talk .caption-scroll[data-at-top="false"]{mask-image:linear-gradient(to bottom,transparent 0%,#000 29%,#000 100%);}
+/* Following live conversation always keeps the graceful top fade, even if
+   the scroll position is still zero because a short conversation fits. */
+#screen-talk .caption-scroll[data-follow="true"]{-webkit-mask-image:linear-gradient(to bottom,transparent 0%,#000 29%,#000 100%);mask-image:linear-gradient(to bottom,transparent 0%,#000 29%,#000 100%);}
 #screen-talk .caption-scroll[data-at-top="false"][data-follow="false"]{mask-image:linear-gradient(to bottom,transparent 0%,#000 25%,#000 87%,transparent 100%);}
 #screen-talk .caption-scroll:focus-visible{outline:2px solid #a9f4c8;outline-offset:-2px;border-radius:4px;}
 #screen-talk .caption-content{padding-inline:clamp(10px,2.4vw,27px);}
@@ -919,13 +930,13 @@ body { min-width:0; }
 .cloud-free-toggle input[type="checkbox"]{width:16px;height:16px;flex:0 0 16px;min-width:16px;max-width:16px;margin:0;padding:0;accent-color:var(--accent)}
 @media (max-width:440px){.cloud-mode-row{grid-template-columns:1fr;gap:8px}.cloud-mode-row .cloud-free-toggle{min-height:32px}}
 
-/* A right-aligned, non-intrusive badge identifies the actual text model. */
-.caption-entries li[data-model="true"]{grid-template-columns:minmax(0,1fr) minmax(0,auto);column-gap:12px;align-items:center;}
-.caption-entries li[data-model="true"]>.role{grid-column:1;grid-row:1;}
-.caption-entries li[data-model="true"]>span:nth-child(2){grid-column:1;grid-row:2;min-width:0;}
-.caption-entries .caption-model{grid-column:2;grid-row:1 / span 2;justify-self:end;align-self:center;max-width:min(38vw,155px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.66rem;font-weight:550;color:#a6bcaf;letter-spacing:.015em;text-align:right;}
-.caption-entries .caption-model::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:#a6e9c2;margin-right:6px;vertical-align:1px;}
-@media (max-width:480px){.caption-entries li[data-model="true"]{grid-template-columns:minmax(0,1fr) minmax(0,auto);column-gap:8px;}.caption-entries .caption-model{max-width:96px;font-size:.62rem;}}
+/* Keep the original one-column message layout; model metadata is a fixed
+   right-edge overlay of the speaker header, never a second text column. */
+.caption-entries li[data-model="true"]{position:relative;}
+.caption-entries li[data-model="true"]>.role{padding-right:min(46%,180px);overflow-wrap:anywhere;}
+.caption-entries .caption-model{position:absolute;right:6px;top:0;max-width:min(46%,180px);padding-right:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.66rem;font-weight:550;color:#a6bcaf;letter-spacing:.015em;text-align:right;line-height:1.55;}
+.caption-entries .caption-model::after{content:"";position:absolute;right:0;top:50%;transform:translateY(-50%);width:6px;height:6px;border-radius:50%;background:#a6e9c2;}
+@media (max-width:480px){.caption-entries .caption-model{max-width:min(46%,128px);font-size:.62rem;}.caption-entries li[data-model="true"]>.role{padding-right:min(46%,128px);}}
 
 .cloud-provider-header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}
 .cloud-provider-badge{font-size:.72rem;display:inline-flex;align-items:center;gap:6px;color:#93a69c;}
@@ -943,3 +954,26 @@ body { min-width:0; }
 .cloud-mode-buttons{display:flex;gap:7px;flex-wrap:wrap;}
 .cloud-mode-choice{flex:1 1 124px;color:#a6bcaf;border:1px solid #3a5545;background:#16241b;font-size:.81rem;min-height:40px;}
 .cloud-mode-choice.is-active{color:#d7f6e5;background:#234b37;border-color:#76c6a0;box-shadow:0 0 11px #8bd1a331,inset 0 0 8px #97d8ae17;}
+
+/* A single square coordinate space keeps Souly, glow and animated light
+   coincident even when the central grid is vertically compressed. */
+#screen-talk .voice-orb{display:block;position:relative;aspect-ratio:1 / 1;height:auto;min-height:0;align-self:center;justify-self:center;flex:none;isolation:isolate;}
+#screen-talk .voice-orb .talk-avatar{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:49%;height:49%;margin:0;display:grid;place-items:center;}
+#screen-talk .voice-glow{position:absolute;inset:-8%;border:0;border-radius:50%;transform-origin:50% 50%;background:radial-gradient(circle,color-mix(in srgb,var(--voice-tint) 24%,transparent) 6%,color-mix(in srgb,var(--voice-tint) 12%,transparent) 38%,transparent 72%);transform:scale(calc(1 + var(--voice-level)*.20));}
+#screen-talk .voice-glow::before,#screen-talk .voice-glow::after{content:"";position:absolute;inset:0;border-radius:50%;pointer-events:none;transform-origin:center;}
+#screen-talk .voice-glow::before{background:conic-gradient(from 25deg,transparent 0deg,color-mix(in srgb,var(--voice-tint) 15%,transparent) 43deg,color-mix(in srgb,var(--voice-tint) 52%,transparent) 105deg,transparent 166deg,color-mix(in srgb,var(--voice-tint) 35%,transparent) 235deg,color-mix(in srgb,var(--voice-tint) 11%,transparent) 298deg,transparent 360deg);-webkit-mask-image:radial-gradient(circle,transparent 14%,#000 37%,#000 46%,transparent 71%);mask-image:radial-gradient(circle,transparent 14%,#000 37%,#000 46%,transparent 71%);filter:blur(clamp(3px,1.2vw,9px));animation:aura-fluid-spin 9s linear infinite;}
+#screen-talk .voice-glow::after{inset:6%;background:radial-gradient(ellipse at 29% 42%,color-mix(in srgb,var(--voice-tint) 36%,transparent),transparent 44%),radial-gradient(ellipse at 76% 57%,color-mix(in srgb,var(--voice-tint) 30%,transparent),transparent 42%),radial-gradient(ellipse at 48% 79%,color-mix(in srgb,var(--voice-tint) 19%,transparent),transparent 41%);-webkit-mask-image:radial-gradient(circle,transparent 12%,#000 33%,#000 51%,transparent 72%);mask-image:radial-gradient(circle,transparent 12%,#000 33%,#000 51%,transparent 72%);filter:blur(clamp(5px,1.8vw,15px));animation:aura-fluid-drift 6.8s ease-in-out infinite alternate;}
+#screen-talk .aura-ring{border:0;transform-origin:center;}
+#screen-talk .aura-ring-inner{background:radial-gradient(circle,transparent 56%,color-mix(in srgb,var(--voice-tint) 12%,transparent) 63%,transparent 73%);opacity:calc(.12 + var(--voice-level)*.28);}
+#screen-talk .aura-ring-outer{background:conic-gradient(from 0deg,transparent 0deg,color-mix(in srgb,var(--voice-tint) 29%,transparent) 75deg,transparent 145deg,color-mix(in srgb,var(--voice-tint) 13%,transparent) 238deg,transparent 360deg);-webkit-mask-image:radial-gradient(circle,transparent 51%,#000 62%,transparent 73%);mask-image:radial-gradient(circle,transparent 51%,#000 62%,transparent 73%);filter:blur(4px);opacity:calc(.10 + var(--voice-level)*.30);}
+@keyframes aura-fluid-spin{from{transform:rotate(0deg) scale(.98)}to{transform:rotate(360deg) scale(.98)}}
+@keyframes aura-fluid-drift{0%{transform:rotate(0deg) scale(.94);opacity:.60}55%{transform:rotate(-74deg) scale(1.05);opacity:.84}100%{transform:rotate(-155deg) scale(.98);opacity:.70}}
+@media(max-height:500px){#screen-talk .voice-orb{margin-block:4px;max-width:calc(100% - 24px);}}
+@media(prefers-reduced-motion:reduce){#screen-talk .voice-glow::before,#screen-talk .voice-glow::after{animation:none;transform:none;}}
+
+/* A real shader replaces the procedural CSS fallback only after a frame
+   rendered successfully. The canvas and mascot share a center. */
+#screen-talk .voice-aura-canvas{position:absolute;inset:-8%;width:116%;height:116%;display:block;opacity:0;pointer-events:none;z-index:-1;transform-origin:center;}
+#screen-talk .voice-orb[data-shader-ready="true"] .voice-aura-canvas{opacity:1;}
+#screen-talk .voice-orb[data-shader-ready="true"] .voice-glow,#screen-talk .voice-orb[data-shader-ready="true"] .aura-ring{display:none;animation-play-state:paused;}
+#screen-talk .voice-orb[data-aura-paused="true"] .voice-glow,#screen-talk .voice-orb[data-aura-paused="true"] .voice-glow::before,#screen-talk .voice-orb[data-aura-paused="true"] .voice-glow::after,#screen-talk .voice-orb[data-aura-paused="true"] .aura-ring{animation-play-state:paused!important;}

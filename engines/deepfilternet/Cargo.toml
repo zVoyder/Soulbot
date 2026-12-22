@@ -1,0 +1,11 @@
+[package]
+name = "soulbot-dfn3-worker"
+version = "0.1.0"
+edition = "2021"
+publish = false
+[dependencies]
+deep_filter = { path = "../DeepFilterNet-0.5.6/libDF", default-features=false, features=["tract"] }
+ndarray = "0.15"
+[[bin]]
+name = "soulbot-dfn3-worker"
+path = "worker.rs"

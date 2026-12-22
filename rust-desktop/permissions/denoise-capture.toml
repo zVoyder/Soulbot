@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-denoise-capture"
+description = "Filter bounded 48kHz local PCM only for the existing active capture lease. No file, network, or executable selection."
+commands.allow = ["denoise_capture"]

@@ -13,7 +13,7 @@ use soulbot_core::discord::{Snowflake, VoiceConsent, VoiceRoute};
 use soulbot_core::{validate_wave, ChatMessage, TalkRuntime, TalkStage};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool,AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU8,AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self,Receiver,Sender,error::TrySendError};
@@ -38,6 +38,15 @@ const CONTEXT_DECISION_LIMIT: Duration = Duration::from_secs(3);
 const CONTEXT_COOLDOWN: Duration = Duration::from_secs(12);
 const OUTPUT_BLOCK_LIMIT:usize=16*1024*1024;
 
+/// One UI-only caption lifecycle, keyed independently of text or persona.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum AssistantCaptionState { Preview, Complete, Retract }
+impl AssistantCaptionState{
+    pub fn as_str(self)->&'static str{match self{Self::Preview=>"preview",Self::Complete=>"complete",Self::Retract=>"retract"}}
+}
+static NEXT_CAPTION_ID:AtomicU64=AtomicU64::new(1);
+fn next_caption_id()->u64{NEXT_CAPTION_ID.fetch_add(1,Ordering::Relaxed)}
+
 /// Runs only on the Rust host. Event implementations should be nonblocking and
 /// avoid retaining raw audio or sensitive text beyond current permissions.
 pub trait VoiceTurnEvents: Send + Sync + 'static {
@@ -49,10 +58,19 @@ pub trait VoiceTurnEvents: Send + Sync + 'static {
     fn hosted_transcript(&self,authorization:&VoiceFrame,text:&str,_revision:u64){
         self.transcript(authorization,text);
     }
-    /// Only actual completed assistant playback is published as a caption.
+    /// UI-only phrase preview, emitted once when authorized playback starts.
+    /// Completion and conversation memory are recorded separately.
     fn assistant_caption(&self,_channel:soulbot_core::discord::Channel,_text:&str,_model:Option<&str>){}
     fn hosted_assistant_caption(&self,channel:soulbot_core::discord::Channel,text:&str,model:Option<&str>,_revision:u64){
         self.assistant_caption(channel,text,model);
+    }
+    /// Only previews carry text/model. Complete keeps the existing preview,
+    /// retract removes it; neither supplies content to a stale recipient.
+    fn assistant_caption_update(&self,channel:soulbot_core::discord::Channel,_id:u64,state:AssistantCaptionState,text:Option<&str>,model:Option<&str>){
+        if state==AssistantCaptionState::Preview{if let Some(text)=text{self.assistant_caption(channel,text,model);}}
+    }
+    fn hosted_assistant_caption_update(&self,channel:soulbot_core::discord::Channel,_id:u64,state:AssistantCaptionState,text:Option<&str>,model:Option<&str>,revision:u64){
+        if state==AssistantCaptionState::Preview{if let Some(text)=text{self.hosted_assistant_caption(channel,text,model,revision);}}
     }
     /// A fixed, content-free reason for a consented turn that could not reply.
     fn failure(&self, _reason: VoiceTurnFailure) {}
@@ -221,13 +239,21 @@ impl PcmBlock {
         RawAdapter::new(Cursor::new(self.raw),self.rate,u32::from(self.channels)).into()
     }
 }
+#[cfg(test)]
 fn native_audio(wav:&[u8])->Option<Input>{Some(PcmBlock::from_wave(wav)?.input())}
 
 /// A bounded channel of complete PCM blocks, not a blocking MediaSource.
 /// Songbird's mixer never waits for the TTS producer to provide future samples.
 #[derive(Clone,Debug,Eq,PartialEq)]
 struct SpokenCaption {text:String, model:Option<String>}
-struct OutputBlock { input:Input, duration:Duration, caption:Option<SpokenCaption> }
+struct OutputBlock {
+    input:Input, duration:Duration,
+    phrase_id:u64,
+    caption:Option<SpokenCaption>,
+    echo_text:Option<String>,
+    completed_phrase:Option<String>,
+    user_text:Option<String>,
+}
 fn send_block(sender:&Sender<OutputBlock>,auth:&Authorization,mut input:OutputBlock)->Result<(),String>{
     loop{
         if !auth.allowed(){return Err("Discord voice turn cancelled.".into());}
@@ -239,32 +265,48 @@ fn send_block(sender:&Sender<OutputBlock>,auth:&Authorization,mut input:OutputBl
     }
 }
 struct BlockBuffer<'a> {
-    pending:Option<PcmBlock>, sent:usize, auth:&'a Authorization, emit:&'a mut dyn FnMut(OutputBlock)->Result<(),String>,
+    pending:Option<PcmBlock>, sent:usize, auth:&'a Authorization,
+    emit:&'a mut dyn FnMut(OutputBlock)->Result<(),String>,
+    transcript:&'a str, phrase:Option<SpokenCaption>, phrase_id:u64, phrase_started:bool,
 }
 impl BlockBuffer<'_>{
+    fn begin_phrase(&mut self,text:&str,model:Option<String>){
+        debug_assert!(self.pending.is_none()&&self.phrase.is_none());
+        self.phrase=Some(SpokenCaption{text:text.to_owned(),model});
+        self.phrase_id=next_caption_id();
+        self.phrase_started=false;
+    }
     fn push(&mut self,wav:&[u8])->Result<(),String>{
         if !self.auth.allowed(){return Err("Discord voice turn cancelled.".into());}
         let chunk=PcmBlock::from_wave(wav).ok_or("Invalid Discord PCM output.")?;
-        // Hold one pending block until the next chunk or phrase-end signal.
-        // This lets only the final block carry the actual spoken phrase, so
-        // captions appear after that phrase truly finishes playback.
+        // Buffer enough PCM to avoid audible gaps. Only the first block
+        // carries a preview; every block carries echo context, and only the
+        // final block can establish that the complete phrase was played.
         let target=if self.sent==0{160}else{320};
         if self.pending.as_ref().is_some_and(|pending|!pending.compatible(&chunk)||pending.milliseconds()>=target){
-            self.flush(None)?;
+            self.flush(false)?;
         }
         if let Some(pending)=self.pending.as_mut(){pending.raw.extend_from_slice(&chunk.raw);}
         else{self.pending=Some(chunk);}
         Ok(())
     }
-    fn finish_phrase(&mut self,text:&str,model:Option<String>)->Result<(),String>{
+    fn finish_phrase(&mut self)->Result<(),String>{
         if self.pending.is_none(){return Err("Voice synthesis returned no audio for the phrase.".into());}
-        self.flush(Some(SpokenCaption{text:text.to_owned(),model}))
+        self.flush(true)?;
+        self.phrase=None;
+        Ok(())
     }
-    fn flush(&mut self,caption:Option<SpokenCaption>)->Result<(),String>{
+    fn flush(&mut self,last:bool)->Result<(),String>{
         if let Some(block)=self.pending.take(){
             if !self.auth.allowed(){return Err("Discord voice turn cancelled.".into());}
+            let phrase=self.phrase.as_ref().ok_or("Missing Discord phrase metadata.")?;
             let duration=Duration::from_millis(block.milliseconds() as u64);
-            (self.emit)(OutputBlock{input:block.input(),duration,caption})?;
+            let caption=(!self.phrase_started).then(||phrase.clone());
+            let echo_text=Some(phrase.text.clone());
+            let completed_phrase=last.then(||phrase.text.clone());
+            let user_text=(self.sent==0).then(||self.transcript.to_owned());
+            (self.emit)(OutputBlock{input:block.input(),duration,phrase_id:self.phrase_id,caption,echo_text,completed_phrase,user_text})?;
+            self.phrase_started=true;
             self.sent+=1;
         }
         Ok(())
@@ -284,7 +326,12 @@ struct ContextCandidate { ticket: QuietGroup, recent: Vec<ChatMessage> }
 
 impl Authorization {
     fn allowed(&self) -> bool {
-        if self.cancelled.load(Ordering::Acquire) { return false; }
+        !self.cancelled.load(Ordering::Acquire)&&self.scope_allowed()
+    }
+
+    /// Check consent/route/context without the local cancellation signal:
+    /// a semantic interruption may retain already fully played phrases.
+    fn scope_allowed(&self) -> bool {
         let Ok(context) = self.context.lock().map(|value| *value) else { return false; };
         if let Some(guard) = context {
             return guard.deadline.is_none_or(|deadline| Instant::now() < deadline)
@@ -383,16 +430,26 @@ async fn action_worker(mut queue:Receiver<TextAction>,endpoint:VoiceEndpoint,run
         if !cancelled.load(Ordering::Acquire){events.action(state);}
     }
 }
+#[derive(Clone)]
+enum EarlyTarget { Reply(Arc<AtomicBool>), Greeting(Arc<()>) }
+impl EarlyTarget{
+    fn matches(&self,reply:Option<&Arc<AtomicBool>>,greeting:Option<&Arc<()>>)->bool{
+        match self{
+            Self::Reply(target)=>reply.is_some_and(|active|Arc::ptr_eq(target,active)),
+            Self::Greeting(target)=>greeting.is_some_and(|active|Arc::ptr_eq(target,active)),
+        }
+    }
+}
 struct OverlapProbe{
     frame:Arc<VoiceFrame>, wave:Vec<u8>, ended:Instant, cancelled:Arc<AtomicBool>,
     // A partial probe may stop only the response that was active when the
     // partial was started, never a later answer. It never submits a reply.
-    early_target:Option<Arc<AtomicBool>>,
+    early_target:Option<EarlyTarget>,
     worker:JoinHandle<Option<String>>,
 }
 impl Drop for OverlapProbe{fn drop(&mut self){self.cancelled.store(true,Ordering::Release);}}
 fn start_probe(runtime:&Arc<dyn TalkRuntime>,frame:Arc<VoiceFrame>,wave:Vec<u8>,ended:Instant,
-    name:String,followup:bool,echo:Option<String>,early_target:Option<Arc<AtomicBool>>)->OverlapProbe{
+    name:String,followup:bool,echo:Option<String>,early_target:Option<EarlyTarget>)->OverlapProbe{
     let local=Arc::clone(runtime);
     let voice=Arc::clone(&frame);
     let cancelled=Arc::new(AtomicBool::new(false));
@@ -406,6 +463,27 @@ fn start_probe(runtime:&Arc<dyn TalkRuntime>,frame:Arc<VoiceFrame>,wave:Vec<u8>,
     });
     OverlapProbe{frame,wave,ended,cancelled,early_target,worker}
 }
+#[derive(Default)]
+struct CaptionPreview { active:Option<(soulbot_core::discord::Channel,u64)> }
+impl CaptionPreview{
+    fn show(&mut self,channel:soulbot_core::discord::Channel,id:u64,caption:&SpokenCaption,events:&dyn VoiceTurnEvents){
+        if self.active==Some((channel,id)){return;}
+        self.retract(events);
+        self.active=Some((channel,id));
+        events.assistant_caption_update(channel,id,AssistantCaptionState::Preview,Some(&caption.text),caption.model.as_deref());
+    }
+    fn complete(&mut self,id:u64,events:&dyn VoiceTurnEvents){
+        if self.active.is_some_and(|(_,active)|active==id){
+            let (channel,id)=self.active.take().unwrap();
+            events.assistant_caption_update(channel,id,AssistantCaptionState::Complete,None,None);
+        }
+    }
+    fn retract(&mut self,events:&dyn VoiceTurnEvents){
+        if let Some((channel,id))=self.active.take(){
+            events.assistant_caption_update(channel,id,AssistantCaptionState::Retract,None,None);
+        }
+    }
+}
 struct Job {
     authorization: Authorization,
     worker: Option<JoinHandle<Option<Turn>>>,
@@ -414,11 +492,17 @@ struct Job {
     finished:bool,
     started:bool,
     uses_recent:bool,
+    interrupted:bool,
+    played:PlayedPrefix,
+    preview:CaptionPreview,
 }
 
 impl Job{
-    fn cancel_output(&mut self){
+    fn cancel_output(&mut self,events:&dyn VoiceTurnEvents){
         self.authorization.cancel();self.output.close();
+        // This is a content-free correction, keyed to this exact slot.
+        // Can safely retract on revocation without re-disclosing text.
+        self.preview.retract(events);
         // Never retain queued old speech after an interruption or revocation.
         while self.output.try_recv().is_ok(){}
     }
@@ -436,13 +520,39 @@ struct Turn {
     reply: String,
 }
 
+/// UI previews and synthesized text are not memory. Only the final PCM
+/// block's observed natural completion adds a phrase to this prefix.
+#[derive(Default)]
+struct PlayedPrefix { transcript:Option<String>, text:String }
+impl PlayedPrefix{
+    fn admitted(&mut self,transcript:Option<String>){
+        if self.transcript.is_none(){self.transcript=transcript;}
+    }
+    fn complete(&mut self,phrase:String){
+        if phrase.is_empty(){return;}
+        if !self.text.is_empty(){self.text.push(' ');}
+        self.text.push_str(&phrase);
+    }
+    fn observe_end(&mut self,marker:&mut Option<String>,natural:bool,authorized:bool){
+        if natural&&authorized{
+            if let Some(phrase)=marker.take(){self.complete(phrase);}
+        }
+    }
+    fn take_turn(&mut self)->Option<Turn>{
+        if self.text.is_empty(){return None;}
+        Some(Turn{transcript:self.transcript.take()?,reply:std::mem::take(&mut self.text)})
+    }
+}
+
 struct Playback {
     authorization: Authorization,
     track: TrackHandle,
     uses_recent: bool,
     ended: Arc<AtomicU8>,
     deadline: Instant,
-    caption:Option<SpokenCaption>,
+    phrase_id:u64,
+    echo_text:Option<String>,
+    completed_phrase:Option<String>,
 }
 
 impl Drop for Playback {
@@ -462,33 +572,72 @@ impl EventHandler for TrackCompletion{
         None
     }
 }
-fn prepared_track(block:OutputBlock)->(Track,Arc<AtomicU8>,Duration,Option<SpokenCaption>){
+fn tracked_audio(input:Input)->(Track,Arc<AtomicU8>){
     let ended=Arc::new(AtomicU8::new(0));
-    let mut track=Track::new(block.input);
+    let mut track=Track::new(input);
     for event in [TrackEvent::End,TrackEvent::Error]{
         track.events.add_event(EventData::new(Event::Track(event),TrackCompletion(Arc::clone(&ended))),Duration::ZERO);
     }
-    (track,ended,block.duration,block.caption)
+    (track,ended)
+}
+fn prepared_track(block:OutputBlock)->(Track,Arc<AtomicU8>,Duration,u64,Option<SpokenCaption>,Option<String>,Option<String>,Option<String>){
+    let (track,ended)=tracked_audio(block.input);
+    (track,ended,block.duration,block.phrase_id,block.caption,block.echo_text,block.completed_phrase,block.user_text)
+}
+
+fn record_completed_phrase(job:&mut Job,playback:&mut Playback,endpoint:&VoiceEndpoint,events:&dyn VoiceTurnEvents){
+    let authorized=Arc::ptr_eq(&job.authorization.cancelled,&playback.authorization.cancelled)&&job.authorization.allowed()&&
+        (!job.uses_recent||endpoint.reciprocal_allowed(job.authorization.frame.route(),job.authorization.frame.speaker));
+    let natural=playback.ended.load(Ordering::Acquire)==1;
+    let final_block=playback.completed_phrase.is_some();
+    job.played.observe_end(&mut playback.completed_phrase,natural,authorized);
+    if natural&&authorized&&final_block{job.preview.complete(playback.phrase_id,events);}
 }
 
 struct GreetingJob {
     authorization:GreetingAuthorization,
+    identity:Arc<()>,
     cancelled:Arc<AtomicBool>,
-    worker:Option<JoinHandle<Option<(Input,SpokenCaption)>>>,
+    worker:Option<JoinHandle<Option<(Input,Duration,SpokenCaption)>>>,
 }
 impl Drop for GreetingJob {
     fn drop(&mut self){self.cancelled.store(true,Ordering::Release);}
 }
 struct GreetingPlayback {
     authorization:GreetingAuthorization,
+    identity:Arc<()>,
     track:TrackHandle,
     caption:SpokenCaption,
+    preview:CaptionPreview,
+    phrase_id:u64,
+    ended:Arc<AtomicU8>,
+    deadline:Instant,
 }
 impl Drop for GreetingPlayback {
     fn drop(&mut self){let _=self.track.stop();}
 }
 fn stop_greeting(playing:&mut Option<GreetingPlayback>,events:&dyn VoiceTurnEvents){
-    if let Some(greeting)=playing.take(){let speaker=greeting.authorization.speaker();drop(greeting);events.stage(speaker,TalkStage::Idle);}
+    if let Some(mut greeting)=playing.take(){
+        let speaker=greeting.authorization.speaker();
+        greeting.preview.retract(events);
+        drop(greeting);
+        events.stage(speaker,TalkStage::Idle);
+    }
+}
+
+async fn fade_semantic_interruption(
+    playing:&mut Option<Playback>, greeting:&mut Option<GreetingPlayback>, events:&dyn VoiceTurnEvents
+){
+    // Songbird exposes frame-granular volume, not a sample ramp. Attenuate
+    // only the existing track for one 20ms mixer frame, then stop it.
+    // Scope/consent revocation still uses immediate hard stop. No new audio
+    // can start on the scheduler during this short, bounded transition.
+    let mut fading=false;
+    if let Some(active)=playing.as_ref(){fading|=active.track.set_volume(0.25).is_ok();}
+    if let Some(active)=greeting.as_ref(){fading|=active.track.set_volume(0.25).is_ok();}
+    if fading{tokio::time::sleep(Duration::from_millis(20)).await;}
+    stop_playback(playing,events);
+    stop_greeting(greeting,events);
 }
 
 struct Recent {
@@ -572,7 +721,7 @@ fn evaluate(
     contextual: Option<ContextCandidate>,
     emit:&mut dyn FnMut(OutputBlock)->Result<(),String>,
 ) -> Option<Turn> {
-    evaluate_prepared(runtime,config,events,authorization,wave,None,recent,contextual,None,emit)
+    evaluate_prepared(runtime,config,events,authorization,wave,None,recent,contextual,None,None,emit)
 }
 
 const DISCORD_CAPABILITIES:&str="Available Discord voice actions: answer by speaking in the current room; on an explicit request, post literal dictated text or the last delivered authorized reply in this voice room's associated text chat; summarize the requesting participant's authorized conversation here; an exact named text channel in this same server may receive explicitly dictated text only when requested by the authenticated host and both accounts have current permission. If the destination or text is unclear, ask the speaker for it. Never claim successful posting until Discord confirms; queued is not sent. Do not claim access to private DMs, other servers, unavailable channels, member moderation, or other unsupported actions.";
@@ -600,6 +749,7 @@ fn evaluate_prepared(
     recent: Option<Vec<ChatMessage>>,
     contextual: Option<ContextCandidate>,
     action:Option<(Sender<TextAction>,Option<SummaryHistory>)>,
+    cloud_history:Option<SummaryHistory>,
     emit:&mut dyn FnMut(OutputBlock)->Result<(),String>,
 ) -> Option<Turn> {
     let speaker = authorization.frame.speaker;
@@ -631,8 +781,11 @@ fn evaluate_prepared(
     }
     // Extended memory is only presented in a verified one-person room.
     // The existing authorization fence stops playback if that room changes.
+    let cloud_scope=authorization.frame.cloud_owner_now();
+    if cloud_scope{authorization.solo_only.store(true,Ordering::Release);}
     let extended=if authorization.frame.solo_peer_now(){
-        let messages=action.as_ref().and_then(|(_,history)|history.as_ref()).map(|h|h.conversation_context(&transcript)).unwrap_or_default();
+        let history=if cloud_scope{cloud_history.as_ref()}else{action.as_ref().and_then(|(_,history)|history.as_ref())};
+        let messages=history.map(|h|h.conversation_context(&transcript)).unwrap_or_default();
         if !messages.is_empty(){authorization.solo_only.store(true,Ordering::Release);}
         messages
     }else{Vec::new()};
@@ -672,7 +825,9 @@ fn evaluate_prepared(
         content: format!("{}\n{}",config.soul.chars().take(8000).collect::<String>(),discord_environment(metadata.as_ref())),
     }];
     prompt[0].content.push_str("\n\n");prompt[0].content.push_str(action_context);
-    if extended.is_empty(){prompt.extend(recent.unwrap_or_default());}
+    if extended.is_empty(){
+        if !cloud_scope{prompt.extend(recent.unwrap_or_default());}
+    }
     else{
         for message in extended {
             if message.role=="system"{prompt[0].content.push_str("\n\n");prompt[0].content.push_str(&message.content);}
@@ -684,7 +839,7 @@ fn evaluate_prepared(
         content: transcript.clone(),
     });
     events.stage(speaker, TalkStage::Thinking);
-    let mut buffer=BlockBuffer{pending:None,sent:0,auth:&authorization,emit};
+    let mut buffer=BlockBuffer{pending:None,sent:0,auth:&authorization,emit,transcript:&transcript,phrase:None,phrase_id:0,phrase_started:false};
     let mut pending=String::new();
     let mut delivered=String::new();
     let mut speak=|text:&str|->Result<(),String>{
@@ -694,13 +849,16 @@ fn evaluate_prepared(
         // The generation runtime records actual executed model on this
         // inference thread. Capture it before any unrelated engine work.
         let model=runtime.generated_model();
-        runtime.synthesize_stream(text,cancel,&mut |wav|buffer.push(wav))?;
-        buffer.finish_phrase(text,model)?;
+        buffer.begin_phrase(text,model);
+        let mut loop_guard=soulbot_core::SpeechLoopGuard::new(text);
+        runtime.synthesize_stream(text,cancel,&mut |wav|{loop_guard.observe(wav)?;buffer.push(wav)})?;
+        buffer.finish_phrase()?;
         if !delivered.is_empty(){delivered.push(' ');}
         delivered.push_str(text);
         Ok(())
     };
-    let generated=runtime.reply_stream(&prompt,cancel,&mut |delta|{
+    let allow_cloud=||cloud_scope&&authorization.allowed()&&authorization.frame.cloud_owner_now();
+    let generated=runtime.discord_reply_stream(&prompt,cancel,&allow_cloud,&mut |delta|{
         if !authorization.allowed(){return Err("Discord voice turn cancelled.".into());}
         pending.push_str(delta);
         while let Some(end)=phrase_boundary(&pending){
@@ -708,7 +866,7 @@ fn evaluate_prepared(
         }
         Ok(())
     });
-    if generated.is_err()||speak(&pending).is_err()||buffer.flush(None).is_err(){
+    if generated.is_err()||speak(&pending).is_err(){
         if authorization.allowed(){events.failure(VoiceTurnFailure::ReplyOrVoice);}
         return None;
     }
@@ -740,6 +898,9 @@ impl VoiceTurnEvents for FencedEvents {
     }
     fn assistant_caption(&self,channel:soulbot_core::discord::Channel,text:&str,model:Option<&str>){
         if self.live.load(Ordering::Acquire){self.events.hosted_assistant_caption(channel,text,model,self.revision);}
+    }
+    fn assistant_caption_update(&self,channel:soulbot_core::discord::Channel,id:u64,state:AssistantCaptionState,text:Option<&str>,model:Option<&str>){
+        if self.live.load(Ordering::Acquire){self.events.hosted_assistant_caption_update(channel,id,state,text,model,self.revision);}
     }
 }
 pub async fn run(
@@ -779,6 +940,7 @@ async fn run_persona(
 ) {
     let config = Arc::new(config);
     let mut conversation=ConversationHistory::default();
+    let mut cloud_conversation=ConversationHistory::default();
     let (action_sender,action_receiver)=mpsc::channel(4);
     let action_cancel=Arc::new(AtomicBool::new(false));
     let action_task=tokio::spawn(action_worker(action_receiver,endpoint.clone(),Arc::clone(&runtime),Arc::clone(&events),Arc::clone(&action_cancel)));
@@ -813,9 +975,9 @@ async fn run_persona(
                 let observed_route=endpoint.current_route();
                 if route!=observed_route{
                     route=observed_route;
-                    pending.clear();waiting=None;candidates.clear();conversation.clear();recent=None;recent_spoken=None;
+                    pending.clear();waiting=None;candidates.clear();conversation.clear();cloud_conversation.clear();recent=None;recent_spoken=None;
                     if let Some(probe)=overlap.as_ref(){probe.cancelled.store(true,Ordering::Release);}
-                    if let Some(job)=current.as_mut(){job.cancel_output();}
+                    if let Some(job)=current.as_mut(){job.cancel_output(&*events);}
                     if let Some(greeting)=greeting_job.as_ref(){greeting.cancelled.store(true,Ordering::Release);}
                     stop_greeting(&mut greeting_playing,&*events);
                     stop_playback(&mut playing,&*events);
@@ -825,6 +987,7 @@ async fn run_persona(
                     recent = None;
                 }
                 conversation.prune();
+                cloud_conversation.prune();
                 pending.retain(|_, entry| entry.voice.consent_now() != VoiceConsent::None);
                 let mut finished = pending.iter()
                     .filter(|(_, entry)| entry.segment.has_finished(now))
@@ -860,15 +1023,25 @@ async fn run_persona(
                     if let Ok(Some(transcript))=(&mut probe.worker).await{
                         if probe.frame.consent_now()!=VoiceConsent::None&&!probe.cancelled.load(Ordering::Acquire){
                             let early=probe.early_target.as_ref();
-                            let still_same=early.is_none_or(|target|current.as_ref().is_some_and(|job|
-                                Arc::ptr_eq(target,&job.authorization.cancelled)&&job.authorization.allowed()));
+                            let active_reply=current.as_ref().filter(|job|job.authorization.allowed()).map(|job|&job.authorization.cancelled);
+                            let active_greeting=greeting_job.as_ref().filter(|job|!job.cancelled.load(Ordering::Acquire)).map(|job|&job.identity)
+                                .or_else(||greeting_playing.as_ref().map(|greeting|&greeting.identity));
+                            let still_same=early.is_none_or(|target|target.matches(active_reply,active_greeting));
                             if still_same{
                                 // Verified new interruption immediately stops
                                 // the previous audible track and drains old PCM.
-                                if let Some(job)=current.as_mut(){job.cancel_output();}
+                                if let Some(job)=current.as_mut(){
+                                    if let Some(playback)=playing.as_mut(){record_completed_phrase(job,playback,&endpoint,&*events);}
+                                    job.interrupted=job.authorization.allowed();
+                                    job.cancel_output(&*events);
+                                }
                                 if let Some(greeting)=greeting_job.as_ref(){greeting.cancelled.store(true,Ordering::Release);}
-                                stop_playback(&mut playing,&*events);
-                                stop_greeting(&mut greeting_playing,&*events);
+                                if let Some(greeting)=greeting_playing.as_mut(){
+                                    if greeting.ended.load(Ordering::Acquire)==1&&endpoint.greeting_allowed(&greeting.authorization,Instant::now()){
+                                        greeting.preview.complete(greeting.phrase_id,&*events);
+                                    }
+                                }
+                                fade_semantic_interruption(&mut playing,&mut greeting_playing,&*events).await;
                                 candidates.retain(|candidate|candidate.ended>probe.ended);
                                 if early.is_none(){
                                     waiting=Some((Arc::clone(&probe.frame),std::mem::take(&mut probe.wave),Some(transcript),now));
@@ -886,7 +1059,7 @@ async fn run_persona(
                         if current.is_some()||playing.is_some()||greeting_job.is_some()||greeting_playing.is_some(){
                             let name=config.character_name.clone();
                             let followup=recent.as_ref().is_some_and(|history|history.user==voice.speaker&&history.route==voice.route());
-                            let echo=playing.as_ref().and_then(|playback|playback.caption.as_ref().map(|caption|caption.text.clone()))
+                            let echo=playing.as_ref().and_then(|playback|playback.echo_text.clone())
                                 .or_else(||greeting_playing.as_ref().map(|greeting|greeting.caption.text.clone()))
                                 .or_else(||recent_spoken.as_ref().filter(|(_,time)|now.saturating_duration_since(*time)<Duration::from_secs(1)).map(|(text,_)|text.clone()));
                             overlap=Some(start_probe(&runtime,voice,wave,ended,name,followup,echo,None));
@@ -897,16 +1070,20 @@ async fn run_persona(
                     }
                 }
                 if overlap.is_none()&&waiting.is_none()&&candidates.is_empty(){
-                    if let Some(job)=current.as_ref().filter(|job|job.authorization.allowed()){
+                    let target=current.as_ref().filter(|job|job.authorization.allowed()).map(|job|EarlyTarget::Reply(Arc::clone(&job.authorization.cancelled)))
+                        .or_else(||greeting_job.as_ref().filter(|job|!job.cancelled.load(Ordering::Acquire)).map(|job|EarlyTarget::Greeting(Arc::clone(&job.identity))))
+                        .or_else(||greeting_playing.as_ref().map(|greeting|EarlyTarget::Greeting(Arc::clone(&greeting.identity))));
+                    if let Some(target)=target{
                         if let Some(entry)=pending.values_mut().filter(|entry|!entry.early_probed&&entry.segment.voiced>=EARLY_BARGE_VOICED)
                             .max_by_key(|entry|entry.segment.last_voice){
                             entry.early_probed=true;
                             if let Some(wave)=entry.segment.early_wave(){
                                 let name=config.character_name.clone();
                                 let followup=recent.as_ref().is_some_and(|history|history.user==entry.voice.speaker&&history.route==entry.voice.route());
-                                let echo=playing.as_ref().and_then(|playback|playback.caption.as_ref().map(|caption|caption.text.clone()))
+                                let echo=playing.as_ref().and_then(|playback|playback.echo_text.clone())
+                                    .or_else(||greeting_playing.as_ref().map(|greeting|greeting.caption.text.clone()))
                                     .or_else(||recent_spoken.as_ref().filter(|(_,time)|now.saturating_duration_since(*time)<Duration::from_secs(1)).map(|(text,_)|text.clone()));
-                                overlap=Some(start_probe(&runtime,Arc::clone(&entry.voice),wave,entry.segment.last_voice,name,followup,echo,Some(Arc::clone(&job.authorization.cancelled))));
+                                overlap=Some(start_probe(&runtime,Arc::clone(&entry.voice),wave,entry.segment.last_voice,name,followup,echo,Some(target)));
                             }
                         }
                     }
@@ -919,12 +1096,16 @@ async fn run_persona(
                 if greeting_job.as_ref().and_then(|job|job.worker.as_ref()).is_some_and(JoinHandle::is_finished){
                     let mut greeting=greeting_job.take().unwrap();
                     let speaker=greeting.authorization.speaker();
-                    if let Ok(Some((audio,caption)))=greeting.worker.take().unwrap().await{
-                        if !greeting.cancelled.load(Ordering::Acquire)&&current.is_none()&&waiting.is_none()&&pending.is_empty()&&
+                    if let Ok(Some((audio,duration,caption)))=greeting.worker.take().unwrap().await{
+                        if !greeting.cancelled.load(Ordering::Acquire)&&current.is_none()&&waiting.is_none()&&
                             playing.is_none()&&endpoint.greeting_allowed(&greeting.authorization,Instant::now()){
+                            let (audio,ended)=tracked_audio(audio);
                             if let Some(track)=endpoint.play_greeting(&greeting.authorization,audio).await{
                                 if endpoint.greeting_allowed(&greeting.authorization,Instant::now()){
-                                    greeting_playing=Some(GreetingPlayback{authorization:greeting.authorization.clone(),track,caption});
+                                    let phrase_id=next_caption_id();
+                                    let mut preview=CaptionPreview::default();
+                                    preview.show(greeting.authorization.ticket.route.channel,phrase_id,&caption,&*events);
+                                    greeting_playing=Some(GreetingPlayback{authorization:greeting.authorization.clone(),identity:Arc::clone(&greeting.identity),track,caption,preview,phrase_id,ended,deadline:Instant::now()+duration+Duration::from_secs(3)});
                                     events.stage(speaker,TalkStage::Speaking);
                                 }else{let _=track.stop();events.stage(speaker,TalkStage::Idle);}
                             }
@@ -935,39 +1116,39 @@ async fn run_persona(
                 if greeting_playing.as_ref().is_some_and(|greeting| !endpoint.greeting_allowed(&greeting.authorization,now)){
                     stop_greeting(&mut greeting_playing,&*events);
                 }
-                if let Some(greeting)=greeting_playing.as_ref(){
-                    match tokio::time::timeout(Duration::from_millis(10),greeting.track.get_info()).await{
-                        Ok(Ok(info)) if info.playing.is_done()=>{
-                            if matches!(info.playing,PlayMode::End)&&endpoint.greeting_allowed(&greeting.authorization,Instant::now()){
-                                events.assistant_caption(greeting.authorization.ticket.route.channel,&greeting.caption.text,greeting.caption.model.as_deref());
-                            }
+                if let Some(greeting)=greeting_playing.as_mut(){
+                    match greeting.ended.load(Ordering::Acquire){
+                        1=>{
+                            if endpoint.greeting_allowed(&greeting.authorization,Instant::now()){greeting.preview.complete(greeting.phrase_id,&*events);}
                             stop_greeting(&mut greeting_playing,&*events);
                         }
-                        Ok(Err(_))=>stop_greeting(&mut greeting_playing,&*events),
+                        2=>stop_greeting(&mut greeting_playing,&*events),
+                        _ if now>=greeting.deadline=>stop_greeting(&mut greeting_playing,&*events),
                         _=>{},
                     }
                 }
                 if let Some(job)=current.as_mut(){
                     if !job.authorization.allowed()||(job.uses_recent&&!endpoint.reciprocal_allowed(job.authorization.frame.route(),job.authorization.frame.speaker)){
-                        job.cancel_output();
+                        job.cancel_output(&*events);
                         stop_playback(&mut playing,&*events);
                     }
                     if job.worker.as_ref().is_some_and(JoinHandle::is_finished){
                         job.result=job.worker.take().unwrap().await.ok().flatten();
                         job.finished=true;
-                        if job.result.is_none(){job.cancel_output();stop_playback(&mut playing,&*events);}
+                        if job.result.is_none(){
+                            if let Some(playback)=playing.as_mut(){record_completed_phrase(job,playback,&endpoint,&*events);}
+                            job.cancel_output(&*events);stop_playback(&mut playing,&*events);
+                        }
                     }
                 }
-                if let Some(playback)=playing.as_ref(){
+                if let Some(playback)=playing.as_mut(){
                     if !playback.authorization.allowed()||(playback.uses_recent&&!endpoint.reciprocal_allowed(playback.authorization.frame.route(),playback.authorization.frame.speaker)){
                         stop_playback(&mut playing,&*events);
                     }else{
                         match playback.ended.load(Ordering::Acquire){
                             1=>{
-                                if let Some(caption)=playback.caption.as_ref(){
-                                    events.assistant_caption(playback.authorization.frame.route().channel,&caption.text,caption.model.as_deref());
-                                    recent_spoken=Some((caption.text.clone(),now));
-                                }
+                                if let Some(job)=current.as_mut(){record_completed_phrase(job,playback,&endpoint,&*events);}
+                                if let Some(echo)=playback.echo_text.as_ref(){recent_spoken=Some((echo.clone(),now));}
                                 drop(playing.take());
                             }
                             2=>stop_playback(&mut playing,&*events),
@@ -977,40 +1158,52 @@ async fn run_persona(
                     }
                 }
                 if let Some(job)=current.as_mut(){
-                    if waiting.is_some(){job.cancel_output();stop_playback(&mut playing,&*events);}
+                    if waiting.is_some(){job.cancel_output(&*events);stop_playback(&mut playing,&*events);}
                     if !job.authorization.allowed(){
-                        job.cancel_output();
+                        job.cancel_output(&*events);
                     }else if playing.is_none(){
                         if let Ok(block)=job.output.try_recv(){
                             let speaker=job.authorization.frame.speaker;
-                            let (track,ended,duration,caption)=prepared_track(block);
+                            let (track,ended,duration,phrase_id,caption,echo_text,completed_phrase,user_text)=prepared_track(block);
                             let started=tokio::time::timeout(Duration::from_millis(20),
                                 endpoint.play_authorized(&job.authorization.frame,&job.authorization.cancelled,job.uses_recent,
                                      job.authorization.solo_only.load(Ordering::Acquire),job.authorization.contextual_ticket(),track)).await;
                             if let Ok(Some(track))=started{
                                 if job.authorization.allowed()&&(!job.uses_recent||endpoint.reciprocal_allowed(job.authorization.frame.route(),speaker)){
-                                    playing=Some(Playback{authorization:job.authorization.clone(),track,uses_recent:job.uses_recent,ended,deadline:Instant::now()+duration+Duration::from_secs(3),caption});
+                                    // Only admitted, currently authorized audio gets a UI
+                                    // preview, exactly once per phrase. No history yet.
+                                    if let Some(caption)=caption.as_ref(){
+                                        job.preview.show(job.authorization.frame.route().channel,phrase_id,caption,&*events);
+                                    }
+                                    job.played.admitted(user_text);
+                                    playing=Some(Playback{authorization:job.authorization.clone(),track,uses_recent:job.uses_recent,ended,deadline:Instant::now()+duration+Duration::from_secs(3),phrase_id,echo_text,completed_phrase});
                                     if !job.started{
                                         if job.authorization.contextual_ticket().is_some(){last_contextual=Some((job.authorization.frame.route(),Instant::now()));}
                                         events.stage(speaker,TalkStage::Speaking);job.started=true;
                                     }
                                 }else{let _=track.stop();job.authorization.cancel();}
-                            }else{if job.authorization.allowed(){events.failure(VoiceTurnFailure::Playback);}job.cancel_output();}
+                            }else{if job.authorization.allowed(){events.failure(VoiceTurnFailure::Playback);}job.cancel_output(&*events);}
                         }
                     }
                 }
                 let done=current.as_ref().is_some_and(|job|job.finished&&(!job.authorization.allowed()||(playing.is_none()&&job.output.is_empty())));
                 if done{
                     let mut job=current.take().unwrap();
+                    job.preview.retract(&*events);
                     let speaker=job.authorization.frame.speaker;
                     let active_route=job.authorization.frame.route();
-                    // Only a complete, actually played answer enters reciprocal
-                    // history. Interrupted or undelivered fragments never do.
-                    if job.started&&job.authorization.allowed()&&(!job.uses_recent||endpoint.reciprocal_allowed(active_route,speaker)){
-                        if let Some(turn)=job.result.take(){
+                    // Only fully played phrases enter memory, including the
+                    // completed prefix of a semantically interrupted answer.
+                    // A route/consent/persona revocation never admits history.
+                    let retain=job.started&&job.authorization.scope_allowed()&&
+                        (job.interrupted||job.authorization.allowed()&&job.result.is_some())&&
+                        (!job.uses_recent||endpoint.reciprocal_allowed(active_route,speaker));
+                    if retain{
+                        if let Some(turn)=job.played.take_turn(){
                             let mut messages=recent.take().filter(|history|history.route==active_route&&history.user==speaker&&now.saturating_duration_since(history.time)<=FOLLOWUP_WINDOW)
                                 .map(|history|history.messages).unwrap_or_default();
                             conversation.record(Arc::clone(&job.authorization.frame),&turn.transcript,&turn.reply);
+                            cloud_conversation.record_cloud(Arc::clone(&job.authorization.frame),&turn.transcript,&turn.reply);
                             messages.push_back(ChatMessage{role:"user",content:turn.transcript});
                             messages.push_back(ChatMessage{role:"assistant",content:turn.reply});
                             while messages.len()>8{messages.pop_front();}
@@ -1040,6 +1233,7 @@ async fn run_persona(
                             })
                         } else { None };
                         let history=conversation.snapshot(&voice);
+                        let cloud_history=cloud_conversation.snapshot_cloud(&voice);
                         let action=Some((action_sender.clone(),history));
                         let authorization = Authorization { frame:voice,cancelled:Default::default(),solo_only:Default::default(),context:Default::default() };
                         let recent = recent.as_ref().filter(|history| history.route == active_route && history.user == speaker
@@ -1055,9 +1249,9 @@ async fn run_persona(
                         let (output_tx,output)=mpsc::channel(OUTPUT_QUEUE);
                         let worker=tokio::task::spawn_blocking(move||{
                             let gate=thread_auth.clone();
-                            evaluate_prepared(local,cfg,sink,thread_auth,wave,prepared,recent,contextual,action,&mut |input|send_block(&output_tx,&gate,input))
+                            evaluate_prepared(local,cfg,sink,thread_auth,wave,prepared,recent,contextual,action,cloud_history,&mut |input|send_block(&output_tx,&gate,input))
                         });
-                        current=Some(Job{authorization,worker:Some(worker),output,result:None,finished:false,started:false,uses_recent});
+                        current=Some(Job{authorization,worker:Some(worker),output,result:None,finished:false,started:false,uses_recent,interrupted:false,played:PlayedPrefix::default(),preview:CaptionPreview::default()});
                     }
                 }
                 if current.is_none()&&waiting.is_none()&&overlap.is_none()&&candidates.is_empty()&&pending.is_empty()&&playing.is_none()&&greeting_job.is_none()&&greeting_playing.is_none(){
@@ -1068,19 +1262,23 @@ async fn run_persona(
                         prompt[0].content.push_str("\n");prompt[0].content.push_str(&discord_environment(metadata.as_ref()));
                         let cancelled=Arc::new(AtomicBool::new(false));
                         let signal=Arc::clone(&cancelled);
+                        let greeting_endpoint=endpoint.clone();
+                        let greeting_auth=authorization.clone();
                         let speaker=authorization.speaker();
                         events.stage(speaker,TalkStage::Speaking);
                         let worker=tokio::task::spawn_blocking(move||{
                             if signal.load(Ordering::Acquire){return None;}
-                            let generated=local.opening_reply(&prompt,&signal).ok()?;
+                            let allowed=||!signal.load(Ordering::Acquire)&&greeting_endpoint.greeting_cloud_owner_now(&greeting_auth);
+                            let generated=local.discord_opening_reply(&prompt,&signal,&allowed).ok()?;
                             let model=local.generated_model();
                             if signal.load(Ordering::Acquire){return None;}
                             let text=soulbot_core::voice_reply::fit_spoken(generated.trim(),180);
                             if text.is_empty(){return None;}
-                            let audio=native_audio(&local.synthesize(text,&signal).ok()?)?;
-                            (!signal.load(Ordering::Acquire)).then_some((audio,SpokenCaption{text:text.to_owned(),model}))
+                            let pcm=PcmBlock::from_wave(&local.synthesize(text,&signal).ok()?)?;
+                            let duration=Duration::from_millis(pcm.milliseconds() as u64);
+                            (!signal.load(Ordering::Acquire)).then_some((pcm.input(),duration,SpokenCaption{text:text.to_owned(),model}))
                         });
-                        greeting_job=Some(GreetingJob{authorization,cancelled,worker:Some(worker)});
+                        greeting_job=Some(GreetingJob{authorization,identity:Arc::new(()),cancelled,worker:Some(worker)});
                     }
                 }
             }
@@ -1093,10 +1291,10 @@ async fn run_persona(
                     route = Some(active_route);
                     pending.clear();
                     waiting = None;
-                    candidates.clear();conversation.clear();
+                    candidates.clear();conversation.clear();cloud_conversation.clear();
                     if let Some(probe)=overlap.as_ref(){probe.cancelled.store(true,Ordering::Release);}
                     recent = None;recent_spoken=None;
-                    if let Some(job) = current.as_mut() { job.cancel_output(); }
+                    if let Some(job) = current.as_mut() { job.cancel_output(&*events); }
                     if let Some(greeting)=greeting_job.as_ref(){greeting.cancelled.store(true,Ordering::Release);}
                     stop_greeting(&mut greeting_playing,&*events);
                     stop_playback(&mut playing, &*events);
@@ -1125,7 +1323,7 @@ async fn run_persona(
     action_cancel.store(true,Ordering::Release);
     drop(action_sender);
     if let Some(probe)=overlap.as_ref(){probe.cancelled.store(true,Ordering::Release);}
-    if let Some(job)=current.as_mut(){job.cancel_output();}
+    if let Some(job)=current.as_mut(){job.cancel_output(&*events);}
     if let Some(greeting)=greeting_job.as_ref(){greeting.cancelled.store(true,Ordering::Release);}
     stop_playback(&mut playing,&*events);
     stop_greeting(&mut greeting_playing,&*events);
@@ -1222,6 +1420,55 @@ mod tests {
         assert_eq!(validate_wave(&segment.early_wave().unwrap()).unwrap().frames,6400);
         for n in 20..30{segment.add(&[2000;1920],now+clock(n*20));}
         assert_eq!(validate_wave(&segment.wave().unwrap()).unwrap().frames,9600);
+    }
+
+    #[test]
+    fn opening_probe_target_survives_generation_to_playback_but_not_next_greeting(){
+        let job=Arc::new(());
+        let target=EarlyTarget::Greeting(Arc::clone(&job));
+        let same_playback=Arc::clone(&job);
+        assert!(target.matches(None,Some(&job)));
+        assert!(target.matches(None,Some(&same_playback)));
+        assert!(!target.matches(None,Some(&Arc::new(()))));
+        assert!(!target.matches(Some(&Arc::new(AtomicBool::new(false))),None));
+        let reply=Arc::new(AtomicBool::new(false));
+        let target=EarlyTarget::Reply(Arc::clone(&reply));
+        assert!(target.matches(Some(&reply),None));
+        assert!(!target.matches(Some(&Arc::new(AtomicBool::new(false))),None));
+    }
+
+    #[test]
+    fn cloud_dispatch_has_only_current_verified_owner_solo_context(){
+        struct Routing{allowed:Arc<AtomicBool>,join:Option<Box<dyn Fn()+Send+Sync>>}
+        impl TalkRuntime for Routing{
+            fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok("Mario, come va?".into())}
+            fn reply(&self,_:&[ChatMessage],_:&AtomicBool)->Result<String,String>{panic!("test needs scoped route")}
+            fn discord_reply_stream(&self,prompt:&[ChatMessage],_:&AtomicBool,allow:&dyn Fn()->bool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
+                let allowed=allow();self.allowed.store(allowed,Ordering::Release);
+                if allowed{assert!(!prompt.iter().any(|m|m.content.contains("PRIVATE GROUP ROW")));}
+                if let Some(join)=&self.join{join();assert!(!allow());}
+                emit("Benissimo.")?;Ok("Benissimo.".into())
+            }
+            fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{Ok(encode_wav(&[1000;9600]))}
+        }
+        let run=|frame:Arc<VoiceFrame>,allowed:Arc<AtomicBool>,join:Option<Box<dyn Fn()+Send+Sync>>|{
+            let auth=Authorization{frame,cancelled:Default::default(),solo_only:Default::default(),context:Default::default()};
+            evaluate_prepared(Arc::new(Routing{allowed,join}),Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Brief.".into(),opening_language:"Italian".into()}),
+                Arc::new(RecordingEvents::default()),auth,speech_wav(&[1000;9600]),None,
+                Some(vec![ChatMessage{role:"user",content:"PRIVATE GROUP ROW".into()}]),None,None,None,&mut |_|Ok(()))
+        };
+        let (owner,_,joined)=crate::voice::test_audio_frame_as(1,1);
+        let permitted=Arc::new(AtomicBool::new(false));
+        assert!(run(Arc::clone(&owner),Arc::clone(&permitted),None).is_some());
+        assert!(permitted.load(Ordering::Acquire));
+        assert!(run(owner,Arc::clone(&permitted),Some(Box::new(joined))).is_none());
+        assert!(permitted.load(Ordering::Acquire)); // was authorized only before membership changed
+        let (other,_,_)=crate::voice::test_audio_frame_as(1,2);
+        assert!(run(other,Arc::clone(&permitted),None).is_some());
+        assert!(!permitted.load(Ordering::Acquire));
+        let (group,_,_)=crate::voice::test_audio_frame_as(2,1);
+        assert!(run(group,Arc::clone(&permitted),None).is_some());
+        assert!(!permitted.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1332,6 +1579,45 @@ mod tests {
     }
 
     #[test]
+    fn preview_lifecycle_completes_matching_phrase_and_retracts_only_unfinished_slot(){
+        type Row=(soulbot_core::discord::Channel,u64,AssistantCaptionState,Option<String>,Option<String>,u64);
+        #[derive(Default)]
+        struct Captions(Mutex<Vec<Row>>);
+        impl VoiceTurnEvents for Captions{
+            fn hosted_assistant_caption_update(&self,channel:soulbot_core::discord::Channel,id:u64,state:AssistantCaptionState,text:Option<&str>,model:Option<&str>,revision:u64){
+                self.0.lock().unwrap().push((channel,id,state,text.map(str::to_owned),model.map(str::to_owned),revision));
+            }
+        }
+        let captions=Arc::new(Captions::default());
+        let live=Arc::new(AtomicBool::new(true));
+        let fence=FencedEvents{events:captions.clone(),live:Arc::clone(&live),revision:31};
+        let channel=soulbot_core::discord::Channel{guild:5,channel:8};
+        let first=next_caption_id();let second=next_caption_id();let third=next_caption_id();
+        assert_ne!(first,second);assert_ne!(second,third);
+        let text=SpokenCaption{text:"Frase completata".into(),model:Some("actual-model".into())};
+        let suffix=SpokenCaption{text:"Testo mai completamente pronunciato".into(),model:Some("actual-model".into())};
+        let mut slot=CaptionPreview::default();
+        slot.show(channel,first,&text,&fence);
+        slot.show(channel,first,&text,&fence); // no duplicate preview
+        slot.complete(second,&fence); // mismatched PCM completion cannot finish first
+        slot.complete(first,&fence);
+        slot.retract(&fence); // completed first remains in the UI
+        slot.show(channel,second,&suffix,&fence);
+        slot.retract(&fence); // interruption during phrase or gap between blocks
+        slot.complete(second,&fence); // late completion must not resurrect it
+        slot.retract(&fence); // no duplicate retraction
+        live.store(false,Ordering::Release);
+        slot.show(channel,third,&suffix,&fence);
+        slot.retract(&fence); // stale persona preview/correction not emitted
+        assert_eq!(*captions.0.lock().unwrap(),vec![
+            (channel,first,AssistantCaptionState::Preview,Some("Frase completata".into()),Some("actual-model".into()),31),
+            (channel,first,AssistantCaptionState::Complete,None,None,31),
+            (channel,second,AssistantCaptionState::Preview,Some("Testo mai completamente pronunciato".into()),Some("actual-model".into()),31),
+            (channel,second,AssistantCaptionState::Retract,None,None,31)
+        ]);
+    }
+
+    #[test]
     fn spoken_summary_request_enqueues_only_own_authorized_history(){
         let (authorization,_)=auth();
         let mut history=ConversationHistory::default();
@@ -1341,7 +1627,7 @@ mod tests {
         let outcome=evaluate_prepared(
             Arc::new(Engines{said:"Mario, manda un riassunto in chat.",stage:Arc::new(AtomicUsize::new(0)),stt:None,model:None}),
             Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Do not include private Soul.".into(),opening_language:"Italian".into()}),
-            Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),None,None,None,Some((sender,snapshot)),&mut |_|Ok(())
+            Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),None,None,None,Some((sender,snapshot)),None,&mut |_|Ok(())
         );
         assert!(outcome.is_some());
         let TextAction::Summary{messages,..}=receiver.try_recv().unwrap()else{panic!("wrong action kind");};
@@ -1357,7 +1643,7 @@ mod tests {
         let outcome=evaluate_prepared(
             Arc::new(Engines{said:"Mario, scrivi in chat: Ciao a tutti!",stage:Arc::new(AtomicUsize::new(0)),stt:None,model:None}),
             Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Do not leak Soul.".into(),opening_language:"Italian".into()}),
-            Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),None,None,None,Some((sender,None)),&mut |_|Ok(())
+            Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),None,None,None,Some((sender,None)),None,&mut |_|Ok(())
         );
         assert!(outcome.is_some());
         let TextAction::Message{request,..}=receiver.try_recv().unwrap()else{panic!("wrong action kind");};
@@ -1664,21 +1950,58 @@ mod tests {
     }
 
     #[test]
-    fn only_final_audio_block_of_a_phrase_carries_its_caption(){
+    fn first_block_previews_phrase_last_block_alone_can_complete_it(){
         let (authorization,_)=auth();
-        let mut captions=Vec::new();
-        let mut emit=|block:OutputBlock|{captions.push(block.caption);Ok(())};
-        let mut buffer=BlockBuffer{pending:None,sent:0,auth:&authorization,emit:&mut emit};
+        let mut blocks=Vec::new();
+        let mut ids=Vec::new();
+        let mut emit=|block:OutputBlock|{ids.push(block.phrase_id);blocks.push((block.caption,block.echo_text,block.completed_phrase,block.user_text));Ok(())};
+        let mut buffer=BlockBuffer{pending:None,sent:0,auth:&authorization,emit:&mut emit,transcript:"Una domanda",phrase:None,phrase_id:0,phrase_started:false};
+        buffer.begin_phrase("Completa questa frase.",Some("actual-model".into()));
         for _ in 0..5{buffer.push(&encode_wav(&[1000;3840])).unwrap();}
-        buffer.finish_phrase("Completa questa frase.",Some("actual-model".into())).unwrap();
-        assert_eq!(captions,vec![None,Some(SpokenCaption{text:"Completa questa frase.".into(),model:Some("actual-model".into())})]);
+        buffer.finish_phrase().unwrap();
+        buffer.begin_phrase("La seconda.",None);
+        buffer.push(&encode_wav(&[1000;3840])).unwrap();
+        buffer.finish_phrase().unwrap();
+        assert_eq!(ids.len(),3);
+        assert_eq!(ids[0],ids[1]);
+        assert_ne!(ids[1],ids[2]);
+        assert_eq!(blocks,vec![
+            (Some(SpokenCaption{text:"Completa questa frase.".into(),model:Some("actual-model".into())}),Some("Completa questa frase.".into()),None,Some("Una domanda".into())),
+            (None,Some("Completa questa frase.".into()),Some("Completa questa frase.".into()),None),
+            (Some(SpokenCaption{text:"La seconda.".into(),model:None}),Some("La seconda.".into()),Some("La seconda.".into()),None)
+        ]);
+    }
+
+    #[test]
+    fn interrupted_memory_excludes_previewed_or_synthesized_but_unheard_suffix(){
+        let mut played=PlayedPrefix::default();
+        played.admitted(Some("La domanda originale".into()));
+        let mut first=Some("Prima frase completata.".into());
+        played.observe_end(&mut first,true,true);
+        played.observe_end(&mut first,true,true); // repeated callback cannot duplicate
+        assert!(first.is_none());
+        // Second phrase has started (preview displayed), but no final PCM
+        // completion marker was observed before semantic interruption.
+        played.admitted(None);
+        let mut second=Some("Testo ancora da pronunciare.".into());
+        played.observe_end(&mut second,false,true);
+        // A stale final completion after cancellation may not change history.
+        played.observe_end(&mut second,true,false);
+        assert!(second.is_some());
+        let turn=played.take_turn().unwrap();
+        assert_eq!(turn.transcript,"La domanda originale");
+        assert_eq!(turn.reply,"Prima frase completata.");
+        assert!(played.take_turn().is_none(),"history cannot commit twice");
+        let mut never_completed=PlayedPrefix::default();
+        never_completed.admitted(Some("Domanda".into()));
+        assert!(never_completed.take_turn().is_none());
     }
 
     #[test]
     fn full_output_queue_releases_producer_after_interruption(){
         let (authorization,_)=auth();
         let (sender,mut receiver)=mpsc::channel(1);
-        let block=||OutputBlock{input:native_audio(&encode_wav(&[1000;9600])).unwrap(),duration:Duration::from_millis(200),caption:None};
+        let block=||OutputBlock{input:native_audio(&encode_wav(&[1000;9600])).unwrap(),duration:Duration::from_millis(200),phrase_id:0,caption:None,echo_text:None,completed_phrase:None,user_text:None};
         send_block(&sender,&authorization,block()).unwrap();
         let gate=authorization.clone();let started=Instant::now();
         std::thread::scope(|scope|{

@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
-  'microphone','output','device-note','talk','talk-discord-state','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','status-pill','status-label',
+  'microphone','output','device-note','talk','talk-discord-state','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','deepfilter-noise','noise-suppression-status','call-sounds','status-pill','status-label',
   'status-message','latency-breakdown','speech-engine-label','voice-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
@@ -17,13 +17,14 @@ let automaticSensitivity=getSelection('mic-auto-sensitivity')!=='disabled';
 let sensitivity=Number(getSelection('mic-sensitivity'));
 if(!Number.isFinite(sensitivity)||sensitivity<0||sensitivity>100)sensitivity=65;
 let noiseSuppression=getSelection('noise-suppression')!=='disabled';
+let preferDeepFilter=getSelection('deep-filter')!=='disabled';
 const speechLanguages=new Set(['auto','it','en','de','fr','es','pt','ru','ja','zh','ko','ar','hi','nl','pl','tr','sv','ro','cs','el','yue','id','th','vi','ms','da','fi','fil','fa','hu','mk']);
 // Legacy 0.1.2 global language is passed only for old profiles without a
 // saved character language. Explicit character settings always win natively.
 const speechLanguage=speechLanguages.has(getSelection('speech-language'))?getSelection('speech-language'):'auto';
 ui['mic-auto-sensitivity'].checked=automaticSensitivity;
 ui['mic-sensitivity'].value=String(sensitivity);
-ui['noise-suppression'].checked=noiseSuppression;
+ui['noise-suppression'].checked=noiseSuppression;if(ui['deepfilter-noise'])ui['deepfilter-noise'].checked=preferDeepFilter;
 function manualThreshold(){return Math.pow(10,(-24-36*sensitivity/100)/20);}
 function voiceThreshold(floor,inTurn,playing){
   const base=automaticSensitivity
@@ -116,15 +117,16 @@ function paintSensitivity(floor=.0015){
   ui['mic-sensitivity-db'].textContent=(automaticSensitivity?'Auto · ':'')+Math.round(20*Math.log10(threshold))+' dB';
   ui['mic-test-meter'].style?.setProperty('--threshold',String(inputLevel(threshold)*100)+'%');
 }
-function selectedAudioConstraints(){
-  const audio={echoCancellation:true,noiseSuppression,autoGainControl:true,channelCount:1};
+function selectedAudioConstraints(denoiseReady=false){
+  const audio={echoCancellation:true,noiseSuppression:noiseSuppression&&!denoiseReady,autoGainControl:true,channelCount:1};
   const mic=ui.microphone.value!=='default'?ui.microphone.value:getSelection('microphone');
   if(mic!=='default')audio.deviceId={exact:mic};
   return audio;
 }
-function reportNoiseSettings(stream){
+function reportNoiseSettings(stream,denoiseReady=false){
   const settings=stream.getAudioTracks()[0]?.getSettings?.()||{};
-  if(!noiseSuppression)ui['noise-suppression-status'].textContent='Local noise suppression disabled in Soulbot.';
+  if(denoiseReady)ui['noise-suppression-status'].textContent='DeepFilterNet3 active locally · Echo cancellation enabled when supported.';
+  else if(!noiseSuppression)ui['noise-suppression-status'].textContent='Local noise suppression disabled in Soulbot.';
   else if(settings.noiseSuppression===true)ui['noise-suppression-status'].textContent='Local noise suppression active.'+(settings.echoCancellation===true?' Echo cancellation active.':'');
   else ui['noise-suppression-status'].textContent='Noise suppression requested; this device has not confirmed support.';
 }
@@ -143,11 +145,13 @@ ui['noise-suppression'].addEventListener('change',()=>{
   if(micTest||micTestPending){stopMicTest();ui['mic-test-status'].textContent='Noise setting changed. Test again to apply it.';}
   else ui['noise-suppression-status'].textContent='Applies the next time microphone capture starts.';
 });
+ui['deepfilter-noise']?.addEventListener('change',()=>{preferDeepFilter=ui['deepfilter-noise'].checked;saveSelection('deep-filter',preferDeepFilter?'enabled':'disabled');ui['noise-suppression-status'].textContent='Applies the next time microphone capture starts.';});
 let callSoundsEnabled=getSelection('call-sounds')!=='disabled';
 ui['call-sounds'].checked=callSoundsEnabled;
 ui['call-sounds'].addEventListener('change',()=>{
   callSoundsEnabled=ui['call-sounds'].checked;
   saveSelection('call-sounds',callSoundsEnabled?'enabled':'disabled');
+  if(!callSoundsEnabled)stopRingback();
 });
 let transitionTimer;
 function animateCallTransition(kind) {
@@ -193,6 +197,52 @@ function playCallCue(kind,existing) {
       play();
     }).catch(()=>{if(own)void context.close?.().catch(()=>undefined);});
   }catch{if(own&&context)void context.close?.().catch(()=>undefined);}
+}
+// Ringback only during an explicit local call's preparation. The short
+// grace interval avoids a ring/chime collision on already-warm calls.
+let ringback=null;
+function stopRingback(){
+  const ring=ringback;ringback=null;
+  if(!ring)return;
+  clearTimeout(ring.timer);
+  try{ring.osc?.stop();}catch{}
+  if(ring.context.state!=='closed')void ring.context.close().catch(()=>undefined);
+}
+function startRingback(){
+  if(!callSoundsEnabled||discordPresentation())return;
+  stopRingback();
+  const Context=window.AudioContext||window.webkitAudioContext;
+  if(!Context)return;
+  try{
+    const context=new Context();
+    if(typeof context.createOscillator!=='function'||typeof context.currentTime!=='number'){
+      void context.close().catch(()=>undefined);return;
+    }
+    const ring={context,timer:null,osc:null};
+    ringback=ring;
+    const ringOnce=()=>{
+      if(ringback!==ring)return;
+      if(!starting||discordPresentation()||!callSoundsEnabled){stopRingback();return;}
+      try{
+        const at=context.currentTime+.012,osc=context.createOscillator(),gain=context.createGain();
+        ring.osc=osc;osc.type='sine';osc.frequency.setValueAtTime(425,at);
+        gain.gain.setValueAtTime(.0001,at);
+        gain.gain.exponentialRampToValueAtTime(.045,at+.035);
+        gain.gain.exponentialRampToValueAtTime(.045,at+.70);
+        gain.gain.exponentialRampToValueAtTime(.0001,at+.82);
+        osc.connect(gain);gain.connect(context.destination);
+        osc.onended=()=>{try{osc.disconnect();gain.disconnect();}catch{}};
+        osc.start(at);osc.stop(at+.83);
+        ring.timer=setTimeout(ringOnce,2400);
+      }catch{stopRingback();}
+    };
+    void Promise.resolve(context.resume()).then(async()=>{
+      if(ringback!==ring)return;
+      const selected=ui.output.value!=='default'?ui.output.value:getSelection('output');
+      if(selected!=='default'&&typeof context.setSinkId==='function'){try{await context.setSinkId(selected);}catch{}}
+      if(ringback===ring)ring.timer=setTimeout(ringOnce,120);
+    }).catch(()=>{if(ringback===ring)stopRingback();});
+  }catch{}
 }
 function inputLevel(rms) {
   return Math.max(0,Math.min(1,(20*Math.log10(Math.max(rms,1e-6))+60)/45));
@@ -257,8 +307,29 @@ async function startMicTest(){
 }
 ui['mic-test-toggle'].addEventListener('click',()=>{if(micTest||micTestPending)stopMicTest();else void startMicTest();});
 resetMicTestDisplay();
+// Text from the existing speculative ASR is a hint, never a new model call.
+function unfinishedThought(text){
+  if(typeof text!=='string')return false;
+  const clean=text.normalize('NFKC').toLowerCase().trim();
+  if(!clean||clean.endsWith('?')||clean.endsWith('!'))return false;
+  if(/(?:\.{3}|…)$/.test(clean))return true;
+  const words=clean.replace(/[.,;:!?…]+$/u,'').trim().split(/\s+/u);
+  if(words.length<2)return false;
+  const tail=words.slice(-3).join(' ');
+  return /(?:^|\s)(?:e|o|ma|perché|che|quindi|cioè|tipo|dunque|comunque|di|del|della|per|con|come|se|quando|and|or|but|because|that|so|with|for|to|if|when|like|um|uh|ehm|emh|mmm|come dire|let me think|un attimo|aspetta un attimo)$/u.test(tail);
+}
+function narrativePause(text, voiced){
+  if(typeof text!=='string'||voiced<2.8)return false;
+  const clean=text.normalize('NFKC').toLowerCase().trim();
+  if(!clean||/[?!]$/.test(clean))return false;
+  // Direct requests/completed questions keep the quick response path.
+  if(/^(?:dimmi|spiegami|fammi|cerca|mostrami|scrivi|puoi|potresti|perché|come|quanto|quale|what|why|how|can you|could you|tell me|please|show me)\b/u.test(clean))return false;
+  return clean.split(/\s+/u).length>=8;
+}
 function endSilenceSeconds(segment) {
   if(segment.overlap)return Math.min(1.20,.60+Math.min(.35,segment.voiced*.06)+Math.min(.24,segment.pauseBudget));
+  if(segment.endpointUnfinished)return Math.min(2.4,1.8+Math.min(.6,segment.pauseBudget));
+  if(segment.endpointNarrative)return Math.min(1.40,1.02+Math.min(.38,segment.pauseBudget));
   if(segment.voiced<.30)return Math.min(.50,.26+segment.voiced*.10+Math.min(.13,segment.pauseBudget));
   const extra=typeof api!=='undefined'&&typeof api?.probeInterruption==='function' ? .12 : 0;
   return Math.min(.92,.39+extra+Math.min(.24,segment.voiced*.055)+Math.min(.20,segment.pauseBudget));
@@ -290,6 +361,7 @@ let speechEngineNative=false;
 const supportsCompanion=typeof api?.companionPrepare==='function'&&typeof api?.companionCancel==='function';
 let companionPhase=supportsCompanion?'cold':'ready',companionNonce=null,workspaceTalk=true,prewarmTimer=null;
 let prewarmSequence=0,discordStatus=null,discordHandoff=false;
+const discordCaptionPreviews=new Map(),discordCaptionSeen=new Set();
 function discordPresentation(){
   const s=discordStatus;
   if(!s||!['starting','gatewayTaskRunning','stopping'].includes(s.phase))return null;
@@ -304,9 +376,9 @@ function discordPresentation(){
 window.addEventListener('soulbot:discord-status',event=>{
   const before=discordStatus;
   discordStatus=event.detail;discordHandoff=false;
-  if(before?.personaRevision!==discordStatus?.personaRevision||before?.voiceJoined!==discordStatus?.voiceJoined){clearTranscript();}
+  if(before?.personaRevision!==discordStatus?.personaRevision||before?.voiceJoined!==discordStatus?.voiceJoined){discordCaptionPreviews.clear();discordCaptionSeen.clear();clearTranscript();}
   const status=discordPresentation();
-  if(status){cancelCompanion();show('discord',status);}
+  if(status){stopRingback();cancelCompanion();show('discord',status);}
   else if(before&&before.phase!=='off'){show('idle','Microphone off.');if(workspaceTalk)void prepareCompanion();}
 });
 api?.onDiscordCaption?.(caption=>{
@@ -314,8 +386,19 @@ api?.onDiscordCaption?.(caption=>{
   if(discordHandoff||!s?.hostingSelected||!s.voiceJoined||s.switchingCompanion||s.companionUnavailable||
       s.phase!=='gatewayTaskRunning'||!s.personaRevision||caption?.personaRevision!==s.personaRevision)return;
   const name=typeof caption.speakerName==='string'&&caption.speakerName.trim()?caption.speakerName.trim().slice(0,64):'Speaker '+String(caption.speaker);
-  if(caption.role==='assistant')append('soulbot',caption.text,undefined,caption.modelLabel);
-  else append('discord',caption.text,'Discord · '+name);
+  if(caption.role==='assistant'){
+    const id=caption.captionId,state=caption.captionState;
+    if(typeof id==='string'&&/^\d{1,20}$/.test(id)){
+      if(state==='preview'&&!discordCaptionSeen.has(id)){
+        discordCaptionSeen.add(id);if(discordCaptionSeen.size>500)discordCaptionSeen.delete(discordCaptionSeen.values().next().value);
+        const entry=append('soulbot',caption.text,undefined,caption.modelLabel);
+        if(entry){entry.row.dataset.preview='true';discordCaptionPreviews.set(id,entry);}
+      }else if(state==='complete'||state==='retract'){
+        const entry=discordCaptionPreviews.get(id);discordCaptionPreviews.delete(id);
+        if(entry){if(state==='retract')removeLiveEntry(entry);else entry.row.dataset.preview='false';}
+      }
+    }else if(!state)append('soulbot',caption.text,undefined,caption.modelLabel);
+  }else append('discord',caption.text,'Discord · '+name);
 });
 function cancelCompanion(){
   if(prewarmTimer!==null){clearTimeout(prewarmTimer);prewarmTimer=null;}
@@ -385,14 +468,14 @@ function show(stage, message) {
   ui['mute-mic'].disabled=!capture;
   ui['mute-mic'].setAttribute('aria-pressed',String(!!capture?.muted));
   ui['mute-mic'].setAttribute('aria-label',capture?.muted?'Unmute microphone':'Mute microphone');
-  ui['mute-mic'].title=capture?.muted?'Unmute microphone':'Mute microphone';
+  ui['mute-mic'].title=!capture?'Microphone off':capture.muted?'Microphone muted — click to unmute':'Microphone active — click to mute';
   ui['mute-control-label'].textContent=capture?.muted?'Unmute':'Mute';
 }
 function toggleMute() {
   const session=capture;
   if(!session)return;
   session.muted=!session.muted;
-  if(session.muted){ui['mic-input-level'].value=0;void cancelPreview(session);}
+  if(session.muted){ui['mic-input-level'].value=0;void cancelPreview(session);resetCaptureFilter(session);}
   for(const track of session.stream.getAudioTracks())track.enabled=!session.muted;
   if(capture){capture.overlapProbe=null;capture.unfinishedOverlap=null;}
   // Do not keep recording frames that preceded a mute; do not interrupt
@@ -403,6 +486,7 @@ function toggleMute() {
     ui['talk-stage'].dataset.muted=String(session.muted);
     ui['mute-mic'].setAttribute('aria-pressed',String(session.muted));
     ui['mute-mic'].setAttribute('aria-label',session.muted?'Unmute microphone':'Mute microphone');
+    ui['mute-mic'].title=session.muted?'Microphone muted — click to unmute':'Microphone active — click to mute';
     ui['mute-control-label'].textContent=session.muted?'Unmute':'Mute';
     if(!playback)setVoiceLevel(0);
   }
@@ -526,9 +610,51 @@ function append(role, value, speakerName, modelLabel) {
   ui['transcript-empty'].hidden = true;
   ui.clear.disabled = false;
   if(captionFollow)scrollCaptionLatest(true);
+  return {row,speaker,text};
 }
-
-function stopAudio() {
+function removeLiveEntry(entry){
+  if(!entry)return;
+  entry.row.remove?.();entry.text.textContent='';
+  const list=ui['transcript-list'],latest=list.lastElementChild;
+  ui['transcript-empty'].hidden=!!list.childElementCount;ui.clear.disabled=!list.childElementCount;
+  ui['live-caption-speaker'].textContent=latest?.children?.[0]?.textContent||'Live captions';
+  ui['live-caption-text'].textContent=latest?.children?.[1]?.textContent||'Completed phrases will appear here.';
+}
+function liveReply(turn,{finalText,modelLabel,interrupted=false}={}){
+  if(!turn)return;
+  if(typeof modelLabel==='string'&&modelLabel.trim())turn.modelLabel=modelLabel;
+  const pieces=[...(turn.phrases||new Map()).values()].sort((a,b)=>a.firstSequence-b.firstSequence);
+  const text=typeof finalText==='string'?finalText.trim():pieces.filter(p=>interrupted?(p.endSequence!=null&&p.endSequence<=(turn.playedThrough||0)):p.firstSequence<=(turn.startedThrough??-1)).map(p=>p.text).join(' ');
+  let entry=turn.captionEntry;
+  if(!text){
+    if(interrupted&&entry){removeLiveEntry(entry);turn.captionEntry=null;}
+    return;
+  }
+  if(!entry)entry=turn.captionEntry=append('soulbot',text,undefined,turn.modelLabel);
+  if(!entry)return;
+  entry.text.textContent=text.slice(0,8000);
+  entry.row.dataset.interrupted=String(interrupted);
+  if(turn.modelLabel&&!entry.badge){
+    // append() may already have supplied the badge on its first insertion.
+    const existing=Array.from(entry.row.children||[]).find(child=>child.className==='caption-model');
+    const badge=existing||document.createElement('span');
+    badge.className='caption-model';badge.textContent=turn.modelLabel.slice(0,200);badge.title=badge.textContent;
+    if(!existing)entry.row.append(badge);
+    entry.badge=badge;entry.row.dataset.model='true';
+  }
+  ui['live-caption-text'].textContent=entry.text.textContent;
+  if(captionFollow)scrollCaptionLatest();
+}
+function beganPhrase(turn,sequence){
+  turn.startedThrough=Math.max(turn.startedThrough??-1,sequence);liveReply(turn);
+}
+function completedPacket(turn,sequence){
+  const done=turn.playedPackets||(turn.playedPackets=new Set());
+  if(sequence<(turn.playedThrough||0))return;
+  done.add(sequence);
+  while(done.delete(turn.playedThrough||0))turn.playedThrough=(turn.playedThrough||0)+1;
+}
+function stopAudio(fade=false) {
   outputRevision += 1;
   if (!playback) return;
   const prior=playback;
@@ -537,16 +663,25 @@ function stopAudio() {
   meter?.();
   setVoiceLevel(0);
   if(prior.pcm){
-    for(const node of prior.sources){node.onended=null;try{node.stop();node.disconnect();}catch{}}
-    prior.sources.clear();
+    const nodes=[...prior.sources];prior.sources.clear();
     if(prior.startTimer!=null)clearTimeout(prior.startTimer);
-    try{prior.analyser?.disconnect();}catch{}
-    return;
+    for(const timer of prior.captionTimers||[])clearTimeout(timer);
+    const context=prior.turn?.session?.context,gain=prior.gain?.gain;
+    const release=()=>{for(const node of nodes)try{node.disconnect();}catch{};try{prior.analyser?.disconnect();prior.gain?.disconnect();}catch{}};
+    const soft=fade&&context&&typeof gain?.linearRampToValueAtTime==='function';
+    if(soft){
+      try{const now=context.currentTime;gain.cancelScheduledValues(now);gain.setValueAtTime(gain.value,now);gain.linearRampToValueAtTime(0,now+.025);
+        for(const node of nodes){node.onended=null;try{node.stop(now+.025);}catch{}}
+        setTimeout(release,35);return;
+      }catch{/* Immediate stop if the audio graph cannot schedule a fade. */}
+    }
+    for(const node of nodes){node.onended=null;try{node.stop();}catch{}}
+    release();return;
   }
-  audio.pause();
-  audio.removeAttribute('src');
-  audio.load();
-  URL.revokeObjectURL(uri);
+  const release=()=>{audio.pause();audio.removeAttribute('src');audio.load();URL.revokeObjectURL(uri);};
+  if(fade&&typeof audio.volume==='number'&&!audio.paused&&typeof setTimeout==='function'){
+    const initial=audio.volume;for(let i=1;i<=5;i++)setTimeout(()=>{if(i===5)release();else audio.volume=initial*(1-i/5);},i*5);
+  }else release();
 }
 
 function settleNativeTurn(session, method, requestId, parameters={}) {
@@ -562,20 +697,16 @@ function settleNativeTurn(session, method, requestId, parameters={}) {
 
 function stopTurn(endSession = false, session = capture) {
   void cancelPreview(session);
-  const requestId = active?.id ?? playback?.requestId ?? (endSession ? session?.lastRequestId : undefined);
+  const turn=active||playback?.turn;
+  const requestId = turn?.id ?? playback?.requestId ?? (endSession ? session?.lastRequestId : undefined);
+  if(turn?.phrases?.size)liveReply(turn,{interrupted:true});
+  const playedThrough=turn?.playedThrough||0;
+  const completed=!turn&&!!requestId&&session?.lastFullyPlayedRequest===requestId;
   clearPlayoutTimer(active);
   active = undefined;
-  if (endSession) {
-    // capture_end releases the native session; keep an immediate cancellation for
-    // pending generation/output. A closed session is never used for new prompts.
-    if(requestId) {
-      try { void Promise.resolve(api?.stop?.({requestId,interrupt:false})).catch(()=>undefined); }
-      catch { /* already stopped locally */ }
-    }
-  } else {
-    settleNativeTurn(session,'stop',requestId,{interrupt:true});
-  }
-  stopAudio();
+  if (!endSession)settleNativeTurn(session,'stop',requestId,{interrupt:true,playedThrough});
+  stopAudio(!endSession);
+  return {requestId,playedThrough,completed};
 }
 
 function dispose(session) {
@@ -589,15 +720,16 @@ function dispose(session) {
 }
 
 function stopAll(rewarm=false) {
+  stopRingback();
   cancelCompanion();
   generation += 1;
   starting = false;
   const prior = capture;
   const hadCall=!!(prior||active||playback);
   capture = undefined;
-  stopTurn(true, prior);
+  const interrupted=stopTurn(true, prior);
   dispose(prior);
-  const disarmed=api?.disarmCapture?.().catch(() => undefined);
+  const disarmed=api?.disarmCapture?.(interrupted).catch(() => undefined);
   clearTranscript();
   show('idle', 'Microphone off.');
   if(hadCall)playCallCue('end');
@@ -734,7 +866,7 @@ function meterPlayback(audio,wav,session,version) {
 
 function finishPlayedTurn(turn,stage='listening',message='Listening for your next turn.'){
   const session=turn.session;
-  if(stage==='listening')acknowledgeOpening(turn);
+  if(stage==='listening'){acknowledgeOpening(turn);session.lastFullyPlayedRequest=turn.id;}
   settleNativeTurn(session,stage==='listening'?'outputFinished':'stop',turn.id);
   if(stage==='listening'&&turn.endRequested===true){
     // Commit the spoken farewell before ending and saving the conversation.
@@ -746,12 +878,12 @@ function finishPlayedTurn(turn,stage='listening',message='Listening for your nex
   }
   if(session===capture&&!session.segment&&!active)show(stage,message);
 }
-async function playWave(wav, session, requestId, turn, onComplete) {
+async function playWave(wav, session, requestId, turn, onComplete, firstSequence=0) {
   if (session !== capture || (!ArrayBuffer.isView(wav) && !(wav instanceof ArrayBuffer)) || !wav.byteLength) return false;
   const uri = URL.createObjectURL(new Blob([wav], {type:'audio/wav'}));
   const audio = new Audio(uri);
   const version = ++outputRevision;
-  playback = { audio, uri, version, requestId };
+  playback = { audio, uri, version, requestId,turn };
   function complete(stage, message) {
     if (playback?.version !== version || session !== capture) return;
     stopAudio();
@@ -762,6 +894,7 @@ async function playWave(wav, session, requestId, turn, onComplete) {
   // returned play() promise or the completion of synthesis.
   audio.addEventListener('playing', () => {
     if(session!==capture||playback?.version!==version)return;
+    beganPhrase(turn,firstSequence);
     if(!turn.firstPlaying){turn.firstPlaying=true;feedbackLatency(turn,session);}
     playback.meter=meterPlayback(audio,wav,session,version);
   }, {once:true});
@@ -789,13 +922,14 @@ function clearPlayoutTimer(turn){
 function acknowledgeOpening(turn){
   if(turn.opening&&turn.openingText&&!turn.openingCaptionShown){
     turn.openingCaptionShown=true;
-    append('soulbot',turn.openingText,undefined,turn.modelLabel);
+    liveReply(turn,{finalText:turn.openingText,modelLabel:turn.modelLabel});
   }
 }
 function failPlayout(turn,message){
   if(active!==turn)return;
+  if(turn.phrases?.size)liveReply(turn,{interrupted:true});
   clearPlayoutTimer(turn);active=undefined;stopAudio();
-  settleNativeTurn(turn.session,'stop',turn.id);
+  settleNativeTurn(turn.session,'stop',turn.id,{playedThrough:turn.playedThrough||0});
   if(turn.opening){show('listening','Opening greeting unavailable. Microphone active.');return;}
   show('error',message);
 }
@@ -813,6 +947,7 @@ function streamingBlock(turn){
   const waitLimit=initial?(slow?340:250):Math.min(550,330+turn.underruns*70);
   let boundary=false;
   while(duration<target+0.42&&duration<1.65){
+    if(turn.phrases?.has(turn.nextSequence+packets.length)){boundary=true;break;}
     const next=turn.chunks.get(turn.nextSequence+packets.length);
     if(!next)break;
     if(!next.streaming||!next.pcm||next.pcm.rate!==first.pcm.rate||next.pcm.channels!==first.pcm.channels){boundary=true;break;}
@@ -836,13 +971,14 @@ function streamingBlock(turn){
 function startPcmPlayout(turn){
   const context=turn.session.context;
   if(!turn.session.pcmOutput||typeof context.createBuffer!=='function'||typeof context.createBufferSource!=='function')return null;
-  let analyser;
+  let analyser,gain;
   try{
+    gain=context.createGain?.();if(gain){gain.gain.value=1;gain.connect(context.destination);}
     analyser=context.createAnalyser?.();
-    if(analyser){analyser.fftSize=1024;analyser.connect(context.destination);}
+    if(analyser){analyser.fftSize=1024;analyser.connect(gain||context.destination);}
   }catch{analyser=null;}
   const lane={pcm:true,turn,requestId:turn.id,version:++outputRevision,sources:new Set(),nextTime:context.currentTime+.035,
-    scheduled:false,waiting:false,analyser,startTimer:null};
+    scheduled:false,waiting:false,analyser,gain,startTimer:null,captionTimers:new Set()};
   playback=lane;
   if(analyser&&typeof requestAnimationFrame==='function'){
     let frame;const levels=new Float32Array(analyser.fftSize);
@@ -873,7 +1009,7 @@ function pumpPcm(turn,lane){
   clearPlayoutTimer(turn);turn.bufferSince=null;
   try{
     while(turn.chunks.has(turn.nextSequence)){
-      const packet=turn.chunks.get(turn.nextSequence), pcm=packet.pcm;
+      const sequence=turn.nextSequence,packet=turn.chunks.get(sequence), pcm=packet.pcm;
       if(!pcm)throw Error('An audio packet was not valid PCM.');
       const frames=pcm.data.byteLength/pcm.align;
       const buffer=context.createBuffer(pcm.channels,frames,pcm.rate);
@@ -883,7 +1019,7 @@ function pumpPcm(turn,lane){
         for(let i=0;i<frames;i++)samples[i]=raw.getInt16(i*pcm.align+channel*2,true)/32768;
       }
       const node=context.createBufferSource();node.buffer=buffer;
-      node.connect(lane.analyser||context.destination);
+      node.connect(lane.analyser||lane.gain||context.destination);
       const when=Math.max(lane.nextTime,context.currentTime+.008);
       if(lane.scheduled&&when>lane.nextTime+.025&&!turn.starved){turn.underruns++;turn.starved=true;}
       lane.nextTime=when+frames/pcm.rate;
@@ -891,6 +1027,7 @@ function pumpPcm(turn,lane){
       node.onended=()=>{
         lane.sources.delete(node);try{node.disconnect();}catch{}
         if(playback!==lane||active!==turn||capture!==turn.session)return;
+        completedPacket(turn,sequence);
         if(!lane.sources.size){
           if(turn.expectedChunks!==null&&turn.nextSequence===turn.expectedChunks){
             stopAudio();active=undefined;finishPlayedTurn(turn);return;
@@ -901,6 +1038,10 @@ function pumpPcm(turn,lane){
         pumpPcm(turn,lane);
       };
       node.start(when);
+      if(turn.phrases?.has(sequence)){
+        const timer=setTimeout(()=>{lane.captionTimers.delete(timer);if(playback===lane&&active===turn)beganPhrase(turn,sequence);},Math.max(0,(when-context.currentTime)*1000));
+        lane.captionTimers.add(timer);
+      }
       if(!lane.scheduled){
         lane.scheduled=true;
         const delay=Math.max(0,(when-context.currentTime)*1000);
@@ -942,13 +1083,14 @@ function pumpStream(turn) {
     void playWave(block.wav,session,id,turn,(stage,message)=>{
       if(active!==turn || session!==capture)return;
       if(stage==='error'){failPlayout(turn,message);return;}
+      for(let seq=start;seq<end;seq++)completedPacket(turn,seq);
       turn.nextSequence=end;turn.completedBlocks++;
       if(!turn.chunks.has(end)&&(turn.expectedChunks===null||end<turn.expectedChunks)&&!turn.starved){
         turn.starved=true;turn.underruns++;
       }
       pumpStream(turn);
       if(!playback && active===turn)show('thinking','Buffering the next part of the reply.');
-    }).then(ok=>{
+    },start).then(ok=>{
       if(!ok && active===turn && session===capture && !playback)failPlayout(turn,'A reply audio chunk was invalid.');
     });
     return;
@@ -972,8 +1114,13 @@ function prepareDuringPause(session,segment){
   }
   const wav=wavFromChunks(segment.parts.slice(0,stop),session.context.sampleRate);
   segment.prefetchStarted=true;session.prefetchPending=true;
-  const requestId=crypto.randomUUID();
-  void api.prepareAsr({requestId,wav}).catch(()=>undefined).finally(()=>{session.prefetchPending=false;});
+  const revision=segment.pauseRevision||0,requestId=crypto.randomUUID();
+  void api.prepareAsr({requestId,wav}).then(result=>{
+    if(session===capture&&session.segment===segment&&!session.muted&&(segment.pauseRevision||0)===revision){
+      segment.endpointUnfinished=unfinishedThought(result?.transcript);
+      segment.endpointNarrative=narrativePause(result?.transcript,segment.voiced);
+    }
+  }).catch(()=>undefined).finally(()=>{session.prefetchPending=false;});
 }
 
 async function openingGreeting(session){
@@ -997,6 +1144,7 @@ async function openingGreeting(session){
       active=undefined;settleNativeTurn(session,'stop',id);show('listening','Microphone active. Speak when ready.');return;
     }
     turn.openingText=typeof reply.reply==='string'?reply.reply.slice(0,200):'';turn.modelLabel=reply.modelLabel;
+    if(turn.phrases?.size)liveReply(turn);
     turn.expectedChunks=reply.chunks;
     pumpStream(turn);
   }catch{
@@ -1051,7 +1199,8 @@ async function submit(session, segment) {
     if (active !== turn || session !== capture) return;
     turn.endRequested=reply?.endCall===true;
     if(!turn.captionShown)append('user', reply?.transcript);
-    append('soulbot', reply?.reply,undefined,reply?.modelLabel);
+    if(turn.phrases?.size){turn.modelLabel=reply?.modelLabel||turn.modelLabel;liveReply(turn);}
+    else liveReply(turn,{finalText:reply?.reply,modelLabel:reply?.modelLabel});
     if(Number.isSafeInteger(reply?.chunks) && reply.chunks>0) {
       if(reply.chunks>4096){failPlayout(turn,'The reply exceeded the local audio packet limit.');return;}
       turn.expectedChunks=reply.chunks;
@@ -1132,6 +1281,49 @@ function maybePreview(session,segment){
   void Promise.resolve().then(work);
 }
 
+const filterFrameSize=480,filterDelay=1440,filterQueueLimit=1920;
+function reportFilterFallback(session,state,unprocessed){
+  if(session!==capture||session.filter!==state)return;
+  session.filter=null;state.epoch++;state.pending=[];
+  ui['noise-suppression-status'].textContent='DeepFilterNet3 unavailable or busy; using WebRTC noise reduction.';
+  for(const track of session.stream.getAudioTracks()){try{void Promise.resolve(track.applyConstraints?.({noiseSuppression,echoCancellation:true,autoGainControl:true})).catch(()=>undefined);}catch{/* Continue with raw capture if the device rejects a constraint. */}}
+  if(session.muted)return;
+  const raw=[...state.tail,...unprocessed];state.tail=[];
+  for(let i=0;i<raw.length;i+=filterFrameSize)captureFrame(session,Float32Array.from(raw.slice(i,i+filterFrameSize)));
+}
+function resetCaptureFilter(session){
+  const state=session.filter;if(!state)return;
+  state.epoch++;state.pending=[];state.tail=[];state.inflight=[];state.resetting=true;
+  // Wait for the old request to complete and discard its output before
+  // resetting state; no frames from before mute can reach the new turn.
+  const old=state.job;
+  state.job=Promise.resolve(old).catch(()=>undefined).then(()=>api.denoiseCapture([],true)).then(()=>{
+    if(session!==capture||session.filter!==state)return;state.resetting=false;state.busy=false;state.job=null;
+  }).catch(()=>reportFilterFallback(session,state,[]));
+}
+function drainCaptureFilter(session,state){
+  if(session!==capture||session.filter!==state||session.muted||state.resetting||state.busy||state.pending.length<filterFrameSize)return;
+  const count=Math.min(2,Math.floor(state.pending.length/filterFrameSize))*filterFrameSize;
+  const batch=state.pending.splice(0,count),epoch=state.epoch;state.busy=true;state.inflight=batch;
+  state.job=Promise.resolve(api.denoiseCapture(batch)).then(output=>{
+    if(session!==capture||session.filter!==state||state.epoch!==epoch||session.muted)return;
+    if(!Array.isArray(output)||output.length!==batch.length||output.some(value=>!Number.isFinite(value)))throw Error('Invalid denoiser output');
+    state.tail=[...state.tail,...batch].slice(-filterDelay);
+    for(let i=0;i<output.length;i+=filterFrameSize)captureFrame(session,Float32Array.from(output.slice(i,i+filterFrameSize)));
+    state.busy=false;state.job=null;state.inflight=[];drainCaptureFilter(session,state);
+  }).catch(()=>{if(session===capture&&session.filter===state&&state.epoch===epoch)reportFilterFallback(session,state,[...batch,...state.pending]);});
+}
+function processCaptureInput(session,input){
+  if(session!==capture||session.muted)return;
+  const state=session.filter;if(!state){captureFrame(session,input);return;}
+  if(state.resetting)return;
+  state.pending.push(...input);
+  // A bounded queue prevents background DSP from building a delayed backlog.
+  // On overload, replay the in-flight and queued raw samples once, preserving
+  // the timeline without waiting for the delayed worker.
+  if(state.pending.length>filterQueueLimit){reportFilterFallback(session,state,[...(state.inflight||[]),...state.pending]);return;}
+  drainCaptureFilter(session,state);
+}
 function captureFrame(session, input) {
   if (session !== capture || session.muted) return;
   const dt = input.length / session.context.sampleRate;
@@ -1188,6 +1380,7 @@ function captureFrame(session, input) {
   segment.length += dt;
   if (voiced) {
     if (segment.silence > .12) segment.pauseBudget += segment.silence * .35;
+    if(segment.silence>0&&segment.prefetchStarted){segment.pauseRevision=(segment.pauseRevision||0)+1;segment.prefetchStarted=false;segment.endpointUnfinished=false;segment.endpointNarrative=false;}
     segment.voiced += dt;
     segment.silence = 0;
     segment.trailingFrames = [];
@@ -1212,15 +1405,19 @@ async function start() {
   const token = ++generation;
   starting = true;speechEngineNative=false;ui['voice-engine-label'].textContent='Voice synthesis: waiting for audio';
   show('warming','Starting call. Microphone still off.');
+  startRingback();
   let context, stream, session;
   try {
     context = new contextType();
     const resumed = context.resume();
     void resumed.catch(() => undefined);
-    const audio=selectedAudioConstraints();
-    await api.armCapture?.(speechLanguage==='auto'?null:speechLanguage);
+    const requestDenoise=noiseSuppression&&preferDeepFilter&&context.sampleRate===48000&&typeof api?.denoiseCapture==='function';
+    const captureInfo=await api.armCapture?.(speechLanguage==='auto'?null:speechLanguage,requestDenoise);
+    const denoiseReady=requestDenoise&&captureInfo?.denoiseReady===true;
+    const audio=selectedAudioConstraints(denoiseReady);
     if (token !== generation) { void context.close().catch(() => undefined); return; }
     if(supportsCompanion){companionNonce=null;companionPhase='cold';}
+    stopRingback();
     show('warming','Requesting microphone access.');
     stream = await media.getUserMedia({ audio, video:false });
     if (token !== generation) { dispose({context,stream}); return; }
@@ -1238,10 +1435,10 @@ async function start() {
       }else pcmOutput=false;
     }
     if(token!==generation){dispose({context,stream,source,processor,mute});return;}
-    session = { context, stream, source, processor, mute, pcmOutput, floor:.0015, preroll:[], prerollTime:0, onset:0, muted:false };
+    session = { context, stream, source, processor, mute, pcmOutput, floor:.0015, preroll:[], prerollTime:0, onset:0, muted:false,filter:denoiseReady?{pending:[],inflight:[],tail:[],epoch:0,busy:false,resetting:false,job:null}:null };
     capture = session;
-    reportNoiseSettings(stream);
-    processor.onaudioprocess = event => captureFrame(session,event.inputBuffer.getChannelData(0));
+    reportNoiseSettings(stream,denoiseReady);
+    processor.onaudioprocess = event => processCaptureInput(session,event.inputBuffer.getChannelData(0));
     source.connect(processor);
     processor.connect(mute);
     mute.connect(context.destination);
@@ -1262,6 +1459,7 @@ async function start() {
     if (stream && context) dispose(session || {context,stream});
     else if (context?.state !== 'closed') void context?.close().catch(() => undefined);
     if (token !== generation) return;
+    stopRingback();
     void api?.disarmCapture?.().catch(() => undefined);
     capture = undefined;
     starting = false;
@@ -1286,6 +1484,7 @@ for(const type of ['wheel','touchstart','pointerdown','keydown'])ui['caption-scr
 ui['caption-follow'].addEventListener('click',()=>{captionFollow=true;scrollCaptionLatest(true);});
 syncCaptions();
 function clearTranscript(){
+  discordCaptionPreviews.clear();
   ui['transcript-list'].replaceChildren();
   ui['transcript-empty'].hidden = false;
   ui.clear.disabled = true;
@@ -1322,6 +1521,15 @@ const unsub = api?.onStatus?.(event => {
     active.captionShown=true;
   }
   if(!playback)show(event.stage, stages[event.stage]);
+});
+const unsubPhrases=api?.onReplyPhrase?.(event=>{
+  const turn=active;
+  if(!turn||turn.id!==event?.requestId||!Number.isSafeInteger(event.firstSequence)||event.firstSequence<0||event.firstSequence>=4096||typeof event.text!=='string'||!event.text.trim())return;
+  const pieces=turn.phrases||(turn.phrases=new Map());
+  const first=event.firstSequence,existing=pieces.get(first);
+  pieces.set(first,{firstSequence:first,endSequence:Number.isSafeInteger(event.endSequence)&&event.endSequence>first&&event.endSequence<=4096?event.endSequence:existing?.endSequence,text:event.text.trim().slice(0,8000)});
+  if(typeof event.modelLabel==='string'&&event.modelLabel.trim())turn.modelLabel=event.modelLabel;
+  if(first<=(turn.startedThrough??-1))liveReply(turn);
 });
 const unsubChunks=api?.onAudioChunk?.(event=>{
   const turn=active;
@@ -1362,6 +1570,7 @@ window.addEventListener('pagehide', () => {
   if (typeof unsub === 'function') unsub();
   if (typeof unsubTrayStop === 'function') unsubTrayStop();
   if (typeof unsubChunks === 'function') unsubChunks();
+  if (typeof unsubPhrases === 'function') unsubPhrases();
   if (typeof unsubSpeechEngine === 'function') unsubSpeechEngine();
   if (typeof unsubModelWarm === 'function') unsubModelWarm();
 }, {once:true});

@@ -8,7 +8,7 @@
     "withGlobalTauri": true,
     "windows": [],
     "security": {
-      "capabilities": ["workspace", "cloud-provider-settings"],
+      "capabilities": ["workspace", "cloud-provider-settings", "denoise-capture"],
       "csp": "default-src 'none'; script-src 'self'; style-src 'self'; media-src blob:; img-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'"
     }
   },

@@ -264,6 +264,23 @@ impl ConversationHistory {
         }
     }
 
+    /// Separate history instance for explicitly authorized owner's solo epoch.
+    /// Forget older group or roster scopes before ever preparing cloud input.
+    pub(crate) fn record_cloud(&mut self,frame:Arc<VoiceFrame>,transcript:&str,reply:&str){
+        if !frame.cloud_owner_now(){self.clear();return;}
+        if self.speakers.get(&frame.speaker).is_some_and(|entry|!frame.same_cloud_scope(&entry.scope)){
+            self.clear();
+        }
+        self.record(frame,transcript,reply);
+    }
+    pub(crate) fn snapshot_cloud(&mut self,frame:&VoiceFrame)->Option<SummaryHistory>{
+        if !frame.cloud_owner_now(){self.clear();return None;}
+        if self.speakers.get(&frame.speaker).is_some_and(|entry|!frame.same_cloud_scope(&entry.scope)){
+            self.clear();
+            return None;
+        }
+        self.snapshot(frame)
+    }
     pub(crate) fn snapshot(&mut self,frame:&VoiceFrame)->Option<SummaryHistory>{
         self.prune();
         let entry=self.speakers.get(&frame.speaker)?;
@@ -383,6 +400,23 @@ pub(crate) fn bounded_summary(raw:&str)->Option<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn cloud_history_never_carries_other_speaker_or_stale_roster_scope(){
+        let (owner,_,joined)=crate::voice::test_audio_frame_as(1,1);
+        let mut history=ConversationHistory::default();
+        history.record_cloud(Arc::clone(&owner),"Owner solo only","Delivered answer");
+        assert!(history.snapshot_cloud(&owner).unwrap().conversation_context("owner").iter().any(|m|m.content.contains("Owner solo only")));
+        joined();
+        assert!(history.snapshot_cloud(&owner).is_none());
+        let (group,_,_)=crate::voice::test_audio_frame_as(2,1);
+        history.record_cloud(Arc::clone(&group),"Group private speech","Group reply");
+        assert!(history.snapshot_cloud(&group).is_none());
+        let (other,_,_)=crate::voice::test_audio_frame_as(1,2);
+        history.record_cloud(Arc::clone(&other),"Other user's speech","Other reply");
+        assert!(history.snapshot_cloud(&other).is_none());
+        let (new_owner,_,_)=crate::voice::test_audio_frame_as(1,1);
+        assert!(history.snapshot_cloud(&new_owner).is_none());
+    }
     #[test]fn explicit_post_is_not_general_conversation_or_another_destination(){
         for text in ["Fammi un riassunto di quello di cui abbiamo parlato e mandamelo nella chat di Discord.",
             "Mandami un riepilogo qui in chat.", "Please send a summary of our discussion in this chat.",

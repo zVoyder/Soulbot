@@ -278,3 +278,65 @@ fn interrupted_opening_is_not_remembered_or_repeated_and_greeting_only_is_not_sa
     c.opening_greeting_streaming(&runtime,"new-greet",&opening,&mut |_,_|Ok(())).unwrap();
     c.output_finished("new-greet");assert!(c.finish_conversation().is_none());
 }
+
+#[test]
+fn interrupted_played_prefix_enters_context_but_unheard_suffix_does_not(){
+    struct Captions{prompt:Mutex<Vec<ChatMessage>>,events:Mutex<Vec<(u32,Option<u32>,String)>>}
+    impl TalkRuntime for Captions{
+        fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok("A new question".into())}
+        fn reply(&self,p:&[ChatMessage],_:&AtomicBool)->Result<String,String>{
+            *self.prompt.lock().unwrap()=p.to_vec();
+            Ok("This is the spoken prefix. This is the unheard remainder.".into())
+        }
+        fn live_phrase(&self,first:u32,end:Option<u32>,text:&str){
+            self.events.lock().unwrap().push((first,end,text.to_owned()));
+        }
+        fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{Ok(wave())}
+    }
+    let runtime=Captions{prompt:Mutex::new(vec![]),events:Mutex::new(vec![])};
+    let c=TalkCoordinator::new();
+    c.talk_streaming(&runtime,"first",&wave(),"",|_,_|{},&mut |seq,_|{
+        let e=runtime.events.lock().unwrap();
+        assert!(e.iter().any(|(start,end,_)|*start==seq&&end.is_none()));
+        Ok(())
+    }).unwrap();
+    c.interrupt_played("first",1);
+    c.talk(&runtime,"next",&wave(),"",|_,_|{}).unwrap();
+    let prompt=runtime.prompt.lock().unwrap();
+    let spoken=prompt.iter().filter(|m|m.role=="assistant").map(|m|m.content.as_str()).collect::<Vec<_>>();
+    assert_eq!(spoken,vec!["This is the spoken prefix."]);
+    assert!(!spoken.join(" ").contains("unheard"));
+    drop(prompt);
+    let active=TalkCoordinator::new();
+    let interrupted=active.talk_streaming(&runtime,"active",&wave(),"",|_,_|{},&mut |sequence,_|{
+        if sequence==1{active.interrupt_played("active",1);}
+        Ok(())
+    });
+    assert!(interrupted.is_err());
+    active.talk(&runtime,"next",&wave(),"",|_,_|{}).unwrap();
+    let prompt=runtime.prompt.lock().unwrap();
+    assert_eq!(prompt.iter().filter(|m|m.role=="assistant").map(|m|m.content.as_str()).collect::<Vec<_>>(),vec!["This is the spoken prefix."]);
+}
+
+#[test]
+fn repeated_voice_pcm_is_bounded_even_when_sequence_ids_are_fresh(){
+    struct Loop;
+    impl TalkRuntime for Loop{
+        fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok("test".into())}
+        fn reply(&self,_:&[ChatMessage],_:&AtomicBool)->Result<String,String>{Ok("A short reply.".into())}
+        fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{panic!("stream expected")}
+        fn synthesize_stream(&self,_:&str,_:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
+            let mut packet=wave()[..44].to_vec();
+            let frames=6400usize;
+            packet[4..8].copy_from_slice(&((36+frames*2) as u32).to_le_bytes());
+            packet[40..44].copy_from_slice(&((frames*2) as u32).to_le_bytes());
+            for i in 0..frames {packet.extend_from_slice(&((i as i16%511)*12-2000).to_le_bytes());}
+            for _ in 0..15{emit(&packet)?;}
+            Ok(())
+        }
+    }
+    let mut count=0;
+    let result=TalkCoordinator::new().talk_streaming(&Loop,"loop",&wave(),"",|_,_|{},&mut |_,_|{count+=1;Ok(())});
+    assert!(matches!(result,Err(TalkError::Engine(ref message)) if message.contains("Repeated voice")));
+    assert_eq!(count,2);
+}
