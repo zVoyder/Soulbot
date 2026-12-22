@@ -333,7 +333,16 @@ mod tests {
     fn rejects_relative_parent_traversal_and_executable_directory() {
         let f = Fixture::new(); f.complete();
         assert_eq!(EnginePaths::from_resources(Path::new("engines")), Err(LayoutError::ResourceRoot));
-        assert_eq!(EnginePaths::from_resources(&f.0.join("engines/..")), Err(LayoutError::ResourceRoot));
+        // PathBuf::join normalizes parent traversal on verbatim Windows paths.
+        // Construct the literal path to exercise the guard, not path normalization.
+        let mut raw = f.0.as_os_str().to_os_string();
+        #[cfg(windows)]
+        raw.push("\\engines\\..");
+        #[cfg(not(windows))]
+        raw.push("/engines/..");
+        let traversal = PathBuf::from(raw);
+        assert!(traversal.components().any(|c| matches!(c, Component::ParentDir)), "fixture must retain literal traversal");
+        assert_eq!(EnginePaths::from_resources(&traversal), Err(LayoutError::ResourceRoot));
         let bin = f.0.join("engines/llama/llama-server.exe");
         fs::remove_file(&bin).unwrap();
         fs::create_dir(bin).unwrap();
