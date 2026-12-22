@@ -103,3 +103,33 @@ fn failed_unacknowledged_playback_stays_out_of_the_next_reply(){
     c.talk(&runtime,"next",&wave(),"",|_,_|{}).unwrap();
     assert!(!runtime.0.lock().unwrap().iter().any(|entry|entry.role=="assistant"));
 }
+
+#[test]
+fn streaming_speaks_a_complete_phrase_before_model_finishes() {
+    struct Streaming { emitted: AtomicBool }
+    impl TalkRuntime for Streaming {
+        fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok("Test".into())}
+        fn reply(&self,_:&[ChatMessage],_:&AtomicBool)->Result<String,String>{panic!("batch path")}
+        fn reply_stream(&self,_:&[ChatMessage],_:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
+            emit("This is the first ")?;
+            assert!(!self.emitted.load(Ordering::Acquire));
+            emit("spoken sentence. ")?;
+            assert!(self.emitted.load(Ordering::Acquire));
+            emit("Another sentence.")?;
+            Ok("This is the first spoken sentence. Another sentence.".into())
+        }
+        fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{Ok(wave())}
+    }
+    let c=TalkCoordinator::new();
+    let runtime=Streaming{emitted:AtomicBool::new(false)};
+    let mut chunks=vec![];
+    let result=c.talk_streaming(&runtime,"first",&wave(),"",|_,_|{},&mut |sequence,wav|{
+        runtime.emitted.store(true,Ordering::Release);
+        assert_eq!(wav,wave());
+        chunks.push(sequence);
+        Ok(())
+    }).unwrap();
+    assert_eq!(chunks,vec![0,1]);
+    assert_eq!(result.reply,"This is the first spoken sentence. Another sentence.");
+    assert!(result.wav.is_empty());
+}

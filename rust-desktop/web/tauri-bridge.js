@@ -34,13 +34,14 @@
     },
     async talk({wav,requestId}) {
       if (!captureId) throw new Error('Start Talk in the workspace first.');
-      if (!(wav instanceof ArrayBuffer) || wav.byteLength > 384044) throw new Error('Invalid Talk audio.');
+      if (!(wav instanceof ArrayBuffer) || wav.byteLength > 44 + 30 * 16000 * 2) throw new Error('Invalid Talk audio.');
       const result = await app.core.invoke('talk',{captureId,requestId,wav:Array.from(new Uint8Array(wav))});
       return {...result, wav:Array.isArray(result.wav)?Uint8Array.from(result.wav):undefined};
     },
     async stop({requestId}) { if(captureId) await app.core.invoke('talk_interrupt',{captureId,requestId}); },
     async outputFinished({requestId}) { if(captureId) await app.core.invoke('talk_output_finished',{captureId,requestId}); },
     onStatus(callback) { return listen('soulbot:status',callback); },
+    onAudioChunk(callback) { return listen('soulbot:audio-chunk',event=>callback({...event,wav:Array.isArray(event.wav)?Uint8Array.from(event.wav):undefined})); },
     onStopListening(callback) { return listen('soulbot:stop-listening',callback); },
     discordStatus() { return app.core.invoke('discord_status'); },
     discordInvite() { return app.core.invoke('discord_invite'); },

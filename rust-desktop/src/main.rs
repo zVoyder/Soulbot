@@ -36,7 +36,7 @@ use tauri::{
 };
 
 const MAIN_WINDOW: &str = "main";
-const FRAME_LIMIT: usize = 44 + 12 * 16_000 * 2;
+const FRAME_LIMIT: usize = 44 + 30 * 16_000 * 2;
 
 struct Desktop {
     update_gate: UpdateGate,
@@ -56,6 +56,7 @@ struct Desktop {
 
 struct ActiveRuntime {
     engine: Arc<DesktopVoiceRuntime>,
+    warm_cancel: Arc<AtomicBool>,
     soul: Arc<str>,
     archive_ticket: Option<ArchiveTicket>,
     memory_recall: Option<Arc<DesktopRecall>>,
@@ -103,6 +104,7 @@ impl Desktop {
         self.coordinator.stop();
         // An in-flight worker may retain an Arc until cancellation unwinds. The local
         // engine runtime and warm process are dropped when the last worker releases it.
+        if let Some(live)=runtime.as_ref(){live.warm_cancel.store(true,Ordering::Release);}
         runtime.take();
     }
 }
@@ -115,11 +117,16 @@ struct TalkStatus<'a> {
     message: &'a str,
 }
 
+#[derive(Clone,Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioChunk<'a>{request_id:&'a str,sequence:u32,wav:&'a [u8]}
+
 #[derive(Serialize)]
 struct Reply {
     transcript: String,
     reply: String,
     wav: Vec<u8>,
+    chunks: u32,
 }
 
 #[cfg(debug_assertions)]
@@ -240,6 +247,19 @@ impl TalkRuntime for DesktopVoiceRuntime {
 }
 
 impl DesktopVoiceRuntime {
+    fn config_for_model(&self,id:&str,cancel:&AtomicBool)->Result<LlamaConfig,String>{
+        let model=if id==LEGACY_MODEL {
+            self.legacy_model.clone().ok_or("Missing manually configured local model.")?
+        } else { self.library.resolve(id,ModelKind::Llm,cancel)?.primary_model };
+        Ok(LlamaConfig{executable:self.llama_path.clone(),model,model_id:id.into(),context_size:Some(4096),thinking:false})
+    }
+    fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
+        self.router.warm(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)
+    }
+    fn stream_for_request(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
+        let tier=requested_tier(request,Mode::Auto,false);
+        self.router.reply_stream(tier,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),messages,cancel,emit)
+    }
     fn reply_for_request(&self, messages:&[ChatMessage], request:&str, cancel:&AtomicBool)->Result<String,String> {
         let tier = requested_tier(request, Mode::Auto, false);
         self.router.reply(tier, &self.candidates, available_memory, |id, cancel| {
@@ -318,7 +338,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
         None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
     };
-    Ok(ActiveRuntime { engine: Arc::new(engine), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None })
+    Ok(ActiveRuntime { engine: Arc::new(engine), warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None })
 }
 
 struct CaptureRuntime<'a> {
@@ -356,6 +376,16 @@ impl TalkRuntime for CaptureRuntime<'_> {
         }
     }
 
+    fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
+        self.check()?;
+        let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Talk could not find the current user turn.")?;
+        if let Some((_,recall))=self.memory{
+            let scoped=recall.augment(messages)?;
+            self.runtime.stream_for_request(&scoped,&request.content,cancel,emit)
+        }else{
+            self.runtime.stream_for_request(messages,&request.content,cancel,emit)
+        }
+    }
     fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         self.check()?;
         self.runtime.synthesize(text, cancel)
@@ -410,8 +440,13 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     pending.take();
     let mut runtime=result?;
     runtime.archive_ticket=archive_ticket;
+    let warm_engine=Arc::clone(&runtime.engine);
+    let warm_cancel=Arc::clone(&runtime.warm_cancel);
     *slot=Some(runtime);
     desktop.active_capture.store(id,Ordering::SeqCst);
+    // Explicit Talk owns this warm worker; stopping Talk cancels startup and
+    // releases the model. Do not delay microphone permission or capture.
+    tauri::async_runtime::spawn_blocking(move||{let _=warm_engine.warm(&warm_cancel);});
     Ok(id)
 }
 
@@ -447,9 +482,16 @@ fn talk_interrupt(
     window:WebviewWindow, desktop:State<'_,Desktop>, capture_id:u64, request_id:String,
 )->Result<(),String>{
     validate_talk_callback(&window,&request_id)?;
-    let _slot=desktop.runtime_slot();
+    let slot=desktop.runtime_slot();
     if capture_id!=0 && desktop.active_capture.load(Ordering::SeqCst)==capture_id {
         desktop.coordinator.interrupt(&request_id);
+        // After a barge-in, restore the quick model while the person is still
+        // speaking; the capture-level flag cancels warm-up on Stop.
+        if let Some(live)=slot.as_ref(){
+            let engine=Arc::clone(&live.engine);
+            let cancel=Arc::clone(&live.warm_cancel);
+            tauri::async_runtime::spawn_blocking(move||{let _=engine.warm(&cancel);});
+        }
     }
     Ok(())
 }
@@ -509,8 +551,9 @@ async fn talk(
             runtime:&runtime,capture:&active,id:capture_id,
             memory:memory_recall.as_deref().map(|recall|(memory.as_ref(),recall)),
         };
+        let mut chunks=0;
         let reply = coordinator
-            .talk(
+            .talk_streaming(
                 &scoped_runtime,
                 &request_id,
                 &wav,
@@ -542,6 +585,14 @@ async fn talk(
                         }
                     }
                 },
+                &mut |sequence,wav| {
+                    scoped_runtime.check()?;
+                    window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:audio-chunk",
+                        AudioChunk{request_id:&request_id,sequence,wav})
+                        .map_err(|e|e.to_string())?;
+                    chunks=sequence+1;
+                    Ok(())
+                },
             )
             .map_err(|error| error.to_string())?;
         scoped_runtime.check()?;
@@ -549,6 +600,7 @@ async fn talk(
             transcript: reply.transcript,
             reply: reply.reply,
             wav: reply.wav,
+            chunks,
         })
     })
     .await

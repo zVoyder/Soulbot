@@ -195,3 +195,51 @@ http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
     assert!(ask("Ragiona a fondo",&pool,250).is_err());
     assert_eq!(resolutions.borrow().len(),4);
 }
+
+#[cfg(feature="native-http")]
+#[test]
+fn warmed_llama_stream_delivers_content_before_completion_and_ignores_hidden_reasoning(){
+ use soulbot_core::engines::{LlamaRuntime,LlamaConfig};
+ use soulbot_core::ChatMessage;
+ let f=Fixture::new();
+ let model=f.write("chat model.gguf",b"fixture");
+ let marker=f.0.join("first-delta-received");
+ let executable=f.executable("streaming-llama",r#"#!/usr/bin/env python3
+import http.server,json,sys,time,os
+from pathlib import Path
+args=sys.argv[1:]
+def arg(name): return args[args.index(name)+1]
+marker=Path(arg('--model')).parent/'first-delta-received'
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  data=json.dumps({'data':[{'id':arg('--alias')}]}).encode()
+  self.send_response(200);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+ def do_POST(self):
+  body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  assert body['stream'] is True
+  self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
+  def emit(value):
+   self.wfile.write(('data: '+json.dumps({'choices':[{'delta':value}]})+'\n\n').encode());self.wfile.flush()
+  emit({'reasoning_content':'private chain'})
+  emit({'content':'First spoken phrase. '})
+  for _ in range(100):
+   if marker.exists():break
+   time.sleep(.01)
+  assert marker.exists(), 'client waited for the whole HTTP result'
+  emit({'content':'Second phrase.'})
+  self.wfile.write(b'data: [DONE]\n\n');self.wfile.flush()
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
+"#);
+ let runtime=LlamaRuntime::new(LlamaConfig{executable,model,model_id:"stream-fixture".into(),context_size:None,thinking:false}).unwrap();
+ let cancel=AtomicBool::new(false);
+ runtime.warm(&cancel).unwrap();
+ assert!(!marker.exists());
+ let mut deltas=vec![];
+ let text=runtime.reply_stream(&[ChatMessage{role:"user",content:"Test".into()}],&cancel,&mut |delta|{
+   deltas.push(delta.to_owned());
+   fs::write(&marker,b"received").unwrap();
+   Ok(())
+ }).unwrap();
+ assert_eq!(deltas,["First spoken phrase. ","Second phrase."]);
+ assert_eq!(text,"First spoken phrase. Second phrase.");
+}

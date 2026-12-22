@@ -15,7 +15,7 @@ class Element extends EventTarget {
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
 function preview(invoke) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
-  let processor;
+  let processor, elapsed=0;
   class Audio extends EventTarget {
     async play(){calls.playing=this}
     async setSinkId(id){calls.output=id}
@@ -45,14 +45,14 @@ function preview(invoke) {
       enumerateDevices:async()=>[{kind:'audiooutput',deviceId:'speaker-test',label:'Speaker'}],
       getUserMedia:async()=>{calls.mic++;return stream;},
     }},
-    ArrayBuffer,Uint8Array,DataView,Audio,HTMLMediaElement:Audio,URL,Blob,crypto:{randomUUID},
+    ArrayBuffer,Uint8Array,DataView,Audio,HTMLMediaElement:Audio,URL,Blob,crypto:{randomUUID},performance:{now:()=>elapsed},
     document:{getElementById(id){const e=new Element();e.id=id;elements.set(id,e);return e;},createElement(){return new Element();}},
     Option:class{constructor(label,value){this.label=label;this.value=value;}},
     localStorage:{getItem:k=>k.endsWith(':output')?'speaker-test':null,setItem(){}},
   });
   sources.forEach(src=>vm.runInContext(src,sandbox));
   return {commands,elements,events,sandbox,calls,frames(arr,count){
-    for(let n=0;n<count;n++) processor.onaudioprocess({inputBuffer:{getChannelData:()=>arr}});
+    for(let n=0;n<count;n++) { elapsed += arr.length / 48; processor.onaudioprocess({inputBuffer:{getChannelData:()=>arr}}); }
   },start:()=>vm.runInContext('start()',sandbox)};
 }
 
@@ -131,4 +131,126 @@ test('only completed current playback acknowledges that answer to native Talk',a
   assert.equal(payload.requestId,turn.requestId);
   assert.equal(payload.captureId,17);
   assert.ok(!shell.commands.some(([name])=>name==='talk_interrupt'));
+});
+
+
+test('short pause remains one utterance and first-audio latency is measured only on playback',async()=>{
+  let finish;
+  const shell=preview(async name=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return new Promise(resolve=>{finish=resolve;});
+  });
+  await shell.start();await ticks();
+  const speech=new Float32Array(512).fill(.04),silence=new Float32Array(512);
+  shell.frames(speech,40);
+  shell.frames(silence,38); // ~405 ms hesitation
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,0);
+  shell.frames(speech,30);
+  shell.frames(silence,76);await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,1);
+  const wav=Uint8Array.from(shell.commands.find(([name])=>name==='talk')[1].wav);
+  assert.ok((wav.length-44)/32000 < 1.5, 'trim excess endpoint buffer before ASR');
+  finish({transcript:'One continued thought',reply:'Reply',wav:[82,73,70,70]});await ticks();
+  assert.doesNotMatch(shell.elements.get('status-message').textContent,/First audio/);
+  shell.calls.playing.dispatchEvent(new Event('playing'));
+  assert.match(shell.elements.get('status-message').textContent,/First audio 0\.81 s after speech/);
+});
+
+test('one frame of background noise cannot interrupt playback',async()=>{
+  const shell=preview(async name=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return {transcript:'One',reply:'Reply',wav:[82,73,70,70]};
+  });
+  await shell.start();await ticks();
+  const speech=new Float32Array(512).fill(.08),silence=new Float32Array(512);
+  shell.frames(speech,30);shell.frames(silence,68);await ticks();
+  assert.ok(shell.calls.playing);
+  shell.frames(speech,1);shell.frames(silence,30);
+  assert.notEqual(shell.calls.playing.paused,true);
+  assert.ok(!shell.commands.some(([name])=>name==='talk_interrupt'));
+  shell.frames(speech,16);await ticks();
+  assert.equal(shell.calls.playing.paused,true);
+  assert.ok(shell.commands.some(([name])=>name==='talk_interrupt'));
+});
+
+test('streaming starts before the result, preserves ordering and ignores stale chunks on interruption',async()=>{
+  let finish;
+  const shell=preview(async name=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return new Promise(resolve=>{finish=resolve;});
+  });
+  await shell.start();await ticks();
+  shell.frames(new Float32Array(512).fill(.08),40);
+  shell.frames(new Float32Array(512),76);await ticks();
+  const {requestId}=shell.commands.find(([name])=>name==='talk')[1];
+  const chunk=sequence=>shell.events.get('soulbot:audio-chunk')({payload:{requestId,sequence,wav:[82,73,70,70]}});
+  chunk(1);await ticks();
+  assert.equal(shell.calls.playing,undefined);
+  chunk(0);await ticks();
+  const first=shell.calls.playing;
+  assert.ok(first);
+  first.dispatchEvent(new Event('playing'));
+  first.dispatchEvent(new Event('ended'));await ticks();
+  const second=shell.calls.playing;
+  assert.notEqual(first,second);
+  assert.ok(!shell.commands.some(([name])=>name==='talk_output_finished'));
+  shell.frames(new Float32Array(512).fill(.08),20);await ticks();
+  assert.equal(second.paused,true);
+  chunk(2);await ticks();
+  finish({transcript:'Test',reply:'Late old reply',wav:[],chunks:3});await ticks();
+  assert.equal(shell.calls.playing,second);
+  assert.ok(!shell.commands.some(([name])=>name==='talk_output_finished'));
+  assert.ok(shell.commands.some(([name])=>name==='talk_interrupt'));
+});
+
+test('stream acknowledgement waits for all chunks and native completion',async()=>{
+  let finish;
+  const shell=preview(async name=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return new Promise(resolve=>{finish=resolve;});
+  });
+  await shell.start();await ticks();
+  shell.frames(new Float32Array(512).fill(.08),35);
+  shell.frames(new Float32Array(512),70);await ticks();
+  const {requestId}=shell.commands.find(([name])=>name==='talk')[1];
+  const chunk=sequence=>shell.events.get('soulbot:audio-chunk')({payload:{requestId,sequence,wav:[82,73,70,70]}});
+  chunk(0);await ticks();
+  shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
+  assert.ok(!shell.commands.some(([name])=>name==='talk_output_finished'));
+  finish({transcript:'Test',reply:'Both parts',wav:[],chunks:2});await ticks();
+  chunk(1);await ticks();
+  shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
+  assert.ok(shell.commands.some(([name])=>name==='talk_output_finished'));
+});
+
+test('a longer question is not cut off at the former twelve-second limit',async()=>{
+  const shell=preview(async name=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return new Promise(()=>{});
+  });
+  await shell.start();await ticks();
+  const speech=new Float32Array(2048).fill(.045),silence=new Float32Array(2048);
+  shell.frames(speech,330); // 14.08 seconds
+  assert.ok(!shell.commands.some(([name])=>name==='talk'));
+  shell.frames(silence,24);await ticks();
+  const [name,body]=shell.commands.find(([name])=>name==='talk');
+  assert.equal(name,'talk');
+  assert.ok(body.wav.length > 384044);
+  assert.ok(body.wav.length <= 960044);
+});
+
+test('a just-ended hesitation resumes the same utterance while recognition is still pending',async()=>{
+  const shell=preview(async name=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return new Promise(()=>{});
+  });
+  await shell.start();await ticks();
+  const speech=new Float32Array(512).fill(.08),silence=new Float32Array(512);
+  shell.frames(speech,38);shell.frames(silence,63);await ticks();
+  const first=shell.commands.find(([name])=>name==='talk')[1];
+  shell.frames(speech,38);shell.frames(silence,90);await ticks();
+  const second=shell.commands.filter(([name])=>name==='talk').at(-1)[1];
+  assert.notEqual(first.requestId,second.requestId);
+  assert.ok(second.wav.length>first.wav.length*1.35);
+  assert.ok(shell.commands.some(([name,body])=>name==='talk_interrupt'&&body.requestId===first.requestId));
 });

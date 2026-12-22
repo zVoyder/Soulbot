@@ -516,6 +516,56 @@ impl LlamaRouter {
         messages: &[ChatMessage],
         cancel: &AtomicBool,
     ) -> Result<String, String> {
+        self.with_model(requested,candidates,available_bytes,resolve,cancel,|model|model.reply(messages,cancel))
+    }
+    /// Load the fast conversation model without generating an artificial message.
+    pub fn warm(
+        &self,
+        requested: crate::routing::Tier,
+        candidates: &[RoutingCandidate],
+        available_bytes: impl Fn() -> u64,
+        resolve: impl Fn(&str, &AtomicBool) -> Result<LlamaConfig, String>,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        self.with_model(requested,candidates,available_bytes,resolve,cancel,|model|model.warm(cancel))
+    }
+    pub fn reply_stream(
+        &self, requested: crate::routing::Tier, candidates: &[RoutingCandidate],
+        available_bytes: impl Fn() -> u64,
+        resolve: impl Fn(&str, &AtomicBool) -> Result<LlamaConfig,String>,
+        messages:&[ChatMessage], cancel:&AtomicBool, emit:&mut dyn FnMut(&str)->Result<(),String>,
+    )->Result<String,String>{
+        // Never replay a partial answer on a fallback model.
+        let mut started=false;
+        let result=self.with_model(requested,candidates,available_bytes,resolve,cancel,|model|{
+            if started{return Err(EngineError::Protocol("The streamed reply stopped."));}
+            let streamed=model.reply_stream(messages,cancel,&mut |delta| {
+                started=true;
+                emit(delta).map_err(|_|EngineError::Protocol("The streamed reply was interrupted."))
+            });
+            match streamed{
+                Err(EngineError::Protocol(_)|EngineError::HttpStatus(_)) if !started && !cancel.load(Ordering::Acquire)=>{
+                    // Older compatible local servers may not expose SSE. Fallback
+                    // only before any audible content; never duplicate partial speech.
+                    let text=model.reply(messages,cancel)?;
+                    started=true;
+                    emit(&text).map_err(|_|EngineError::Protocol("The reply was interrupted."))?;
+                    Ok(text)
+                },
+                other=>other
+            }
+        });
+        result
+    }
+    fn with_model<T>(
+        &self,
+        requested: crate::routing::Tier,
+        candidates: &[RoutingCandidate],
+        available_bytes: impl Fn() -> u64,
+        resolve: impl Fn(&str, &AtomicBool) -> Result<LlamaConfig, String>,
+        cancel: &AtomicBool,
+        mut run: impl FnMut(&LlamaRuntime)->Result<T,EngineError>,
+    ) -> Result<T, String> {
         use crate::routing::{Decision, Model, Tier, route};
         let stopped = || check_cancel(cancel).map_err(|error| error.to_string());
         let mut active = loop {
@@ -557,7 +607,7 @@ impl LlamaRouter {
                     let model = LlamaRuntime::new(config).map_err(|error| error.to_string())?;
                     *active = Some((id.into(), model));
                 }
-                active.as_ref().expect("local model selected").1.reply(messages, cancel)
+                run(&active.as_ref().expect("local model selected").1)
                     .map_err(|error| error.to_string())
             })();
             stopped()?;
@@ -643,6 +693,14 @@ impl LlamaRuntime {
             thread::sleep(Duration::from_millis(85));
         }
     }
+    pub fn warm(&self,cancel:&AtomicBool)->Result<(),EngineError>{
+        let mut server=self.lock(cancel)?;
+        if let Some(running)=server.as_mut() {
+            if running.child.0.try_wait().map_err(|e|io_at("Could not check local llama-server",e))?.is_some(){server.take();}
+        }
+        if server.is_none(){*server=Some(self.start(cancel)?);}
+        Ok(())
+    }
     pub fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,EngineError>{
         check_cancel(cancel)?;
         if messages.is_empty() || messages.len()>64 ||
@@ -695,6 +753,65 @@ impl LlamaRuntime {
             }
         }
     }
+    pub fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),EngineError>)->Result<String,EngineError>{
+        check_cancel(cancel)?;
+        if messages.is_empty() || messages.len()>64 || messages.iter().any(|m|!matches!(m.role,"system"|"user"|"assistant")||m.content.len()>32_768) || messages.iter().map(|m|m.content.len()).sum::<usize>()>131_072 {
+            return Err(EngineError::InvalidInput("Invalid or oversized llama message list."));
+        }
+        self.warm(cancel)?;
+        let mut server=self.lock(cancel)?;
+        let live=server.as_ref().ok_or(EngineError::Protocol("Local llama-server not ready."))?;
+        let messages:Vec<_>=messages.iter().map(|m|json!({"role":m.role,"content":m.content})).collect();
+        let body=json!({"model":self.config.model_id,"messages":messages,"stream":true,
+            "max_tokens":if self.config.thinking{1536}else{256},
+            "chat_template_kwargs":{"enable_thinking":self.config.thinking}});
+        let (endpoint,api_key,client)=(live.endpoint.clone(),live.api_key.clone(),self.client.clone());
+        let (send,recv)=mpsc::sync_channel(32);
+        thread::Builder::new().name("soulbot-local-stream".into()).spawn(move||{
+            let result=(||{
+                let response=client.post(format!("{endpoint}/v1/chat/completions")).bearer_auth(api_key).json(&body).send()
+                    .map_err(|_|EngineError::Protocol("Local llama-server streaming request failed."))?;
+                if !response.status().is_success(){return Err(EngineError::HttpStatus(response.status().as_u16()));}
+                // Bound the entire event stream. Only content deltas are spoken; hidden
+                // reasoning and other server fields never enter the audible output.
+                use std::io::{BufRead,BufReader};
+                let reader=BufReader::new(response.take(MAX_LLAMA_JSON as u64));
+                for line in reader.lines() {
+                    let line=line.map_err(|_|EngineError::Protocol("Could not read local stream."))?;
+                    let Some(data)=line.strip_prefix("data:").map(str::trim) else {continue};
+                    if data=="[DONE]"{return Ok(());}
+                    let payload:Value=serde_json::from_str(data).map_err(|_|EngineError::Protocol("Invalid local stream event."))?;
+                    if let Some(delta)=payload.pointer("/choices/0/delta/content").and_then(Value::as_str).filter(|s|!s.is_empty()) {
+                        send.send(Ok(Some(delta.to_owned()))).map_err(|_|EngineError::Cancelled)?;
+                    }
+                }
+                Err(EngineError::Protocol("Local stream ended without completion."))
+            })();
+            let _=send.send(result.map(|()|None));
+        }).map_err(|e|io_at("Could not run local streaming worker",e))?;
+        let start=Instant::now();
+        let result=(||{
+            let mut text=String::new();
+            loop {
+                check_cancel(cancel)?;
+                if start.elapsed()>=LLAMA_REPLY_TIMEOUT{return Err(EngineError::TimedOut("llama-server inference"));}
+                match recv.recv_timeout(POLL_INTERVAL) {
+                    Ok(Ok(Some(delta)))=>{
+                        if text.len()+delta.len()>MAX_LLAMA_JSON{return Err(EngineError::Protocol("Local streamed reply is too large."));}
+                        text.push_str(&delta);
+                        emit(&delta)?;
+                    }
+                    Ok(Ok(None))=>return Ok(text),
+                    Ok(Err(error))=>return Err(error),
+                    Err(mpsc::RecvTimeoutError::Timeout)=>{},
+                    Err(mpsc::RecvTimeoutError::Disconnected)=>return Err(EngineError::Protocol("Local stream worker stopped.")),
+                }
+            }
+        })();
+        if result.is_err(){ server.take(); }
+        result
+    }
+
 }
 fn bounded_json(response:Response)->Result<Value,EngineError>{
     if !response.status().is_success(){return Err(EngineError::HttpStatus(response.status().as_u16()));}

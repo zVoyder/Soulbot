@@ -29,6 +29,12 @@ impl std::error::Error for TalkError {}
 pub trait TalkRuntime: Send+Sync {
     fn transcribe(&self, wav:&[u8], cancel:&AtomicBool)->Result<String,String>;
     fn reply(&self, messages:&[ChatMessage], cancel:&AtomicBool)->Result<String,String>;
+    /// Delta delivery is optional for runtimes without a streaming engine.
+    fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
+        let reply=self.reply(messages,cancel)?;
+        emit(&reply)?;
+        Ok(reply)
+    }
     fn synthesize(&self, text:&str, cancel:&AtomicBool)->Result<Vec<u8>,String>;
 }
 
@@ -52,6 +58,24 @@ fn add_prompt_message(prompt:&mut Vec<ChatMessage>,message:ChatMessage) {
     }
     prompt.push(message);
 }
+fn phrase_boundary(text:&str)->Option<usize>{
+    let mut last_space=None;
+    let mut count=0;
+    for (idx,ch) in text.char_indices(){
+        count+=1;
+        if ch.is_whitespace(){last_space=Some(idx+ch.len_utf8());}
+        if count>=16 && matches!(ch,'.'|'!'|'?'|'。'|'！'|'？') {
+            // Require a following whitespace/end for Latin punctuation to avoid
+            // splitting decimal numbers or domain names.
+            let end=idx+ch.len_utf8();
+            if text[end..].chars().next().is_none_or(char::is_whitespace) || matches!(ch,'。'|'！'|'？') {
+                return Some(end);
+            }
+        }
+        if count>=140{return last_space.or(Some(idx+ch.len_utf8()));}
+    }
+    None
+}
 #[derive(Clone)]
 struct Job { id:String, cancelled:Arc<AtomicBool> }
 impl Job {
@@ -74,6 +98,18 @@ impl TalkCoordinator {
         &self, runtime:&impl TalkRuntime, request_id:&str, wave:&[u8], soul:&str,
         notify:impl Fn(TalkStage,&str),
     )->Result<TalkReply,TalkError>{
+        self.talk_inner(runtime,request_id,wave,soul,notify,None)
+    }
+    pub fn talk_streaming(
+        &self,runtime:&impl TalkRuntime,request_id:&str,wave:&[u8],soul:&str,
+        notify:impl Fn(TalkStage,&str),emit:&mut dyn FnMut(u32,&[u8])->Result<(),String>,
+    )->Result<TalkReply,TalkError>{
+        self.talk_inner(runtime,request_id,wave,soul,notify,Some(emit))
+    }
+    fn talk_inner(
+        &self,runtime:&impl TalkRuntime,request_id:&str,wave:&[u8],soul:&str,
+        notify:impl Fn(TalkStage,&str),mut emit:Option<&mut dyn FnMut(u32,&[u8])->Result<(),String>>,
+    )->Result<TalkReply,TalkError>{
         if request_id.is_empty() || request_id.len()>90 ||
             !request_id.bytes().all(|b| b.is_ascii_alphanumeric()||b==b'-'||b==b'_') {
             return Err(TalkError::InvalidRequest);
@@ -90,6 +126,7 @@ impl TalkCoordinator {
             }
             if let Some(prior)=state.active.replace(job.clone()) {prior.cancel();}
         }
+        let mut streamed_chunks=0;
         let result=(||{
             self.verify(&job)?;
             notify(TalkStage::Transcribing,"");
@@ -110,6 +147,39 @@ impl TalkCoordinator {
             add_prompt_message(&mut prompt,user);
             self.verify(&job)?;
             notify(TalkStage::Thinking,&transcript);
+            if let Some(emit)=emit.as_deref_mut(){
+                let mut pending=String::new();
+                let mut delivered=String::new();
+                let mut synth=|text:&str|->Result<(),String>{
+                    let text=text.trim();
+                    if text.is_empty(){return Ok(());}
+                    self.verify(&job).map_err(|e|e.to_string())?;
+                    if streamed_chunks==0{notify(TalkStage::Speaking,"");}
+                    let wav=runtime.synthesize(text,job.flags())?;
+                    self.verify(&job).map_err(|e|e.to_string())?;
+                    validate_wave(&wav).map_err(|e|e.to_string())?;
+                    emit(streamed_chunks,&wav)?;
+                    streamed_chunks+=1;
+                    if !delivered.is_empty(){delivered.push(' ');}
+                    delivered.push_str(text);
+                    Ok(())
+                };
+                runtime.reply_stream(&prompt,job.flags(),&mut |delta|{
+                    self.verify(&job).map_err(|e|e.to_string())?;
+                    pending.push_str(delta);
+                    // Speak a natural phrase, not each token. A long sentence is
+                    // cut at a whitespace boundary rather than delaying all output.
+                    while let Some(end)=phrase_boundary(&pending){
+                        let tail=pending.split_off(end);
+                        synth(&pending)?;
+                        pending=tail;
+                    }
+                    Ok(())
+                }).map_err(TalkError::Engine)?;
+                synth(&pending).map_err(TalkError::Engine)?;
+                self.verify(&job)?;
+                return Ok(TalkReply{transcript,reply:delivered,wav:Vec::new()});
+            }
             let reply=runtime.reply(&prompt,job.flags());
             self.verify(&job)?;
             let reply:String=reply.map_err(TalkError::Engine)?.trim().chars().take(1_800).collect();
@@ -127,7 +197,7 @@ impl TalkCoordinator {
         let mut state=self.state();
         if Self::is_current(&state,&job) {
             if let Ok(turn)=&result {
-                if !turn.wav.is_empty(){
+                if !turn.wav.is_empty() || streamed_chunks>0{
                     state.history.push(ChatMessage{role:"user",content:turn.transcript.clone()});
                     state.history.push(ChatMessage{role:"assistant",content:turn.reply.clone()});
                     state.pending_output=Some(job.id.clone());

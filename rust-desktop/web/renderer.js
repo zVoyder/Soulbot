@@ -7,8 +7,19 @@ const ui = Object.fromEntries([
 ].map(id => [id, $(id)]));
 const api = window.soulbot;
 const media = navigator.mediaDevices;
-const rate = 16000, maxSeconds = 12;
-const preRollSeconds = 0.20, endSilenceSeconds = 0.64, minSpeechSeconds = 0.2;
+const rate = 16000, maxSeconds = 30;
+const preRollSeconds = 0.24, minSpeechSeconds = 0.16, tailSeconds = 0.18;
+// Short, confidently voiced turns finish quickly; a longer or hesitating
+// speaker gets extra silence. A pause is not itself an interruption.
+function endSilenceSeconds(segment) {
+  return Math.min(.90, .52 + Math.min(.22, segment.voiced * .055) + Math.min(.16, segment.pauseBudget));
+}
+function monotonicNow() { return performance.now(); }
+function feedbackLatency(turn, session) {
+  const elapsed = Math.max(0, monotonicNow() - turn.speechEndedAt);
+  session.lastLatencyMs = Math.round(elapsed);
+  ui['status-message'].textContent = `Speaking · First audio ${(elapsed / 1000).toFixed(2)} s after speech.`;
+}
 const stages = {
   idle: 'Idle', warming: 'Starting', listening: 'Listening', recording: 'Recording',
   transcribing: 'Transcribing', thinking: 'Thinking', synthesizing: 'Synthesizing',
@@ -168,7 +179,7 @@ function errorMessage(error) {
   return String(error?.message || error || 'The operation failed.').replace(/^Error invoking remote method '[^']+':\s*/, '').slice(0, 420);
 }
 
-async function playWave(wav, session, requestId) {
+async function playWave(wav, session, requestId, turn, onComplete) {
   if (session !== capture || (!ArrayBuffer.isView(wav) && !(wav instanceof ArrayBuffer)) || !wav.byteLength) return false;
   const uri = URL.createObjectURL(new Blob([wav], {type:'audio/wav'}));
   const audio = new Audio(uri);
@@ -176,10 +187,16 @@ async function playWave(wav, session, requestId) {
   playback = { audio, uri, version, requestId };
   function complete(stage, message) {
     if (playback?.version !== version || session !== capture) return;
-    settleNativeTurn(session,stage==='listening'?'outputFinished':'stop',requestId);
     stopAudio();
+    if(onComplete){onComplete(stage,message);return;}
+    settleNativeTurn(session,stage==='listening'?'outputFinished':'stop',requestId);
     if (session === capture && !session.segment && !active) show(stage, message);
   }
+  // 'playing' is emitted only when the media actually starts, unlike the
+  // returned play() promise or the completion of synthesis.
+  audio.addEventListener('playing', () => {
+    if (session === capture && playback?.version === version && !turn.firstPlaying) {turn.firstPlaying=true; feedbackLatency(turn, session);}
+  }, {once:true});
   audio.addEventListener('ended', () => complete('listening','Listening for your next turn.'), {once:true});
   audio.addEventListener('error', () => complete('error','The reply audio could not play. Your microphone is still active.'), {once:true});
   try {
@@ -187,7 +204,7 @@ async function playWave(wav, session, requestId) {
     if (session !== capture || playback?.version !== version) return false;
     await audio.play();
     if (session !== capture || playback?.version !== version) return false;
-    show('speaking','Playing the reply. Speak to interrupt, or choose Stop.');
+    show('speaking',session.lastLatencyMs === undefined ? 'Playing the reply. Speak to interrupt, or choose Stop.' : `Speaking · First audio ${(session.lastLatencyMs / 1000).toFixed(2)} s after speech.`);
     return true;
   } catch (error) {
     complete('error', errorMessage(error));
@@ -195,12 +212,48 @@ async function playWave(wav, session, requestId) {
   }
 }
 
+function pumpStream(turn) {
+  const {session,id}=turn;
+  if(active!==turn || session!==capture || playback) return;
+  const wave=turn.chunks.get(turn.nextSequence);
+  if(wave) {
+    turn.chunks.delete(turn.nextSequence);
+    void playWave(wave,session,id,turn,(stage,message)=>{
+      if(active!==turn || session!==capture)return;
+      if(stage==='error'){
+        active=undefined; settleNativeTurn(session,'stop',id); show(stage,message); return;
+      }
+      turn.nextSequence++;
+      pumpStream(turn);
+      if(!playback && active===turn)show('thinking','Preparing the next part of the reply.');
+    }).then(ok=>{
+      if(!ok && active===turn && session===capture && !playback) {
+        active=undefined; settleNativeTurn(session,'stop',id); show('error','A reply audio chunk was invalid.');
+      }
+    });
+    return;
+  }
+  if(turn.expectedChunks!==null && turn.nextSequence===turn.expectedChunks){
+    active=undefined;
+    settleNativeTurn(session,'outputFinished',id);
+    show('listening','Listening for your next turn.');
+  }
+}
 async function submit(session, segment) {
   if (session !== capture) return;
   if (segment.voiced < minSpeechSeconds) { show('listening','Microphone active. Speak when ready.'); return; }
+  // Whisper does not need the full endpoint wait as input. Keep a short
+  // tail for consonants, and trim only whole trailing silent frames.
+  while (segment.trailingFrames.length && segment.silence - segment.trailingFrames.at(-1) >= tailSeconds) {
+    segment.parts.pop();
+    const removed=segment.trailingFrames.pop();
+    segment.silence -= removed;
+    segment.length -= removed;
+  }
   const wav = wavFromChunks(segment.parts, session.context.sampleRate);
   const id = crypto.randomUUID();
-  const turn = {id, session, captionShown:false};
+  const turn = {id, session, captionShown:false, speechEndedAt: segment.lastVoicedAt, chunks:new Map(), nextSequence:0, expectedChunks:null, firstPlaying:false, phase:"transcribing", resumeSegment:segment};
+  session.lastLatencyMs = undefined;
   session.lastRequestId = id;
   active = turn;
   show('transcribing','Sending this utterance to the local voice pipeline.');
@@ -209,16 +262,23 @@ async function submit(session, segment) {
     if (active !== turn || session !== capture) return;
     const reply = await api.talk({ wav, requestId:id });
     if (active !== turn || session !== capture) return;
-    active = undefined;
     if(!turn.captionShown)append('user', reply?.transcript);
     append('soulbot', reply?.reply);
-    if (!await playWave(reply?.wav, session, id) && session === capture && !session.segment && !active && !playback) {
+    if(Number.isSafeInteger(reply?.chunks) && reply.chunks>0) {
+      turn.expectedChunks=reply.chunks;
+      pumpStream(turn);
+      return;
+    }
+    active = undefined;
+    if (!await playWave(reply?.wav, session, id, turn) && session === capture && !session.segment && !active && !playback) {
       if(reply?.reply) settleNativeTurn(session,'stop',id);
       show('listening', reply?.transcript ? 'Listening for your next turn.' : 'No speech recognized. Listening again.');
     }
   } catch (error) {
     if (active === turn && session === capture) {
       active = undefined;
+      stopAudio();
+      settleNativeTurn(session,'stop',id);
       show('error', errorMessage(error));
     }
   }
@@ -230,9 +290,12 @@ function captureFrame(session, input) {
   let square = 0;
   for (const value of input) square += value * value;
   const rms = Math.sqrt(square / input.length);
-  const threshold = Math.max(0.012, Math.min(0.06, session.floor * 3.2)) * (playback ? 1.55 : 1);
+  // Hysteresis keeps quieter syllables within an existing turn. Echo
+  // cancellation is handled by the input stream; raise only the onset
+  // threshold while the bot is audibly speaking.
+  const threshold = Math.max(.0075, Math.min(.06, session.floor * (session.segment ? 2.0 : 3.1))) * (!session.segment && playback ? 1.7 : 1);
   const voiced = rms >= threshold;
-  if (!voiced && !session.segment && !playback) session.floor = session.floor * .95 + rms * .05;
+  if (!voiced && !session.segment && !playback) session.floor = session.floor * Math.exp(-dt * 2) + rms * (1 - Math.exp(-dt * 2));
   const part = new Float32Array(input);
   if (!session.segment) {
     session.preroll.push({ part, dt });
@@ -240,11 +303,22 @@ function captureFrame(session, input) {
     while (session.prerollTime > preRollSeconds + dt && session.preroll.length > 1) {
       session.prerollTime -= session.preroll.shift().dt;
     }
-    session.onset = voiced ? session.onset + dt : 0;
+    session.onset = voiced ? session.onset + dt : Math.max(0, session.onset - dt*2);
+    if (voiced) session.lastVoicedAt = monotonicNow();
     if (session.onset < (playback ? .135 : .070)) return;
+    // If the speaker resumes just after endpoint detection but before ASR
+    // completes, this was likely a hesitation rather than a new request.
+    // Cancel the provisional turn and re-submit both speech parts together.
+    const previous=active;
+    const resume=previous?.phase==='transcribing' && !previous.captionShown && !playback
+      && previous.resumeSegment && session.lastVoicedAt-previous.speechEndedAt<1300
+      && previous.resumeSegment.length+session.prerollTime<maxSeconds-1
+      ? previous.resumeSegment : undefined;
     stopTurn();
     session.segment = {
-      parts:session.preroll.map(frame => frame.part), length:session.prerollTime, voiced:session.onset, silence:0,
+      parts:[...(resume?.parts||[]),...session.preroll.map(frame => frame.part)],
+      length:(resume?.length||0)+session.prerollTime, voiced:(resume?.voiced||0)+session.onset,
+      silence:0, pauseBudget:(resume?.pauseBudget||0)+(resume?.silence||0), trailingFrames:[], lastVoicedAt:session.lastVoicedAt,
     };
     session.preroll=[]; session.prerollTime=0; session.onset=0;
     show('recording','Recording this utterance.');
@@ -253,8 +327,17 @@ function captureFrame(session, input) {
   const segment = session.segment;
   segment.parts.push(part);
   segment.length += dt;
-  if (voiced) { segment.voiced += dt; segment.silence = 0; } else segment.silence += dt;
-  if (segment.length >= maxSeconds || segment.silence >= endSilenceSeconds) {
+  if (voiced) {
+    if (segment.silence > .12) segment.pauseBudget += segment.silence * .35;
+    segment.voiced += dt;
+    segment.silence = 0;
+    segment.trailingFrames = [];
+    segment.lastVoicedAt = monotonicNow();
+  } else {
+    segment.silence += dt;
+    segment.trailingFrames.push(dt);
+  }
+  if (segment.length >= maxSeconds || segment.silence >= endSilenceSeconds(segment)) {
     session.segment = undefined;
     void submit(session, segment);
   }
@@ -282,7 +365,7 @@ async function start() {
     await resumed;
     if (token !== generation) { dispose({context,stream}); return; }
     // Chromium's time-domain callback keeps this pilot self-contained; a future AudioWorklet can take over capture.
-    const source = context.createMediaStreamSource(stream), processor = context.createScriptProcessor(2048,1,1);
+    const source = context.createMediaStreamSource(stream), processor = context.createScriptProcessor(512,1,1);
     const mute = context.createGain();
     mute.gain.value = 0;
     session = { context, stream, source, processor, mute, floor:.003, preroll:[], prerollTime:0, onset:0 };
@@ -336,11 +419,18 @@ ui.output.addEventListener('change', () => {
 media?.addEventListener?.('devicechange', () => { void refreshDevices().catch(() => undefined); });
 const unsub = api?.onStatus?.(event => {
   if (!active || active.id !== event?.requestId || !Object.hasOwn(stages,event.stage)) return;
+  active.phase=event.stage;
   if(event.stage==='thinking'&&typeof event.message==='string'&&!active.captionShown){
     append('user',event.message);
     active.captionShown=true;
   }
-  show(event.stage, stages[event.stage]);
+  if(!playback)show(event.stage, stages[event.stage]);
+});
+const unsubChunks=api?.onAudioChunk?.(event=>{
+  const turn=active;
+  if(!turn || event.requestId!==turn.id || !Number.isSafeInteger(event.sequence) || event.sequence<turn.nextSequence || event.sequence>256 || !event.wav?.byteLength)return;
+  if(!turn.chunks.has(event.sequence))turn.chunks.set(event.sequence,event.wav);
+  pumpStream(turn);
 });
 const unsubTrayStop = api?.onStopListening?.(() => stopAll());
 window.addEventListener('soulbot:pause-talk', () => {
@@ -350,6 +440,7 @@ window.addEventListener('pagehide', () => {
   stopAll();
   if (typeof unsub === 'function') unsub();
   if (typeof unsubTrayStop === 'function') unsubTrayStop();
+  if (typeof unsubChunks === 'function') unsubChunks();
 }, {once:true});
 show(!api?.talk ? 'error' : 'idle', !api?.talk ? 'Desktop bridge unavailable. Open this panel through the Soulbot desktop host.' : 'Microphone off.');
 void refreshDevices().catch(() => undefined);
