@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
 <title id="title">Souly</title>
-<desc id="description">A soft, floating ghost with large calm eyes and a fading flowing tail on a transparent background.</desc>
-<defs><linearGradient id="spirit" x1="0.2" y1="0" x2="0.7" y2="1"><stop stop-color="#eafff6"/><stop offset=".54" stop-color="#a8e9d1"/><stop offset=".83" stop-color="#73bdab" stop-opacity=".85"/><stop offset="1" stop-color="#70bcae" stop-opacity=".28"/></linearGradient><linearGradient id="edge" x1="0" y1="0" x2=".6" y2="1"><stop stop-color="#7eb8a9"/><stop offset=".68" stop-color="#387e70"/><stop offset="1" stop-color="#6eac9d" stop-opacity=".18"/></linearGradient></defs>
-<path d="M126 26c-43 0-77 25-87 63-8 32-1 67 22 85 17 13 36 13 53 4 0 20 9 37 31 51-4-16 4-28 23-39 28-16 44-39 46-71 4-51-35-93-88-93Z" fill="url(#spirit)" stroke="url(#edge)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-<g fill="#23443e"><ellipse cx="96" cy="111" rx="14" ry="19"/><ellipse cx="153" cy="111" rx="14" ry="19"/></g>
-<g fill="#effff7" opacity=".8"><ellipse cx="92" cy="105" rx="3.3" ry="4.6"/><ellipse cx="149" cy="105" rx="3.3" ry="4.6"/></g>
+<desc id="description">A soft, ethereal upward flame with large calm eyes, no mouth, and no background.</desc>
+<defs><linearGradient id="spirit" x1="0.22" y1="0" x2="0.65" y2="1"><stop stop-color="#f1fff8" stop-opacity=".46"/><stop offset=".45" stop-color="#d0fae6"/><stop offset=".76" stop-color="#9ae4cb"/><stop offset="1" stop-color="#65b7a5"/></linearGradient><linearGradient id="edge" x1="0" y1="0" x2=".6" y2="1"><stop stop-color="#b6e4d3" stop-opacity=".32"/><stop offset=".42" stop-color="#7cbaa6"/><stop offset="1" stop-color="#347869"/></linearGradient></defs>
+<path d="M118 23c30 17 51 46 48 78 14-7 22-20 21-40 26 23 39 48 37 78-3 50-42 85-97 85-53 0-91-34-94-80-2-29 12-51 37-73 21-18 40-31 48-48Z" fill="url(#spirit)" stroke="url(#edge)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<g fill="#23443e"><ellipse cx="97" cy="145" rx="14" ry="19"/><ellipse cx="153" cy="145" rx="14" ry="19"/></g>
+<g fill="#effff7" opacity=".8"><ellipse cx="93" cy="139" rx="3.3" ry="4.6"/><ellipse cx="149" cy="139" rx="3.3" ry="4.6"/></g>
 </svg>
