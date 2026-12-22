@@ -13,7 +13,6 @@
   <script defer src="./archive.js"></script>
   <script defer src="./discord.js"></script>
   <script defer src="./memory.js"></script>
-  <script defer src="./person-memory.js"></script>
   <script defer src="./voice-studio.js"></script>
 </head>
 <body>
@@ -314,54 +313,10 @@
           </button>
         </div>
         <p class="feedback" id="memory-feedback" role="status"></p>
-        <details id="memory-manage" class="memory-manage">
-          <summary>Manage memory</summary>
-          <p class="device-note">Review, edit or forget saved memories. Clearing memory does not change History. Close open Markdown documents before editing or clearing memory.</p>
-          <div class="button-group memory-manage-actions">
-            <button type="button" class="button button-secondary button-small" id="memory-consent" disabled>Manage privacy</button>
-            <button type="button" class="button button-secondary button-small" id="memory-clear" disabled>Clear memory</button>
-          </div>
-        <form id="memory-form" class="character-form" autocomplete="off">
-          <label for="memory-label">Note label
-            <input id="memory-label" type="text" maxlength="80" placeholder="reply-style" required disabled>
-          </label>
-          <label for="memory-summary">Approved note
-            <input id="memory-summary" type="text" maxlength="480" placeholder="Prefer brief responses." required disabled>
-          </label>
-          <div class="button-group">
-            <button type="submit" class="button button-primary" id="memory-save" disabled>Save note</button>
-            <button type="button" class="button button-secondary" id="memory-cancel" hidden>Cancel edit</button>
-          </div>
-        </form>
-        <ul class="history-entries" id="memory-notes" aria-label="Saved local character notes"></ul>
-        <section id="person-memory" class="person-memory" aria-labelledby="person-memory-title" hidden>
-          <div class="person-memory-heading">
-            <span class="person-memory-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="12" cy="8" r="3.5"/><path d="M4 21v-2a8 8 0 0 1 16 0v2M19 4v4m-2-2h4"/></svg></span>
-            <div><p class="eyebrow">LOCAL PERSON MEMORY</p><h3 id="person-memory-title">People remembered</h3></div>
-          </div>
-          <p class="detail">This character’s approved knowledge of you, including names you use and learned preferences. These are not voiceprints or full conversation recordings.</p>
-          <p id="person-memory-feedback" class="feedback" role="status"></p>
-          <section class="person-record" aria-labelledby="person-display-name">
-            <div class="person-record-title"><span class="person-badge">Local owner</span><h4 id="person-display-name">You</h4></div>
-            <div class="person-aliases">
-              <h5>Names &amp; aliases</h5>
-              <ul id="person-alias-list" aria-label="Known aliases" class="person-alias-list"></ul>
-              <p id="person-alias-empty" class="detail">No aliases saved yet.</p>
-              <form class="person-alias-form" id="person-alias-form" autocomplete="off">
-                <label for="person-alias-kind">Type<select id="person-alias-kind"><option value="preferredName">Preferred name</option><option value="nickname">Nickname</option><option value="displayName">Display name</option></select></label>
-                <label for="person-alias-value">Name<input type="text" id="person-alias-value" maxlength="80" required placeholder="e.g. Denis"></label>
-                <button type="submit" id="person-alias-save" class="button button-secondary button-small">Save alias</button>
-              </form>
-            </div>
-            <div class="person-facts">
-              <h5>Learned facts</h5>
-              <p class="device-note">Facts help the character carry context into future conversations. Review or forget them whenever you want.</p>
-              <p id="person-facts-empty" class="detail">No learned facts yet.</p>
-              <ul id="person-fact-list" class="person-fact-list" aria-label="Learned personal facts"></ul>
-            </div>
-          </section>
-        </section>
-        </details>
+        <div class="memory-privacy-actions">
+          <button type="button" class="button button-secondary button-small" id="memory-consent" disabled>Manage privacy</button>
+          <button type="button" class="button button-secondary button-small" id="memory-clear" disabled>Clear memory</button>
+        </div>
       </section>
         </div>
       </div>

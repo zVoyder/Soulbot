@@ -112,3 +112,21 @@ test('three Memory documents open only on explicit click, scoped to selected cha
   clicked(el('memory-open-primary'));await ticks();
   assert.equal(shell.calls.filter(c=>c[0]==='memory_open_view').length,3);
 });
+
+test('production Memory has three Markdown buttons and only compact privacy controls, no legacy editor or eager fetch',async()=>{
+  const html=fs.readFileSync(path.join(__dirname,'..','web','index.html'),'utf8');
+  assert.doesNotMatch(html,/id="(?:memory-manage|memory-form|person-alias-form|memory-notes)"/);
+  const elements=new Map(),calls=[];
+  for(const name of ['desktop-memory-panel','memory-consent','memory-clear','memory-feedback','memory-persona','memory-open-primary','memory-open-secondary','memory-open-people','character-form','memory-inactive'])elements.set(name,new Element());
+  const byId=id=>elements.get(id)||null,editor=byId('character-form');
+  editor.dataset={personaId:'mario',coreView:'profile'};
+  const snapshot={personaId:'mario',personaName:'Mario',enabled:true,notes:[],conversations:[]};
+  const window=Object.assign(new EventTarget(),{confirm:()=>true,soulbot:{memorySnapshot:async({personaId})=>{calls.push(['snapshot',personaId]);return snapshot;},memoryOpenView:async(data)=>calls.push(['open',JSON.parse(JSON.stringify(data))]),memoryClear:async(data)=>{calls.push(['clear',JSON.parse(JSON.stringify(data))]);return snapshot;}}});
+  vm.runInNewContext(sources[1],{window,document:{getElementById:byId,querySelector:()=>null},Event});
+  await ticks();assert.deepEqual(calls,[]);assert.equal(byId('desktop-memory-panel').hidden,true);
+  editor.dataset.coreView='memory';window.dispatchEvent(new Event('soulbot:character-core-view'));await ticks();
+  assert.equal(byId('desktop-memory-panel').hidden,false);assert.equal(byId('memory-clear').disabled,false);
+  for(const section of ['primary','secondary','people']){clicked(byId('memory-open-'+section));await ticks();}
+  assert.deepEqual(calls.filter(c=>c[0]==='open').map(c=>c[1].section),['primary','secondary','people']);
+  clicked(byId('memory-clear'));await ticks();assert.ok(calls.some(c=>c[0]==='clear'&&c[1].personaId==='mario'));
+});

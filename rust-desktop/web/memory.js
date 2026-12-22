@@ -7,7 +7,8 @@
   const message=byId('memory-feedback'), character=byId('memory-persona'), form=byId('memory-form');
   const label=byId('memory-label'), summary=byId('memory-summary'), save=byId('memory-save');
   const cancel=byId('memory-cancel'), clear=byId('memory-clear');
-  if (![panel,consent,list,message,character,form,label,summary,save,cancel,clear].every(Boolean)) return;
+  if (![panel,consent,message,character,clear].every(Boolean)) return;
+  const legacyEditor=[list,form,label,summary,save,cancel].every(Boolean);
 
   const openLinks=[['primary',byId('memory-open-primary')],['secondary',byId('memory-open-secondary')],['people',byId('memory-open-people')]];
   const manage=byId('memory-manage');
@@ -18,7 +19,7 @@
     return String(error?.message||error||'Could not update local Memory.').replace(/^Error invoking remote method '[^']+':\s*/, '').slice(0,320);
   }
   function cleanDraft(){
-    editing=null;label.value='';summary.value='';label.readOnly=false;save.textContent='Save note';
+    editing=null;if(!legacyEditor)return;label.value='';summary.value='';label.readOnly=false;save.textContent='Save note';
   }
   function selectedId(){return byId('character-form')?.dataset.personaId;}
   function selectedView(){return byId('character-form')?.dataset.coreView;}
@@ -34,7 +35,7 @@
   function render(){
     const selected=selectedId(), view=selectedView();
     const available=!!current && (selected===undefined || selected===current.personaId);
-    const visible=view===undefined||view==='memory';
+    const visible=(legacyEditor&&view===undefined)||view==='memory';
     // Keep the selected character's panel mounted while loading so errors are readable.
     panel.hidden=!visible||selected==='';
     if(!available)character.textContent=selected?'Loading selected character’s Memory…':'Choose a saved character.';
@@ -47,9 +48,10 @@
     consent.textContent=enabled?'Disable Memory and delete saved memories':'Enable Memory';
     consent.disabled=!available||working;
     for(const [,button] of openLinks){if(button)button.disabled=!enabled||working||typeof api.memoryOpenView!=='function';}
+    clear.disabled=!available||working||(legacyEditor?!notes.length&&!personCount&&!conversations.length:!enabled&&!notes.length&&!conversations.length)||typeof api.memoryClear!=='function';
+    if(!legacyEditor)return;
     for(const field of [label,summary,save,cancel])field.disabled=!enabled||working;
     cancel.hidden=!editing;
-    clear.disabled=!available||working||(!notes.length&&!personCount&&!conversations.length)||typeof api.memoryClear!=='function';
     list.replaceChildren();
     for(const note of notes){
       if(typeof note?.label!=='string'||typeof note?.summary!=='string')continue;
@@ -95,7 +97,7 @@
   }
   async function refresh(){
     const version=++seq, id=selectedId();
-    if(id===''){current=null;render();return;}
+    if(id===''||(!legacyEditor&&selectedView()!=='memory')){current=null;render();return;}
     try{
       const data=await api.memorySnapshot(id===undefined?undefined:{personaId:id});
       if(version===seq&&selectedId()===id)apply(data);
@@ -130,10 +132,10 @@
     const enable=!current.enabled;
     if(!enable&&window.confirm?.('Turn off Memory and permanently delete this character’s local notes and conversation summaries?')!==true)return;
     void action(id=>api.memoryConsent({personaId:id,enabled:enable}),enable
-      ?'Memory is enabled. Add notes you want this character to remember.'
+      ?'Memory is enabled.'
       :'Memory is off and this character’s local notes and summaries were deleted.');
   });
-  form.addEventListener('submit',event=>{
+  form?.addEventListener('submit',event=>{
     event.preventDefault();
     let key=label.value.trim(), value=summary.value.trim();
     if(!validLabel.test(key)||!value||/[\u0000-\u001f\u007f]/u.test(value)||value.length>480){
@@ -141,7 +143,7 @@
     }
     void action(id=>api.memorySave({personaId:id,label:key,summary:value}),'Memory note saved.');
   });
-  cancel.addEventListener('click',()=>{cleanDraft();render();notice('');});
+  cancel?.addEventListener('click',()=>{cleanDraft();render();notice('');});
   clear.addEventListener('click',()=>{
     if(!current||clear.disabled)return;
     if(window.confirm?.('Delete all Memory for this character, including conversation summaries, manual notes, aliases and learned facts? History and other characters will not change.')!==true)return;
