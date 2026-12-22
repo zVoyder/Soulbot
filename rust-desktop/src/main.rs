@@ -83,6 +83,7 @@ struct ActiveRuntime {
     archive_ticket: Option<ArchiveTicket>,
     memory_recall: Option<Arc<DesktopRecall>>,
     person_identity: Option<DesktopMemoryIdentity>,
+    owner_name:Option<windows_identity::TalkOwnerName>,
     speech_model_label:String,
     opening_language:&'static str,
 }
@@ -663,7 +664,7 @@ impl DesktopVoiceRuntime {
         let warm_asr=||->Result<(),String>{
             match &self.transcriber{
                 Transcriber::Qwen{worker,..}=>worker.warm(cancel).map_err(|e|e.to_string()),
-                Transcriber::Native{runtime,..}=>runtime.warm(cancel).map_err(|e|e.to_string()),
+                Transcriber::Native{runtime,language}=>runtime.warm_inference(*language,cancel).map_err(|e|e.to_string()),
                 Transcriber::Whisper(_)=>Ok(()),
             }
         };
@@ -691,7 +692,7 @@ impl DesktopVoiceRuntime {
                 asr?;voice
             })?;
         }else{warm_asr()?;warm_voice()?;}
-        self.router.warm(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)?;
+        self.router.warm_inference(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)?;
         Ok(())
     }
     fn stream_for_request(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
@@ -900,7 +901,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
     };
-    Ok(ActiveRuntime { coordinator:Arc::new(TalkCoordinator::new()),conversation_ticket:None,engine: Arc::new(engine), denoise:None, warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None, person_identity: None,speech_model_label,opening_language })
+    Ok(ActiveRuntime { coordinator:Arc::new(TalkCoordinator::new()),conversation_ticket:None,engine: Arc::new(engine), denoise:None, warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None, person_identity: None,owner_name:None,speech_model_label,opening_language })
 }
 
 struct CaptureRuntime<'a> {
@@ -911,6 +912,7 @@ struct CaptureRuntime<'a> {
     memory: Option<(&'a DesktopMemory, &'a DesktopRecall)>,
     conversation:Option<(&'a DesktopMemory,&'a ConversationTicket)>,
     person: Option<(&'a DesktopMemory, &'a DesktopPersonRecall)>,
+    owner_name:Option<&'a windows_identity::TalkOwnerName>,
     call_end: &'a AtomicBool,
     model_label: &'a Mutex<Option<String>>,
     caption: (&'a WebviewWindow, &'a str),
@@ -935,6 +937,21 @@ impl CaptureRuntime<'_> {
         if let Some((memory,recall))=self.person {let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Missing current request")?;scoped=memory.person_context(recall,&scoped,&request.content)?;}
         Ok(scoped)
     }
+    fn owner_names(&self)->Vec<&str>{
+        let mut names=self.person.into_iter().flat_map(|(_,recall)|recall.host_names()).collect::<Vec<_>>();
+        if let Some(name)=self.owner_name{if !names.contains(&name.value.as_str()){names.push(&name.value);}}
+        names
+    }
+    fn local_prompt(&self,mut messages:Vec<ChatMessage>,name_requested:bool)->Vec<ChatMessage>{
+        let context=windows_identity::local_owner_context(self.owner_name,&self.owner_names(),name_requested);
+        if let Some(first)=messages.first_mut().filter(|m|m.role=="system"){first.content.push_str("\n\n");first.content.push_str(&context);}
+        else{messages.insert(0,ChatMessage{role:"system",content:context});}
+        messages
+    }
+    fn cloud_prompt(&self,messages:&[ChatMessage])->Vec<ChatMessage>{
+        let names=self.owner_names();
+        messages.iter().map(|message|ChatMessage{role:message.role,content:windows_identity::redact_host_names(&message.content,&names)}).collect()
+    }
 }
 
 fn with_call_intent(mut messages:Vec<ChatMessage>)->Vec<ChatMessage>{
@@ -956,7 +973,7 @@ impl TalkRuntime for CaptureRuntime<'_> {
     fn opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
         self.check()?;
         let prompt=self.prompt(messages)?;
-        let (source,result)=if let Some((source,cloud))=self.cloud.reply(&prompt,"",cancel)?{(Some(source),cloud)}else{let text=self.runtime.reply_for_request(&prompt,"",cancel)?;(self.runtime.generated_model(),text)};
+        let (source,result)=if let Some((source,cloud))=self.cloud.reply(&self.cloud_prompt(&prompt),"",cancel)?{(Some(source),cloud)}else{let text=self.runtime.reply_for_request(&self.local_prompt(prompt,false),"",cancel)?;(self.runtime.generated_model(),text)};
         if let Ok(mut label)=self.model_label.lock(){*label=source;}
         self.check()?;
         Ok(result)
@@ -971,7 +988,9 @@ impl TalkRuntime for CaptureRuntime<'_> {
         self.check()?;
         let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Talk could not find the current user turn.")?;
         let scoped=with_call_intent(self.prompt(messages)?);
-        let (source,raw)=if let Some((source,cloud))=self.cloud.reply(&scoped,&request.content,cancel)?{(Some(source),cloud)}else{let text=self.runtime.reply_for_request(&scoped,&request.content,cancel)?;(self.runtime.generated_model(),text)};
+        let name_requested=windows_identity::asks_owner_name(&request.content);
+        let cloud=if name_requested{None}else{self.cloud.reply(&self.cloud_prompt(&scoped),&windows_identity::redact_host_names(&request.content,&self.owner_names()),cancel)?};
+        let (source,raw)=if let Some((source,cloud))=cloud{(Some(source),cloud)}else{let text=self.runtime.reply_for_request(&self.local_prompt(scoped,name_requested),&request.content,cancel)?;(self.runtime.generated_model(),text)};
         if let Ok(mut label)=self.model_label.lock(){*label=source;}
         let mut parser=soulbot_core::call_intent::CallIntentStream::new(&request.content);
         let mut response=parser.push(&raw);
@@ -993,10 +1012,12 @@ impl TalkRuntime for CaptureRuntime<'_> {
             if !spoken.is_empty(){emit(&spoken)?;response.push_str(&spoken);}
             Ok(())
         };
-        let source=if let Some((source,_))=self.cloud.stream_scoped(&scoped,&request.content,cancel,&||self.check().is_ok(),&mut |source|{
+        let name_requested=windows_identity::asks_owner_name(&request.content);
+        let cloud=if name_requested{None}else{self.cloud.stream_scoped(&self.cloud_prompt(&scoped),&windows_identity::redact_host_names(&request.content,&self.owner_names()),cancel,&||self.check().is_ok(),&mut |source|{
             if let Ok(mut label)=self.model_label.lock(){*label=Some(source.to_owned());}
-        },&mut deliver)?{Some(source)}else{
-            self.runtime.stream_for_request(&scoped,&request.content,cancel,&mut |delta|{
+        },&mut deliver)?};
+        let source=if let Some((source,_))=cloud{Some(source)}else{
+            self.runtime.stream_for_request(&self.local_prompt(scoped,name_requested),&request.content,cancel,&mut |delta|{
                 if let Some(model)=self.runtime.generated_model(){if let Ok(mut label)=self.model_label.lock(){*label=Some(model);}}
                 deliver(delta)
             })?;
@@ -1169,6 +1190,14 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
         if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
         runtime.memory_recall=notes.map(Arc::new);
         runtime.conversation_ticket=conversation.map(Arc::new);
+        let owner_name=windows_identity::talk_owner_name();
+        if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
+        if let Some(name)=owner_name.as_ref().filter(|name|name.source==windows_identity::OwnerNameSource::WindowsDisplay){
+            // Optional host metadata only; a disabled or unavailable Memory
+            // never prevents a live local call or creates another principal.
+            let _=memory.observe_owner_display_name(&memory_identity,&name.value);
+        }
+        runtime.owner_name=owner_name;
         runtime.person_identity=Some(memory_identity);
         Ok(runtime)
     })
@@ -1370,11 +1399,11 @@ fn opening_piper_language(path:&Path)->&'static str{
 async fn companion_greet(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64,request_id:String)->Result<Reply,String>{
     validate_talk_callback(&window,&request_id)?;
     if capture_id==0||!request_id.starts_with("greet-"){return Err("Invalid opening greeting request.".into());}
-    let (runtime,coordinator,language,soul,recall,ticket,identity)={
+    let (runtime,coordinator,language,soul,recall,ticket,identity,owner_name)={
         let slot=desktop.runtime_slot();
         if desktop.active_capture.load(Ordering::SeqCst)!=capture_id{return Err("Talk was stopped.".into());}
         let live=slot.as_ref().ok_or("No local Talk runtime is active.")?;
-        (Arc::clone(&live.engine),Arc::clone(&live.coordinator),live.opening_language,Arc::clone(&live.soul),live.memory_recall.clone(),live.conversation_ticket.clone(),live.person_identity.clone())
+        (Arc::clone(&live.engine),Arc::clone(&live.coordinator),live.opening_language,Arc::clone(&live.soul),live.memory_recall.clone(),live.conversation_ticket.clone(),live.person_identity.clone(),live.owner_name.clone())
     };
     let active=Arc::clone(&desktop.active_capture);
     let memory=Arc::clone(&desktop.memory);
@@ -1385,7 +1414,7 @@ async fn companion_greet(window:WebviewWindow,desktop:State<'_,Desktop>,capture_
         let scoped=CaptureRuntime{runtime:&runtime,cloud:&cloud,capture:&active,id:capture_id,
             memory:recall.as_deref().map(|r|(memory.as_ref(),r)),
             conversation:ticket.as_deref().map(|r|(memory.as_ref(),r)),
-            person:person.as_ref().map(|r|(memory.as_ref(),r)),call_end:&no_end,model_label:&model_label,caption:(&window,&request_id)};
+            person:person.as_ref().map(|r|(memory.as_ref(),r)),owner_name:owner_name.as_ref(),call_end:&no_end,model_label:&model_label,caption:(&window,&request_id)};
         scoped.check()?;
         let language=local_speech_language(Some(language))?.map(|l|l.qwen).unwrap_or("the companion profile or remembered conversation language; otherwise English");
         let greeting=soulbot_core::voice_reply::opening_messages(&soul,language,false,false);
@@ -1420,13 +1449,13 @@ async fn talk(
         return Err("Invalid Talk request or audio length.".into());
     }
     desktop.cancel_caption(Some(capture_id));
-    let (runtime, soul, archive_ticket, memory_recall, person_identity, coordinator, conversation_ticket) = {
+    let (runtime, soul, archive_ticket, memory_recall, person_identity, coordinator, conversation_ticket,owner_name) = {
         let slot = desktop.runtime_slot();
         if desktop.active_capture.load(Ordering::SeqCst) != capture_id {
             return Err("Talk was stopped.".into());
         }
         let live=slot.as_ref().ok_or_else(|| "No local Talk runtime is active.".to_string())?;
-        (Arc::clone(&live.engine), Arc::clone(&live.soul), live.archive_ticket.clone(), live.memory_recall.clone(), live.person_identity.clone(),Arc::clone(&live.coordinator),live.conversation_ticket.clone())
+        (Arc::clone(&live.engine), Arc::clone(&live.soul), live.archive_ticket.clone(), live.memory_recall.clone(), live.person_identity.clone(),Arc::clone(&live.coordinator),live.conversation_ticket.clone(),live.owner_name.clone())
     };
     let active = Arc::clone(&desktop.active_capture);
     let archive=Arc::clone(&desktop.archive);
@@ -1448,6 +1477,7 @@ async fn talk(
             memory:memory_recall.as_deref().map(|recall|(memory.as_ref(),recall)),
             conversation:conversation_ticket.as_deref().map(|ticket|(memory.as_ref(),ticket)),
             person:person_recall.as_ref().map(|recall|(memory.as_ref(),recall)),
+            owner_name:owner_name.as_ref(),
         };
         let mut chunks=0;
         let mut last_voice_label=None;

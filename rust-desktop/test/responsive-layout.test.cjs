@@ -87,7 +87,9 @@ test('model metadata stays inside centered speaker heading, never steals message
   assert.match(css,/\.caption-entries li>\.caption-heading\{grid-column:1;grid-row:1;display:grid;grid-template-columns:minmax\(0,1fr\) minmax\(0,max-content\) minmax\(0,1fr\);align-items:center/);
   assert.match(css,/\.caption-entries \.caption-heading>\.role\{grid-column:2;grid-row:1;/);
   assert.match(css,/\.caption-entries li>\.caption-message\{grid-column:1;grid-row:2;width:min\(100%,720px\);min-width:0;text-align:center/);
-  assert.match(css,/\.caption-entries \.caption-model::before\{[^}]*width:4px;height:4px/);
+  assert.match(css,/\.caption-entries \.caption-model::before\{[^}]*position:absolute;left:0;top:50%;transform:translateY\(-50%\);width:4px;height:4px/);
+  assert.match(css,/\.caption-entries \.caption-heading>\.role\{[^}]*line-height:1rem/);
+  assert.match(css,/\.caption-entries \.caption-heading>\.caption-model\{[^}]*padding-left:8px;[^}]*line-height:1rem/);
   assert.doesNotMatch(css,/\.caption-entries li\[data-model="true"\][^{]*\{[^}]*padding-right/);
 });
 

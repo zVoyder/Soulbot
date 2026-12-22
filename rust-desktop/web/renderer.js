@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
   'microphone','output','device-note','talk','talk-discord-state','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','deepfilter-noise','noise-suppression-status','call-sounds','status-pill','status-label',
-  'status-message','latency-breakdown','speech-engine-label','voice-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
+  'status-message','last-voice-error','latency-breakdown','speech-engine-label','voice-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
   'local-profile','local-profile-avatar','local-profile-name',
@@ -452,7 +452,13 @@ function show(stage, message) {
   ui['talk-stage'].dataset.muted=String(!!capture?.muted);
   ui['talk-status-summary'].textContent=['error','prepare-error'].includes(stage)?message:stageSummary[stage]||message;
   if(['idle','error','prepare-error','preparing','ready','muted','warming','thinking','transcribing','synthesizing'].includes(stage)) setVoiceLevel(0);
-  if(stage==='error')ui['talk-advanced'].open=true;
+  if(['error','prepare-error'].includes(stage)){
+    // Retain the already visible diagnostic in memory only, even after audio
+    // capture advances the status back to Listening. Never persist it.
+    const last=ui['last-voice-error'];
+    if(last){last.textContent='Last voice error: '+String(message||'Unknown voice error.').slice(0,420);last.hidden=false;}
+    ui['talk-advanced'].open=true;
+  }
   const callActive=!!(starting||capture||active||playback);
   ui.talk.hidden=!!discord;
   ui['mute-mic'].hidden=!!discord;

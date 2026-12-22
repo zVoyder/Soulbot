@@ -32,8 +32,20 @@ function fixture(){
       if(control.pixels==='opaque'){out.set([255,255,255,255]);return;}
       if(control.pixels==='blank'){out.fill(0);return;}
       if(control.pixels==='badPremultiply'){out.set([255,1,1,0]);return;}
-      if(x===Math.floor(canvas.width/2)&&y===Math.floor(canvas.height/2))out.set([60,100,80,200]);
-      else out.fill(0);
+      const mid=Math.floor(canvas.width/2);
+      if(x===mid&&y===mid)out.set([60,100,80,200]);
+      else if(y===mid){
+        const radius=x/canvas.width*2-1;
+        if(control.pixels==='hardDisc'){
+          if(radius<.65)out.set([60,100,80,200]);else out.fill(0);
+        }else if(control.pixels==='brightRim'){
+          if(radius<.60)out.set([60,100,80,200]);
+          else if(radius<.8)out.set([200,200,200,255]);else out.fill(0);
+        }else if(radius>.40&&radius<.60)out.set([60,100,80,200]);
+        else if(radius>.60&&radius<.80)out.set([30,48,38,92]);
+        else if(radius>.80&&radius<.95)out.set([6,10,8,18]);
+        else out.fill(0);
+      }else out.fill(0);
     },
     deleteBuffer(){},deleteProgram(){}
   };
@@ -54,7 +66,7 @@ function fixture(){
 test('sphere remains hidden until a verified transparent actual frame, and pauses in other tabs and unfocused windows',()=>{
   const f=fixture();
   assert.equal(f.canvas.style.visibility,'hidden');assert.equal(f.orb.dataset.shaderReady,undefined);assert.equal(f.frames.size,1);
-  f.tick(10);assert.equal(f.draws(),1);assert.equal(f.clears(),1);assert.equal(f.reads(),5);
+  f.tick(10);assert.equal(f.draws(),1);assert.equal(f.clears(),1);assert.equal(f.reads(),8);
   assert.equal(f.canvas.width,256);assert.equal(f.canvas.height,256);
   assert.equal(f.orb.dataset.shaderReady,'true');assert.equal(f.canvas.style.visibility,'visible');
   assert.equal(f.options().alpha,true);assert.equal(f.options().premultipliedAlpha,true);assert.equal(f.options().preserveDrawingBuffer,true);
@@ -63,7 +75,7 @@ test('sphere remains hidden until a verified transparent actual frame, and pause
   f.listeners.get('blur')();assert.equal(f.frames.size,0);assert.equal(f.orb.dataset.auraPaused,'true');
   assert.equal(f.canvas.style.visibility,'hidden');assert.equal(f.orb.dataset.shaderReady,undefined);
   f.tick(200);assert.equal(f.draws(),1);
-  f.listeners.get('focus')();f.tick(300);assert.equal(f.draws(),2);assert.equal(f.reads(),10);
+  f.listeners.get('focus')();f.tick(300);assert.equal(f.draws(),2);assert.equal(f.reads(),16);
   f.pane.hidden=true;f.observe();assert.equal(f.frames.size,0);f.tick(400);assert.equal(f.draws(),2);
   f.pane.hidden=false;f.observe();f.tick(500);assert.equal(f.draws(),3);
   f.document.hidden=true;f.listeners.get('doc:visibilitychange')();assert.equal(f.frames.size,0);
@@ -79,7 +91,7 @@ test('context loss immediately hides canvas, avoids retries until restoration, a
   assert.equal(f.contexts(),2);assert.equal(f.draws(),2);assert.equal(f.orb.dataset.shaderReady,'true');
 });
 test('opaque white, invalid, blank, or non-alpha WebGL frames never hide the CSS fallback',()=>{
-  for(const kind of ['opaque','blank','badPremultiply','noAlpha','noPremultiply','compile','link','error','unsupported']){
+  for(const kind of ['opaque','blank','badPremultiply','hardDisc','brightRim','noAlpha','noPremultiply','compile','link','error','unsupported']){
     const f=fixture();
     if(kind==='noAlpha')f.control.alpha=false;
     else if(kind==='noPremultiply')f.control.premultiplied=false;
@@ -111,7 +123,7 @@ test('tiny viewport keeps internal canvas square and hidden through resize/zero 
 });
 test('frame rate is bounded; reduced motion renders one static frame and reacts to a stage change',()=>{
   const f=fixture();f.tick(1);f.tick(17);f.tick(34);assert.equal(f.draws(),1);
-  f.tick(90);assert.equal(f.draws(),2);assert.equal(f.reads(),5);
+  f.tick(90);assert.equal(f.draws(),2);assert.equal(f.reads(),8);
   f.stage.dataset.stage='speaking';f.tick(100);assert.equal(f.draws(),2);
   f.tick(125);assert.equal(f.draws(),3);
   f.reduce.matches=true;f.listeners.get('reduce:change')();f.tick(140);

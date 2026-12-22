@@ -19,6 +19,9 @@ pub(crate) struct GreetingTicket {
     pub kind:GreetingKind,
     epoch:u64,
 }
+impl GreetingTicket {
+    pub(crate) fn group_epoch(&self)->Option<u64>{(self.members.len()>1).then_some(self.epoch)}
+}
 struct Room {
     route:VoiceRoute,
     members:Option<BTreeSet<Snowflake>>,
@@ -123,11 +126,16 @@ impl SocialState {
             .map(|room| room.epoch)
     }
 
+    pub fn consented_group_epoch(&self,route:VoiceRoute,account:Snowflake,consented:&BTreeSet<Snowflake>)->Option<u64>{
+        let room=self.room.as_ref()?;
+        let epoch=self.group_epoch(route,account)?;
+        (room.members.as_ref()==Some(consented)).then_some(epoch)
+    }
     pub fn quiet_group(&self, route: VoiceRoute, account: Snowflake,
         consented: &BTreeSet<Snowflake>, now: Instant) -> Option<QuietGroup> {
         let room = self.room.as_ref()?;
-        let epoch = self.group_epoch(route,account)?;
-        if room.members.as_ref() != Some(consented) ||
+        let epoch = self.consented_group_epoch(route,account,consented)?;
+        if
             now.saturating_duration_since(room.activity) < GROUP_QUIET ||
             now.saturating_duration_since(room.changed) < GROUP_QUIET {
             return None;
@@ -194,7 +202,8 @@ pub(crate) fn addressed(name:&str,phrase:&str)->bool{
     if normalized.find(&lowercase_name).and_then(|index|normalized.get(index+lowercase_name.len()..)).is_some_and(|tail|
         tail.starts_with([',',':','!','?','.'])){return true;}
     matches!(remaining[0].as_str(),"can"|"could"|"would"|"what"|"how"|"why"|"where"|"when"|"please"|"tell"|
-        "puoi"|"potresti"|"come"|"cosa"|"perché"|"perche"|"dove"|"quando"|"dimmi"|"mi")
+        "puoi"|"potresti"|"come"|"cosa"|"perché"|"perche"|"dove"|"quando"|"dimmi")||
+        (remaining[0]=="mi"&&remaining.get(1).is_some_and(|word|matches!(word.as_str(),"senti"|"ascolti"|"dici"|"aiuti"|"puoi"|"potresti"|"spieghi")))
 }
 
 /// Only use this in an already established same-speaker reciprocal exchange
@@ -225,6 +234,9 @@ mod tests {
         assert!(addressed("Mario","Mario, puoi aiutarmi?"));
         assert!(addressed("Mario","Mario can you help"));
         assert!(!addressed("Mario","Mario is going home"));
+        assert!(!addressed("Mario","Mario ha risposto"));
+        assert!(!addressed("Mario","Mario mi ha risposto ieri"));
+        assert!(addressed("Mario","Mario mi senti?"));
         assert!(!addressed("Mario","Hey Mario is here"));
         assert!(!addressed("Mario","Marion is going home"));
         assert!(!addressed("Mario","Non ti ho chiamato, Mario"));

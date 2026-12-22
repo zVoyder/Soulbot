@@ -114,6 +114,17 @@ test('rejected Rust lease does not ask the browser for the microphone',async()=>
   assert.deepEqual(shell.commands.map(([name])=>name),['capture_begin']);
 });
 
+test('last voice error remains in session details when capture returns to listening',()=>{
+  const shell=preview(async()=>null);
+  vm.runInContext("show('error','Voice synthesis exceeded the expected phrase duration.');show('listening','Listening again.')",shell.sandbox);
+  const error=shell.elements.get('last-voice-error');
+  assert.equal(error.hidden,false);
+  assert.match(error.textContent,/Voice synthesis exceeded the expected phrase duration/);
+  assert.equal(shell.elements.get('status-message').textContent,'Listening again.');
+  assert.equal(shell.elements.get('talk-advanced').open,true);
+  assert.equal([...shell.stored].some(([key])=>/voice.error/i.test(key)),false);
+});
+
 test('lease, WAV, selected device, barge-in, tray Stop',async()=>{
   let turn=0, finishInterrupt;
   const shell=preview(async (name,body)=>{

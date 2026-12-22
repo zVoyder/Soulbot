@@ -58,7 +58,10 @@ pub(crate) struct DesktopMemory {
 pub(crate) struct PersonMemorySnapshot {persona_id:String,persons:Vec<PersonView>}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
-struct PersonView {id:&'static str,display_name:String,aliases:Vec<AliasView>,facts:Vec<FactView>}
+struct PersonView {id:&'static str,display_name:String,aliases:Vec<AliasView>,host_names:Vec<HostNameView>,facts:Vec<FactView>}
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct HostNameView{value:String,current:bool,source:&'static str,observed_at_ms:i64}
 #[derive(Serialize)]
 struct AliasView {kind:&'static str,value:String}
 #[derive(Serialize)]
@@ -143,6 +146,8 @@ impl DesktopMemory {
                     out.push_str("### Names and aliases\n");
                     if person.aliases.is_empty(){out.push_str("No aliases saved.\n");}
                     for alias in person.aliases{literal(&mut out,&format!("{}: {}",alias.kind,alias.value));}
+                    if !person.host_names.is_empty(){out.push_str("### Observed local Windows display names (not verified legal names)\n");}
+                    for name in person.host_names{literal(&mut out,&format!("{} (observed {}): {}",if name.current{"Last observed Windows display name"}else{"Previous Windows display name"},observed_time(name.observed_at_ms/1000),name.value));}
                     for (title,archived) in [("Active facts",false),("Archived facts",true)]{
                         let _=writeln!(out,"### {title}\n");
                         let mut count=0;
@@ -227,13 +232,22 @@ impl DesktopMemory {
         let persons=record.into_iter().map(|record|{
             let display_name=[AliasKind::PreferredName,AliasKind::Nickname,AliasKind::DisplayName].into_iter()
                 .find_map(|kind|record.aliases().iter().find(|a|a.kind==kind).map(|a|a.value.clone()))
+                .or_else(||record.host_display_names().iter().find(|name|name.current).map(|name|name.value.clone()))
                 .unwrap_or_else(||"You".into());
             PersonView{id:"desktop-owner",display_name,
                 aliases:record.aliases().iter().map(|a|AliasView{kind:alias_name(a.kind),value:a.value.clone()}).collect(),
+                host_names:record.host_display_names().iter().map(|name|HostNameView{value:name.value.clone(),current:name.current,source:"windowsDisplayName",observed_at_ms:name.observed_at_ms}).collect(),
                 facts:record.facts().iter().map(|f|FactView{kind:fact_name(f.kind),label:f.label.clone(),
                     summary:f.summary.clone(),source:fact_source(f.source),evidence:evidence_name(f.evidence),confidence:f.confidence,archived:f.archived}).collect()}
         }).collect();
         Ok(PersonMemorySnapshot {persona_id:identity.id.clone(),persons})
+    }
+    /// Native local Talk start only, not a read/view or Discord event. Memory
+    /// disabled means no persistent OS label. Existing manual aliases are untouched.
+    pub(crate) fn observe_owner_display_name(&self,identity:&DesktopMemoryIdentity,name:&str)->Result<bool,String>{
+        let _gate=self.person_gate.lock().map_err(|_|"Person Memory state is unavailable.")?;
+        if self.ensure_person(identity).map_err(|e|e.to_string())?.is_none(){return Ok(false);}
+        Ok(self.with_person(true,|db|db.observe_host_display_name(&identity.id,DELIVERY,SCOPE,name)).map_err(|e|e.to_string())?.unwrap_or(false))
     }
     pub fn person_snapshot(&self,identity:&DesktopMemoryIdentity)->Result<PersonMemorySnapshot,String>{
         let _gate=self.person_gate.lock().map_err(|_|"Person Memory state is unavailable.")?;
@@ -495,6 +509,7 @@ impl DesktopRecall {
 }
 
 impl DesktopPersonRecall {
+    pub(crate) fn host_names(&self)->impl Iterator<Item=&str>{self.recall.host_display_names().iter().map(|name|name.value.as_str())}
     pub fn augment(&self,messages:&[ChatMessage])->Result<Vec<ChatMessage>,String>{
         let mut prompt=messages.to_vec();
         if self.recall.aliases().is_empty()&&self.recall.facts().is_empty(){return Ok(prompt);}
@@ -519,6 +534,27 @@ impl DesktopPersonRecall {
 mod tests{
     use super::*;
     use std::time::{SystemTime,UNIX_EPOCH};
+
+    #[test]
+    fn windows_name_seeds_one_owner_keeps_aliases_and_is_not_in_regular_prompt_or_export(){
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let directory=std::env::temp_dir().join(format!("soulbot-host-name-{}-{stamp}",std::process::id()));std::fs::create_dir(&directory).unwrap();
+        let store=DesktopMemory::new(directory.join("memory.db"));
+        let local=DesktopMemoryIdentity{id:"souly".into(),name:"Souly".into()};
+        let other=DesktopMemoryIdentity{id:"other".into(),name:"Other".into()};
+        assert!(store.observe_owner_display_name(&local,"Example Person").unwrap());
+        let view=store.person_snapshot(&local).unwrap();assert_eq!(view.persons.len(),1);assert_eq!(view.persons[0].id,"desktop-owner");assert_eq!(view.persons[0].display_name,"Example Person");
+        store.person_alias_save(&local,"preferredName","Preferred").unwrap();
+        assert!(store.observe_owner_display_name(&local,"Renamed Person").unwrap());
+        let view=store.person_snapshot(&local).unwrap();assert_eq!(view.persons.len(),1);assert_eq!(view.persons[0].display_name,"Preferred");assert_eq!(view.persons[0].aliases.len(),1);assert_eq!(view.persons[0].host_names.len(),2);
+        assert_eq!(store.person_snapshot(&other).unwrap().persons[0].display_name,"You");
+        let recall=store.person_recall(local.clone()).unwrap().unwrap();assert_eq!(recall.host_names().collect::<Vec<_>>(),vec!["Renamed Person","Example Person"]);
+        let original=[ChatMessage{role:"system",content:"Soul".into()},ChatMessage{role:"user",content:"Hello".into()}];
+        let prompt=recall.augment(&original).unwrap();assert!(prompt.iter().all(|message|!message.content.contains("Example Person")&&!message.content.contains("Renamed Person")));
+        let (_,bundle)=store.export_owner_bundle(&local).unwrap();assert_eq!(bundle.unwrap().aliases[0].value,"Preferred");
+        store.set_consent(&local,false).unwrap();assert!(!store.observe_owner_display_name(&local,"New Label").unwrap());assert!(store.person_snapshot(&local).unwrap().persons.is_empty());
+        drop(store);std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn only_explicit_local_profile_snapshot_can_recall_notes_and_old_output_expires() {

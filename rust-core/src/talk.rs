@@ -249,7 +249,7 @@ impl SpeechLoopGuard {
         let format=validate_wave(wav).map_err(|e|e.to_string())?;
         let ms=((format.frames as u64*1000)/format.sample_rate as u64).max(1);
         self.duration_ms=self.duration_ms.saturating_add(ms);
-        if self.duration_ms>self.ceiling_ms{return Err("Voice synthesis exceeded the expected phrase duration.".into());}
+        if self.duration_ms>self.ceiling_ms{return Err(format!("Voice synthesis exceeded the expected phrase duration ({} ms generated; {} ms limit).",self.duration_ms,self.ceiling_ms));}
         // Hash actual PCM, not the RIFF headers, and ignore all-silent blocks.
         let mut p=12;let mut pcm=&[][..];
         while p+8<=wav.len(){

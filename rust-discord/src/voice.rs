@@ -65,6 +65,11 @@ pub struct VoiceConfig {
     pub channels: BTreeSet<Channel>,
 }
 
+// Same conservative energy threshold as the turn segmenter. This detects
+// a possible audible turn boundary, never meaningful language or barge-in.
+fn audible_group_pcm(pcm:&[i16])->bool{
+    !pcm.is_empty()&&pcm.iter().map(|&sample|f64::from(sample).powi(2)).sum::<f64>()/pcm.len() as f64>=420.0*420.0
+}
 /// A bounded queue of attributed decoded frames; the gateway never writes raw
 /// audio to disk. Clients must re-check consent before using a queued frame
 /// and again before committing a transcript.
@@ -161,6 +166,26 @@ impl VoiceFrame {
             self.solo_epoch==other.solo_epoch&&self.cloud_owner_now()
     }
 
+    pub(crate) fn group_scope_now(&self)->bool{
+        let Ok(mut session)=self.sessions.lock()else{return false;};
+        if !session.summary_authorized(self){return false;}
+        let Some(epoch)=self.group_epoch else{return false;};
+        #[cfg(not(test))]
+        session.refresh_social(Instant::now());
+        #[cfg(test)]
+        if session.room_cache.is_some(){session.refresh_social(Instant::now());}
+        session.social.group_epoch(self.route,self.speaker)==Some(epoch)
+    }
+
+    pub(crate) fn consented_group_now(&self)->Option<u64>{
+        self.sessions.lock().ok()?.consented_group(self)
+    }
+
+    pub(crate) fn same_group_scope(&self,other:&VoiceFrame)->bool{
+        Arc::ptr_eq(&self.sessions,&other.sessions)&&self.route==other.route&&self.group_epoch.is_some()&&
+            self.group_epoch==other.group_epoch&&self.consent_now()!=VoiceConsent::None&&other.consent_now()!=VoiceConsent::None
+    }
+
     pub(crate) fn quiet_group_now(&self) -> Option<QuietGroup> {
         self.sessions.lock().ok()?.quiet_group(self)
     }
@@ -176,6 +201,16 @@ impl VoiceFrame {
     pub(crate) fn test_next(&self)->Arc<Self>{
         Arc::new(Self{source:self.source,speaker:self.speaker,pcm:Vec::new(),captured_at:Instant::now(),route:self.route,
             sessions:Arc::clone(&self.sessions),stamp:self.stamp,solo_epoch:self.solo_epoch,group_epoch:self.group_epoch})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_revoke_peer(&self,speaker:Snowflake){let _=self.sessions.lock().unwrap().set_consent(self.route,speaker,VoiceConsent::None);}
+    #[cfg(test)]
+    pub(crate) fn test_group_peer(&self,speaker:Snowflake)->Arc<Self>{
+        let session=self.sessions.lock().unwrap();
+        let stamp=session.entries.get(&speaker).unwrap().stamp;
+        Arc::new(Self{source:self.source,speaker,pcm:Vec::new(),captured_at:Instant::now(),route:self.route,
+            sessions:Arc::clone(&self.sessions),stamp,solo_epoch:None,group_epoch:session.social.group_epoch(self.route,speaker)})
     }
 
     /// The caller can detect whether adjacent frames belong to a replacement
@@ -291,6 +326,18 @@ impl Session {
         if self.active_reply.as_ref().is_some_and(|(_,_,_,group)| *group) {
             if let Some((_,track,_,_)) = self.active_reply.take() { let _ = track.stop(); }
         }
+    }
+
+    fn consented_group(&mut self,frame:&VoiceFrame)->Option<u64>{
+        let epoch=frame.group_epoch?;
+        if !self.summary_authorized(frame){return None;}
+        let now=Instant::now();
+        #[cfg(not(test))]
+        self.refresh_social(now);
+        #[cfg(test)]
+        if self.room_cache.is_some(){self.refresh_social(now);}
+        let consented=self.current_consent(frame.route,now);
+        self.social.consented_group_epoch(frame.route,frame.speaker,&consented).filter(|current|*current==epoch)
     }
 
     fn quiet_group(&mut self, frame: &VoiceFrame) -> Option<QuietGroup> {
@@ -542,7 +589,7 @@ impl VoiceEndpoint {
     /// by revocation, after acquiring the call lock.
     pub(crate) async fn play_authorized(
         &self, frame:&VoiceFrame, cancelled:&std::sync::atomic::AtomicBool, uses_recent:bool,
-        solo_only:bool, contextual:Option<QuietGroup>, track:songbird::tracks::Track,
+        solo_only:bool, contextual:Option<QuietGroup>, require_quiet:bool, track:songbird::tracks::Track,
     )->Option<songbird::tracks::TrackHandle>{
         use std::sync::atomic::Ordering;
         if !Arc::ptr_eq(&frame.sessions,&self.sessions){return None;}
@@ -559,7 +606,7 @@ impl VoiceEndpoint {
             if !session.social.single_member(route,frame.speaker){return None;}
         }
         if solo_only && !session.solo_valid(frame) { return None; }
-        if contextual.is_some_and(|ticket| session.quiet_group(frame) != Some(ticket)) { return None; }
+        if contextual.is_some_and(|ticket|if require_quiet{session.quiet_group(frame)!=Some(ticket)}else{session.consented_group(frame)!=Some(ticket.epoch)}) { return None; }
         let handle = call.play(track);
         session.active_reply = Some((frame.speaker, handle.clone(), solo_only, contextual.is_some()));
         Some(handle)
@@ -768,15 +815,19 @@ impl EventHandler for FrameCapture {
                 self.counters.ticks.fetch_add(1,Ordering::Relaxed);
                 self.counters.speaking_packets.fetch_add(
                     tick.speaking.values().filter(|data|data.packet.is_some()).count() as u64,Ordering::Relaxed);
-                // Quiet-room gating needs only the speaking packet metadata.
-                // Unknown speakers also count as activity; never examine
-                // their unconsented PCM.
-                if tick.speaking.iter().any(|(ssrc,data)|data.packet.is_some()&&speakers.get(ssrc).is_none_or(|id|*id!=self.bot)){
-                    if session.route == Some(self.route) {
-                        session.social.activity(self.route,Instant::now());
-                        session.stop_contextual_reply();
-                    }
-                }
+                // Known consented speakers may send continuous near-silent
+                // packets. Only their audible acoustic frames delay a new
+                // group opportunity. Unknown/unconsented speakers are counted
+                // conservatively by metadata, never by inspecting their PCM.
+                // Activity alone does not cut an admitted reply; semantic ASR
+                // interruption or actual scope revocation owns that decision.
+                if tick.speaking.iter().any(|(ssrc,data)|{
+                    if data.packet.is_none(){return false;}
+                    let Some(&speaker)=speakers.get(ssrc)else{return true;};
+                    if speaker==self.bot{return false;}
+                    if session.consent(self.route,speaker)==VoiceConsent::None{return true;}
+                    data.decoded_voice.as_ref().is_none_or(|pcm|audible_group_pcm(pcm))
+                }){session.social.activity(self.route,Instant::now());}
                 if session.route == Some(self.route) && !tick.speaking.is_empty() {
                     session.refresh_social(Instant::now());
                 }
@@ -1451,6 +1502,10 @@ mod tests {
         channel: 100,
     };
 
+    #[test]
+    fn silent_background_audio_does_not_create_group_activity(){
+        assert!(!audible_group_pcm(&[0;960]));assert!(!audible_group_pcm(&[80;960]));assert!(audible_group_pcm(&[1200;960]));
+    }
     #[test]
     fn cloud_owner_requires_current_solo_owner_consent_and_roster_epoch(){
         let (owner,disconnect,newcomer)=test_audio_frame_as(1,1);

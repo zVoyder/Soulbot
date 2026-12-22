@@ -340,3 +340,17 @@ fn repeated_voice_pcm_is_bounded_even_when_sequence_ids_are_fresh(){
     assert!(matches!(result,Err(TalkError::Engine(ref message)) if message.contains("Repeated voice")));
     assert_eq!(count,2);
 }
+
+#[test]
+fn long_nonrepeating_voice_has_diagnostic_duration_bounds(){
+    let mut guard=soulbot_core::SpeechLoopGuard::new("Ciao");
+    for block in 0..21 {
+        let mut packet=wave()[..44].to_vec();
+        let frames=6400usize;
+        packet[4..8].copy_from_slice(&((36+frames*2) as u32).to_le_bytes());
+        packet[40..44].copy_from_slice(&((frames*2) as u32).to_le_bytes());
+        for i in 0..frames {packet.extend_from_slice(&((i as i16%511)*12-2000+block*17).to_le_bytes());}
+        let result=guard.observe(&packet);
+        if block<20 {assert!(result.is_ok());}else{assert_eq!(result.unwrap_err(),"Voice synthesis exceeded the expected phrase duration (8400 ms generated; 8000 ms limit).");}
+    }
+}

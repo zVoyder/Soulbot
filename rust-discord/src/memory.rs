@@ -27,6 +27,9 @@ pub enum MemoryAction {
     Forget { label: String },
     Review { page: usize },
     Ask { question: String },
+    NamesEnable { observed:Option<String> },
+    NamesDisable,
+    NamesReview { observed:Option<String> },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -120,6 +123,9 @@ pub(crate) fn registration() -> CreateCommand {
         .required(true).max_length(80);
     CreateCommand::new(COMMAND_NAME).description("Private character notes, never included in public chat or voice")
         .add_option(sub("enable","Opt in to memory with this exact scope"))
+        .add_option(sub("names-enable","Opt in to saving observed display names from these private name commands"))
+        .add_option(sub("names-disable","Disable and erase all observed names in this exact scope"))
+        .add_option(sub("names-review","Privately review observed names and refresh your current display label"))
         .add_option(sub("disable","Turn off memory and delete all notes in this exact scope"))
         .add_option(sub("save","Save one short note you are approving, not a transcript")
             .add_sub_option(label())
@@ -152,6 +158,9 @@ fn parse(options: &[CommandDataOption]) -> Option<MemoryRequest> {
     };
     let action = match subcommand.name.as_str() {
         "enable" if options.len()==1 => MemoryAction::Enable,
+        "names-enable" if options.len()==1 => MemoryAction::NamesEnable{observed:None},
+        "names-disable" if options.len()==1 => MemoryAction::NamesDisable,
+        "names-review" if options.len()==1 => MemoryAction::NamesReview{observed:None},
         "disable" if options.len()==1 => MemoryAction::DisableAndErase,
         "save" if options.len()==3 => MemoryAction::Save{label:text("label",80)?,summary:text("summary",480)?},
         "forget" if options.len()==2 => MemoryAction::Forget{label:text("label",80)?},
@@ -172,6 +181,13 @@ pub(crate) fn revokes_portable_contact(command:&CommandInteraction)->bool{
         Some(MemoryRequest{scope:MemoryScope::PortablePersonal,action:MemoryAction::DisableAndErase}))
 }
 
+// A name is obtained from the authenticated interaction's own account, not
+// command arguments, a model, a mentioned user, or a voice transcript.
+fn observed_name(raw:&str)->Option<String>{
+    let raw=raw.trim();
+    if raw.is_empty()||raw.len()>160||raw.contains('@')||raw.chars().any(|c|c.is_control()||matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')){return None;}
+    Some(raw.to_owned())
+}
 /// Never call the memory adapter until Discord accepts an ephemeral response.
 /// There is intentionally no fallback to sending a normal channel message.
 pub(crate) async fn dispatch(
@@ -190,9 +206,14 @@ pub(crate) async fn dispatch(
     )).await.is_err(){return;}
 
     let response=match parse(&command.data.options) {
-        Some(request)=>{
+        Some(mut request)=>{
+            if let MemoryAction::NamesEnable{observed}|MemoryAction::NamesReview{observed}=&mut request.action{
+                *observed=command.member.as_deref().and_then(|member|member.nick.as_deref()).and_then(observed_name)
+                    .or_else(||command.user.global_name.as_deref().and_then(observed_name))
+                    .or_else(||observed_name(&command.user.name));
+            }
             let model=matches!(request.action,MemoryAction::Ask{..});
-            let reveal=model||matches!(request.action,MemoryAction::Review{..});
+            let reveal=model||matches!(request.action,MemoryAction::Review{..}|MemoryAction::NamesReview{..});
             let permit=if model{capacity.try_acquire().ok()}else{None};
             if model&&permit.is_none(){
                 "Soulbot is busy. Try again in a moment.".into()
@@ -215,6 +236,10 @@ mod tests {
     #[async_trait]
     impl ReplyFence for Fence {
         async fn still_allowed(&self)->bool { self.0 }
+    }
+    #[test]fn observed_display_labels_reject_email_controls_and_bidi(){
+        assert_eq!(observed_name(" Nickname ").as_deref(),Some("Nickname"));
+        assert!(observed_name("name@example.test").is_none());assert!(observed_name("bad\nlabel").is_none());assert!(observed_name("a\u{202e}b").is_none());
     }
     #[tokio::test]
     async fn no_secret_leaves_a_missing_or_revoked_fence(){

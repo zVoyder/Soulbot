@@ -28,6 +28,8 @@ pub enum EngineError {
     Cancelled,
     TimedOut(&'static str),
     Protocol(&'static str),
+    // Safe internal PCM guard diagnostics: never model/server text or audio.
+    VoiceOutput(String),
     HttpStatus(u16),
 }
 impl fmt::Display for EngineError {
@@ -40,6 +42,7 @@ impl fmt::Display for EngineError {
             Self::Cancelled => out.write_str("Local voice operation cancelled."),
             Self::TimedOut(engine) => write!(out, "{engine} did not finish in time."),
             Self::Protocol(message) => out.write_str(message),
+            Self::VoiceOutput(message) => out.write_str(message),
             Self::HttpStatus(code) => write!(out, "Local llama-server returned HTTP {code}."),
         }
     }
@@ -437,6 +440,59 @@ impl PiperConfig {
     }
 }
 
+/// Cloned speech may be buffered as a complete phrase by a caller. Apply
+/// the existing safety guard here too, over stable 80ms PCM boundaries rather
+/// than arbitrary transport-sized packets. This detects waveform repetition
+/// and overlong output before a whole unvalidated phrase can be presented.
+#[cfg(any(feature="native-http",feature="profiles"))]
+pub(crate) struct ClonedPcmGuard {
+    guard:crate::SpeechLoopGuard,
+    pending:Vec<u8>,
+}
+#[cfg(any(feature="native-http",feature="profiles"))]
+impl ClonedPcmGuard {
+    const BLOCK_BYTES:usize=1920*2; // 80ms of mono PCM16 at 24kHz
+    pub(crate) fn new(text:&str)->Self{Self{guard:crate::SpeechLoopGuard::new(text),pending:Vec::with_capacity(Self::BLOCK_BYTES)}}
+    pub(crate) fn push(&mut self, pcm:&[u8])->Result<Vec<Vec<u8>>,String>{
+        if pcm.is_empty()||pcm.len()%2!=0||pcm.len()>48_000{return Err("Invalid cloned PCM packet.".into());}
+        self.pending.extend_from_slice(pcm);
+        let complete=self.pending.len()/Self::BLOCK_BYTES*Self::BLOCK_BYTES;
+        let mut output=Vec::with_capacity(complete/Self::BLOCK_BYTES);
+        // Validate every complete block in this packet before giving any of
+        // them to the caller. A rejected packet never partially escapes.
+        for pcm in self.pending[..complete].chunks_exact(Self::BLOCK_BYTES){
+            let wav=cloned_pcm_wave(pcm)?;
+            self.guard.observe(&wav)?;
+            output.push(wav);
+        }
+        self.pending.drain(..complete);
+        Ok(output)
+    }
+    pub(crate) fn finish(&mut self)->Result<Option<Vec<u8>>,String>{
+        if self.pending.is_empty(){return Ok(None);}
+        let pcm=std::mem::take(&mut self.pending);
+        // SpeechLoopGuard counts milliseconds; round the final partial
+        // millisecond UP for safety, without adding samples to audible PCM.
+        let mut checked=pcm.clone();
+        checked.resize(checked.len().div_ceil(48)*48,0);
+        self.guard.observe(&cloned_pcm_wave(&checked)?)?;
+        Ok(Some(cloned_pcm_wave(&pcm)?))
+    }
+}
+#[cfg(any(feature="native-http",feature="profiles"))]
+fn cloned_pcm_wave(pcm:&[u8])->Result<Vec<u8>,String>{
+    if pcm.is_empty()||pcm.len()%2!=0||pcm.len()>8*1024*1024{return Err("Invalid TTS PCM packet.".into());}
+    let length=pcm.len() as u32;
+    let mut wav=Vec::with_capacity(44+pcm.len());
+    wav.extend_from_slice(b"RIFF");wav.extend_from_slice(&(36+length).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&24000u32.to_le_bytes());wav.extend_from_slice(&48000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");wav.extend_from_slice(&length.to_le_bytes());wav.extend_from_slice(pcm);
+    Ok(wav)
+}
+
 // Local authenticated LLM. No untrusted API address, remote calls, proxies or redirect.
 #[cfg(feature = "native-http")]
 mod native_http {
@@ -450,6 +506,8 @@ use std::sync::{mpsc, Mutex, MutexGuard, TryLockError};
 
 const LLAMA_START_TIMEOUT: Duration = Duration::from_secs(90);
 const LLAMA_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+// Best-effort priming, never on a user turn or a CPU-only model.
+const LLAMA_PRIME_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_LLAMA_JSON: usize = 256 * 1024;
 
 #[derive(Clone, Debug)]
@@ -468,6 +526,7 @@ struct LlamaProcess {
     endpoint:String,
     api_key:String,
     accelerated:bool,
+    inference_primed:bool,
 }
 
 pub struct LocalVoiceRuntime {
@@ -544,6 +603,22 @@ impl LlamaRouter {
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         self.with_model(requested,candidates,available_bytes,resolve,cancel,|model|model.warm(cancel))
+    }
+    /// Prepare exactly the same eligible model as warm(), then prime its
+    /// already resident GPU inference graph using a bounded synthetic request.
+    /// No conversation history, cloud request, output, or secondary model.
+    pub fn warm_inference(
+        &self,
+        requested: crate::routing::Tier,
+        candidates: &[RoutingCandidate],
+        available_bytes: impl Fn() -> u64,
+        resolve: impl Fn(&str, &AtomicBool) -> Result<LlamaConfig, String>,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let result=self.with_model(requested,candidates,available_bytes,resolve,cancel,|model|model.warm_inference(None,cancel));
+        // Preparation is not a generated conversational reply.
+        GENERATED_LOCAL_MODEL.with(|slot|*slot.borrow_mut()=None);
+        result
     }
     pub fn reply_stream(
         &self, requested: crate::routing::Tier, candidates: &[RoutingCandidate],
@@ -660,16 +735,7 @@ impl LlamaRouter {
 }
 
 fn tts_pcm_wave(pcm:&[u8])->Result<Vec<u8>,EngineError>{
-    if pcm.is_empty()||pcm.len()%2!=0||pcm.len()>8*1024*1024{return Err(EngineError::Protocol("Invalid TTS PCM packet."));}
-    let length=pcm.len() as u32;
-    let mut wav=Vec::with_capacity(44+pcm.len());
-    wav.extend_from_slice(b"RIFF");wav.extend_from_slice(&(36+length).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&24000u32.to_le_bytes());wav.extend_from_slice(&48000u32.to_le_bytes());
-    wav.extend_from_slice(&2u16.to_le_bytes());wav.extend_from_slice(&16u16.to_le_bytes());
-    wav.extend_from_slice(b"data");wav.extend_from_slice(&length.to_le_bytes());wav.extend_from_slice(pcm);
-    Ok(wav)
+    cloned_pcm_wave(pcm).map_err(|_|EngineError::Protocol("Invalid TTS PCM packet."))
 }
 pub struct LlamaRuntime {
     config:LlamaConfig,
@@ -677,6 +743,8 @@ pub struct LlamaRuntime {
     server:Mutex<Option<LlamaProcess>>,
     acceleration_failed:AtomicBool,
     audio_projector:Option<PathBuf>,
+    // Transport failures disable optional priming for this runtime only.
+    prime_disabled:AtomicBool,
 }
 impl LlamaRuntime {
     pub fn new(config:LlamaConfig) -> Result<Self, EngineError> {
@@ -690,7 +758,7 @@ impl LlamaRuntime {
         }
         let client=Client::builder().no_proxy().redirect(Policy::none()).timeout(LLAMA_REPLY_TIMEOUT).build()
             .map_err(|_|EngineError::Configuration("Could not initialize the local llama HTTP client."))?;
-        Ok(Self{config,client,server:Mutex::new(None),acceleration_failed:AtomicBool::new(false),audio_projector:None})
+        Ok(Self{config,client,server:Mutex::new(None),acceleration_failed:AtomicBool::new(false),audio_projector:None,prime_disabled:AtomicBool::new(false)})
     }
     /// A separately resident, explicitly selected local audio model. No remote
     /// media URLs, arbitrary prompts, or credentials from the user interface.
@@ -772,7 +840,7 @@ impl LlamaRuntime {
                     models.iter().any(|entry|entry.get("id").and_then(Value::as_str)==Some(self.config.model_id.as_str())
                 ))).unwrap_or(false);
             check_cancel(cancel)?;
-            if ready {return Ok(LlamaProcess{child,_scratch:scratch,endpoint,api_key,accelerated});}
+            if ready {return Ok(LlamaProcess{child,_scratch:scratch,endpoint,api_key,accelerated,inference_primed:false});}
             thread::sleep(Duration::from_millis(85));
         }
     }
@@ -786,6 +854,69 @@ impl LlamaRuntime {
         }
         if server.is_none(){*server=Some(self.start(cancel)?);}
         Ok(())
+    }
+    /// Optional first-inference preparation for an already selected local
+    /// conversation model or native ASR. CPU-only and thinking models skip
+    /// the artificial inference; their normal load-only warmup is unchanged.
+    /// The fixed waveform/text never enters memory, transcripts, or TTS.
+    pub fn warm_inference(&self,language:Option<&str>,cancel:&AtomicBool)->Result<(),EngineError>{
+        self.warm(cancel)?;
+        if self.config.thinking || self.prime_disabled.load(Ordering::Acquire){return Ok(());}
+        let mut server=self.lock(cancel)?;
+        let live=server.as_mut().ok_or(EngineError::Protocol("Local llama-server not ready."))?;
+        if !live.accelerated || live.inference_primed{return Ok(());}
+        live.inference_primed=true; // at most one attempt per resident process
+        let (endpoint,api_key,client)=(live.endpoint.clone(),live.api_key.clone(),self.client.clone());
+        let request=if self.audio_projector.is_some(){
+            let wav=synthetic_prime_wave();
+            let boundary="soulbot-local-synthetic-prime";
+            let mut body=Vec::with_capacity(wav.len()+512);
+            let language=language.filter(|lang|(2..=3).contains(&lang.len())&&lang.bytes().all(|b|b.is_ascii_lowercase()));
+            for (name,value) in [("model",Some(self.config.model_id.as_str())),("response_format",Some("json")),("language",language),("max_tokens",Some("8"))]{
+                if let Some(value)=value{
+                    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+                }
+            }
+            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"synthetic.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+            body.extend_from_slice(&wav);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            client.post(format!("{endpoint}/v1/audio/transcriptions"))
+                .header("Content-Type",format!("multipart/form-data; boundary={boundary}")).body(body)
+        }else{
+            client.post(format!("{endpoint}/v1/chat/completions")).json(&json!({
+                "model":self.config.model_id,"messages":[{"role":"user","content":format!("Local engine warm-up only. {} Reply with the single word OK.", "The quick brown fox jumps over the lazy dog. ".repeat(20))}],
+                "stream":false,"cache_prompt":false,"max_tokens":3,
+                "chat_template_kwargs":{"enable_thinking":false}
+            }))
+        }.bearer_auth(api_key).timeout(LLAMA_PRIME_TIMEOUT);
+        let (send,recv)=mpsc::sync_channel(1);
+        // Keep the receiver cancellation-responsive even if the local driver
+        // is slow. A failed/unsupported response is not a failed model.
+        if thread::Builder::new().name("soulbot-local-prime".into()).spawn(move||{
+            let completed=request.send().ok().is_some_and(|response|{
+                if !response.status().is_success(){return true;}
+                bounded_json(response).is_ok()
+            });
+            let _=send.send(completed);
+        }).is_err(){return Ok(());}
+        let start=Instant::now();
+        loop{
+            if let Err(error)=check_cancel(cancel){server.take();return Err(error);}
+            if start.elapsed()>=LLAMA_PRIME_TIMEOUT{break;}
+            match recv.recv_timeout(POLL_INTERVAL){
+                Ok(true)=>{check_cancel(cancel)?;return Ok(());}
+                Ok(false)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+                Err(mpsc::RecvTimeoutError::Timeout)=>{},
+            }
+        }
+        // An uncertain or timed-out request might still occupy the sole
+        // server slot. Retire that exact child rather than leave a background
+        // generation running. Restore load-only readiness once, never retry
+        // a synthetic inference or promote the model to another tier.
+        server.take();drop(server);
+        self.prime_disabled.store(true,Ordering::Release);
+        check_cancel(cancel)?;
+        self.warm(cancel)
     }
     pub fn transcribe_audio(&self,wav:&[u8],language:Option<&str>,cancel:&AtomicBool)->Result<String,EngineError>{
         check_cancel(cancel)?;
@@ -837,7 +968,10 @@ impl LlamaRuntime {
                     Err(mpsc::RecvTimeoutError::Disconnected)=>break Err(EngineError::Protocol("Local audio worker stopped unexpectedly.")),
                 }
             };
-            if result.is_ok()&&!cancel.load(Ordering::Acquire){return result;}
+            if result.is_ok()&&!cancel.load(Ordering::Acquire){
+                if let Some(live)=server.as_mut(){live.inference_primed=true;}
+                return result;
+            }
             server.take();
             check_cancel(cancel)?;
             if accelerated{self.acceleration_failed.store(true,Ordering::Release);continue;}
@@ -856,12 +990,19 @@ impl LlamaRuntime {
         let spoken=crate::talk::normalize_spoken_text(text);
         let text=spoken.as_str();
         let fmt=crate::validate_wave(reference).map_err(|_|EngineError::InvalidInput("Invalid local voice reference."))?;
-        if self.audio_projector.is_none()||fmt.channels!=1||!matches!(fmt.sample_rate,16000|24000)
-            ||fmt.frames<3*fmt.sample_rate as usize||fmt.frames>30*fmt.sample_rate as usize
-            ||text.is_empty()||text.len()>800||text.chars().any(char::is_control)
-            ||transcript.is_some_and(|t|t.len()>1500||t.chars().any(char::is_control))
-            ||language.is_some_and(|l|!matches!(l,"it"|"en"|"de"|"fr"|"es"|"pt"|"ru"|"ja"|"ko"|"zh")){
-            return Err(EngineError::InvalidInput("Invalid local cloned voice request."));
+        if self.audio_projector.is_none(){return Err(EngineError::Configuration("Local cloned voice codec is not configured."));}
+        if fmt.channels!=1||!matches!(fmt.sample_rate,16000|24000)
+            ||fmt.frames<3*fmt.sample_rate as usize||fmt.frames>30*fmt.sample_rate as usize{
+            return Err(EngineError::InvalidInput("Cloned voice reference must contain 3–30 seconds of mono PCM16 at 16 or 24 kHz."));
+        }
+        if text.is_empty()||text.len()>800||text.chars().any(char::is_control){
+            return Err(EngineError::InvalidInput("Cloned voice text is empty, unsupported or exceeds its size limit."));
+        }
+        if transcript.is_some_and(|t|t.len()>1500||t.chars().any(char::is_control)){
+            return Err(EngineError::InvalidInput("Cloned voice reference transcript is invalid."));
+        }
+        if language.is_some_and(|l|!matches!(l,"it"|"en"|"de"|"fr"|"es"|"pt"|"ru"|"ja"|"ko"|"zh")){
+            return Err(EngineError::InvalidInput("The selected language is not supported by this cloned voice."));
         }
         let mut body=json!({"model":self.config.model_id,"input":text,"speaker_ref_b64":STANDARD.encode(reference),
             "response_format":"pcm","stream_format":"audio","seed":42,"n_predict":(text.chars().count()*6).clamp(192,1024)});
@@ -912,13 +1053,23 @@ impl LlamaRuntime {
             }).map_err(|e|io_at("Could not start local TTS worker",e))?;
             let started=Instant::now();
             let mut played=false;
+            let mut loop_guard=ClonedPcmGuard::new(text);
             let result=(||->Result<(),EngineError>{
                 loop{
                     check_cancel(cancel)?;
                     if started.elapsed()>=LLAMA_REPLY_TIMEOUT{return Err(EngineError::TimedOut("local TTS inference"));}
                     match recv.recv_timeout(POLL_INTERVAL){
-                        Ok(Ok(Some(wav)))=>{check_cancel(cancel)?;played=true;emit(&wav)?;},
-                        Ok(Ok(None))=>return if played{Ok(())}else{Err(EngineError::Protocol("Local voice produced no playable audio."))},
+                        Ok(Ok(Some(wav)))=>{
+                            for block in loop_guard.push(&wav[44..]).map_err(EngineError::VoiceOutput)?{
+                                check_cancel(cancel)?;played=true;emit(&block)?;
+                            }
+                        },
+                        Ok(Ok(None))=>{
+                            if let Some(tail)=loop_guard.finish().map_err(EngineError::VoiceOutput)?{
+                                check_cancel(cancel)?;played=true;emit(&tail)?;
+                            }
+                            return if played{Ok(())}else{Err(EngineError::Protocol("Local voice produced no playable audio."))};
+                        },
                         Ok(Err(err))=>return Err(err),
                         Err(mpsc::RecvTimeoutError::Timeout)=>{},
                         Err(mpsc::RecvTimeoutError::Disconnected)=>return Err(EngineError::Protocol("Local voice worker stopped unexpectedly.")),
@@ -929,7 +1080,7 @@ impl LlamaRuntime {
             state.take();drop(recv);
             check_cancel(cancel)?;
             // Never speak duplicate text after an audible packet escaped.
-            if played||!accelerated{return result;}
+            if played||!accelerated||matches!(&result,Err(EngineError::VoiceOutput(_))){return result;}
             self.acceleration_failed.store(true,Ordering::Release);
         }
         Err(EngineError::Protocol("Local voice acceleration and CPU fallback failed."))
@@ -987,6 +1138,7 @@ impl LlamaRuntime {
             match recv.recv_timeout(POLL_INTERVAL){
                 Ok(result)=>{
                     if let Err(e)=check_cancel(cancel){server.take();return Err(e);}
+                    if result.is_ok(){if let Some(live)=server.as_mut(){live.inference_primed=true;}}
                     return result;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout)=>{},
@@ -1064,10 +1216,31 @@ impl LlamaRuntime {
                 }
             }
         })();
-        if result.is_err(){ server.take(); }
+        if result.is_err(){ server.take(); }else if let Some(live)=server.as_mut(){live.inference_primed=true;}
         result
     }
 
+}
+
+/// Deterministic non-speech waveform: 0.96 seconds, 16kHz mono PCM. Never
+/// derived from a microphone, stored recording, model or external asset.
+#[cfg(feature="native-http")]
+fn synthetic_prime_wave()->Vec<u8>{
+    const FRAMES:usize=15_360;
+    let len=(FRAMES*2) as u32;
+    let mut wav=Vec::with_capacity(44+len as usize);
+    wav.extend_from_slice(b"RIFF");wav.extend_from_slice(&(36+len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&16000u32.to_le_bytes());wav.extend_from_slice(&32000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");wav.extend_from_slice(&len.to_le_bytes());
+    for i in 0..FRAMES{
+        let t=i as f32/16000.;let envelope=(t*12.).min(1.).min((0.96-t)*12.);
+        let sample=((std::f32::consts::TAU*230.*t).sin()+0.3*(std::f32::consts::TAU*510.*t).sin())*650.*envelope;
+        wav.extend_from_slice(&(sample as i16).to_le_bytes());
+    }
+    wav
 }
 fn clean_asr_text(raw:&str,requested:Option<&str>)->Result<String,EngineError>{
     // Certain Qwen ASR GGUF chat templates include a language header.
