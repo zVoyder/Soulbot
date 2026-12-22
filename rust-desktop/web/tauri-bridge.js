@@ -76,6 +76,12 @@
       return {...result,wav:Array.isArray(result.wav)?Uint8Array.from(result.wav):undefined};
     },
     voiceStudioRemove({id}){return app.core.invoke('voice_studio_remove',{id});},
+    async prepareAsr({requestId,wav}){
+      if(!captureId)throw new Error('Talk is not active.');
+      const data=wav instanceof Uint8Array?wav:wav instanceof ArrayBuffer?new Uint8Array(wav):null;
+      if(!data||data.byteLength>44+30*16000*2)throw new Error('Invalid speech preparation audio.');
+      return app.core.invoke('asr_prepare',{captureId,requestId,wav:Array.from(data)});
+    },
     async captionPreview({requestId,wav}) {
       if(!captureId) throw new Error('Talk is not active.');
       const data=wav instanceof Uint8Array?wav:wav instanceof ArrayBuffer?new Uint8Array(wav):null;

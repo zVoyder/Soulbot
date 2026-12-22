@@ -14,6 +14,7 @@
     "allow-talk-interrupt",
     "allow-talk-output-finished",
     "allow-talk",
+    "allow-asr-prepare",
     "allow-caption-preview",
     "allow-mic-test-begin",
     "allow-mic-test-end",

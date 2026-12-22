@@ -607,3 +607,18 @@ test('Italian speech recognition language is explicitly passed to the local nati
   await shell.start();await ticks();
   assert.equal(shell.commands.find(([cmd])=>cmd==='capture_begin')[1].speechLanguage,'it');
 });
+
+test('native ASR begins tentatively during a short pause and final utterance WAV is byte-identical',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:name==='asr_prepare'?true:name==='talk'?{transcript:'test',reply:'Okay',wav:[]}:undefined);
+  await shell.start();await ticks();
+  shell.events.get('soulbot:speech-engine')({payload:'Qwen3-ASR Native Q8 · Italian'});
+  const speech=new Float32Array(512).fill(.04),silence=new Float32Array(512);
+  shell.frames(speech,80);shell.frames(silence,21);await ticks();
+  const tentative=shell.commands.find(([cmd])=>cmd==='asr_prepare');
+  assert.ok(tentative);
+  assert.equal(shell.commands.some(([cmd])=>cmd==='talk'),false);
+  shell.frames(silence,75);await ticks();
+  const final=shell.commands.find(([cmd])=>cmd==='talk');
+  assert.ok(final);
+  assert.deepEqual(tentative[1].wav,final[1].wav);
+});

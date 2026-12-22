@@ -187,7 +187,8 @@ async function startMicTest(){
 ui['mic-test-toggle'].addEventListener('click',()=>{if(micTest||micTestPending)stopMicTest();else void startMicTest();});
 resetMicTestDisplay();
 function endSilenceSeconds(segment) {
-  return Math.min(.90, .52 + Math.min(.22, segment.voiced * .055) + Math.min(.16, segment.pauseBudget));
+  if(segment.voiced<.30)return Math.min(.50,.26+segment.voiced*.10+Math.min(.13,segment.pauseBudget));
+  return Math.min(.80,.39+Math.min(.24,segment.voiced*.055)+Math.min(.16,segment.pauseBudget));
 }
 function monotonicNow() { return performance.now(); }
 function feedbackLatency(turn, session) {
@@ -202,6 +203,7 @@ const stages = {
 };
 
 let capture, active, playback, generation = 0, starting = false, outputRevision = 0;
+let speechEngineNative=false;
 
 const stageSummary={
   idle:'Ready when you are.',warming:'Getting ready…',listening:'Listening to you.',recording:'Go ahead, I’m listening.',
@@ -691,6 +693,23 @@ function pumpStream(turn) {
   }
 }
 
+function prepareDuringPause(session,segment){
+  if(!speechEngineNative||!api?.prepareAsr||session!==capture||session.muted||
+      segment.prefetchStarted||session.prefetchPending||segment.voiced<.23||segment.silence<.20)return;
+  // Predict exactly the WAV that submit() will produce if the speaker has
+  // finished. Do not remove frames from the live segment.
+  let stop=segment.parts.length,silence=segment.silence;
+  for(let i=segment.trailingFrames.length-1;i>=0;i--){
+    const duration=segment.trailingFrames[i];
+    if(silence-duration<tailSeconds)break;
+    stop--;silence-=duration;
+  }
+  const wav=wavFromChunks(segment.parts.slice(0,stop),session.context.sampleRate);
+  segment.prefetchStarted=true;session.prefetchPending=true;
+  const requestId=crypto.randomUUID();
+  void api.prepareAsr({requestId,wav}).catch(()=>undefined).finally(()=>{session.prefetchPending=false;});
+}
+
 async function submit(session, segment) {
   if (session !== capture) return;
   const previewCancelled=cancelPreview(session);
@@ -856,6 +875,7 @@ function captureFrame(session, input) {
     segment.silence += dt;
     segment.trailingFrames.push(dt);
   }
+  if(!voiced)prepareDuringPause(session,segment);
   if (segment.length >= maxSeconds || segment.silence >= endSilenceSeconds(segment)) {
     session.segment = undefined;
     void submit(session, segment);
@@ -867,7 +887,7 @@ async function start() {
   const contextType = window.AudioContext || window.webkitAudioContext;
   if (!contextType) { show('error','Audio capture is not available in this browser.'); return; }
   const token = ++generation;
-  starting = true;
+  starting = true;speechEngineNative=false;
   show('warming','Requesting microphone access.');
   let context, stream, session;
   try {
@@ -971,7 +991,7 @@ const unsubChunks=api?.onAudioChunk?.(event=>{
   turn.chunks.set(event.sequence,{wav:event.wav,pcm,streaming});turn.queuedBytes+=event.wav.byteLength;
   pumpStream(turn);
 });
-const unsubSpeechEngine=api?.onSpeechEngine?.(label=>{if((starting||capture)&&typeof label==='string')ui['speech-engine-label'].textContent='Speech recognition: '+label.slice(0,160);});
+const unsubSpeechEngine=api?.onSpeechEngine?.(label=>{if((starting||capture)&&typeof label==='string'){speechEngineNative=label.startsWith('Qwen3-ASR Native');ui['speech-engine-label'].textContent='Speech recognition: '+label.slice(0,160);}});
 const unsubTrayStop = api?.onStopListening?.(() => {stopMicTest();stopAll();});
 window.addEventListener('soulbot:pause-talk', () => {
   if (capture || starting || active || playback) stopAll();

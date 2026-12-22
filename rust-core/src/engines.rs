@@ -696,7 +696,13 @@ impl LlamaRuntime {
         cmd.stdin(Stdio::null()).arg("--model").arg(model).arg("--alias").arg(&self.config.model_id)
             .arg("--ctx-size").arg(self.config.context_size.unwrap_or(4096).to_string())
             .args(["--host","127.0.0.1","--port"]).arg(port.to_string()).arg("--api-key-file")
-            .arg(key_path).arg("--no-webui");
+            .arg(key_path).args(["--no-webui","--parallel","1"]);
+        // One private request stream per model process. Reserve CPU headroom
+        // for full-duplex capture and the independent CPU voice worker.
+        let logical=thread::available_parallelism().map(|n|n.get()).unwrap_or(4);
+        let budget=if accelerated{logical.saturating_sub(2).clamp(1,4)}else{(logical/2).clamp(1,8)};
+        let batch=if accelerated{logical.saturating_sub(2).clamp(1,6)}else{budget};
+        cmd.arg("--threads").arg(budget.to_string()).arg("--threads-batch").arg(batch.to_string());
         // The pinned Vulkan build uses device-aware fitting. CPU remains an
         // independent executable and cannot accidentally use an untrusted backend.
         if let Some(projector)=self.audio_projector.as_ref(){
@@ -856,7 +862,7 @@ impl LlamaRuntime {
         let mut server=self.lock(cancel)?;
         let live=server.as_ref().ok_or(EngineError::Protocol("Local llama-server not ready."))?;
         let messages:Vec<_>=messages.iter().map(|m|json!({"role":m.role,"content":m.content})).collect();
-        let body=json!({"model":self.config.model_id,"messages":messages,"stream":true,
+        let body=json!({"model":self.config.model_id,"messages":messages,"stream":true,"cache_prompt":true,
             "max_tokens":if self.config.thinking{1536}else{256},
             "chat_template_kwargs":{"enable_thinking":self.config.thinking}});
         let (endpoint,api_key,client)=(live.endpoint.clone(),live.api_key.clone(),self.client.clone());

@@ -28,7 +28,7 @@ use soulbot_core::{
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -248,6 +248,7 @@ fn available_memory() -> u64 { 0 }
 struct DesktopVoiceRuntime {
     _activity: Arc<ActivityLease>,
     transcriber: Transcriber,
+    prepared_asr:PreparedSpeech,
     caption_transcriber:Option<WhisperConfig>,
     voice: VoiceSynthesis,
     llama_path: PathBuf,
@@ -279,6 +280,37 @@ fn local_speech_language(value:Option<&str>)->Result<Option<SpeechLanguage>,Stri
 }
 
 enum Transcriber { Whisper(WhisperConfig), Qwen{worker:QwenSpeechWorker,language:Option<&'static str>}, Native{runtime:LlamaRuntime,language:Option<&'static str>} }
+// Tentative final ASR during a short pause. Keep one bounded exact WAV and
+// its transcript in capture-scoped RAM only. Reuse never occurs for different
+// bytes or an unfinished/changed utterance; no speculative LLM or actions.
+#[derive(Default)]
+struct PreparedSpeech{slot:Mutex<Option<PreparedItem>>,ready:Condvar}
+struct PreparedItem{wav:Vec<u8>,result:Option<Result<String,String>>}
+impl PreparedSpeech{
+    fn begin(&self,wav:&[u8])->bool{
+        let Ok(mut slot)=self.slot.lock()else{return false;};
+        if slot.as_ref().is_some_and(|item|item.result.is_none()||item.wav==wav){return false;}
+        *slot=Some(PreparedItem{wav:wav.to_vec(),result:None});
+        true
+    }
+    fn finish(&self,wav:&[u8],result:Result<String,String>){
+        if let Ok(mut slot)=self.slot.lock(){
+            if let Some(item)=slot.as_mut().filter(|item|item.wav==wav){item.result=Some(result);}
+            self.ready.notify_all();
+        }
+    }
+    fn take_exact(&self,wav:&[u8],cancel:&AtomicBool)->Option<Result<String,String>>{
+        let mut slot=self.slot.lock().ok()?;
+        loop{
+            if cancel.load(Ordering::Acquire){return Some(Err("Speech cancelled.".into()));}
+            let item=slot.as_ref()?;
+            if item.wav!=wav{return None;}
+            if item.result.is_some(){return slot.take()?.result;}
+            let (next,_)=self.ready.wait_timeout(slot,std::time::Duration::from_millis(12)).ok()?;
+            slot=next;
+        }
+    }
+}
 enum VoiceSynthesis {
     Piper(PiperConfig),
     Qwen { worker: QwenSpeechWorker, speaker: &'static str },
@@ -357,7 +389,11 @@ impl TalkRuntime for DesktopVoiceRuntime {
         match &self.transcriber {
             Transcriber::Whisper(config)=>config.transcribe(wav,cancel).map_err(|e|e.to_string()),
             Transcriber::Qwen{worker,language}=>worker.transcribe(wav,*language,cancel).map_err(|e|e.to_string()),
-            Transcriber::Native{runtime,language}=>runtime.transcribe_audio(wav,*language,cancel).map_err(|e|e.to_string()),
+            Transcriber::Native{runtime,language}=>{
+                if let Some(Ok(text))=self.prepared_asr.take_exact(wav,cancel){return Ok(text);}
+                if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into());}
+                runtime.transcribe_audio(wav,*language,cancel).map_err(|e|e.to_string())
+            },
         }
     }
 
@@ -581,7 +617,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     }};
     let engine = DesktopVoiceRuntime {
         _activity: activity,
-        transcriber, caption_transcriber, voice,
+        transcriber, prepared_asr:PreparedSpeech::default(), caption_transcriber, voice,
         llama_path: llama_executable, llama_accelerated, legacy_model, candidates, library, router: LlamaRouter::default(),
     };
     let soul = match character {
@@ -788,6 +824,27 @@ fn caption_cancel_preview(window:WebviewWindow,desktop:State<'_,Desktop>,capture
     require_main(&window)?;
     desktop.cancel_caption(Some(capture_id));
     Ok(())
+}
+#[tauri::command]
+async fn asr_prepare(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64,request_id:String,wav:Vec<u8>)->Result<bool,String>{
+    validate_talk_callback(&window,&request_id)?;
+    if capture_id==0||wav.len()>FRAME_LIMIT{return Err("Invalid local ASR preparation.".into());}
+    let format=soulbot_core::validate_wave(&wav).map_err(|_|"Invalid local ASR audio.")?;
+    if format.sample_rate!=16000||format.channels!=1{return Err("Expected mono 16 kHz audio.".into());}
+    let (engine,cancel)={
+        let slot=desktop.runtime_slot();
+        if desktop.active_capture.load(Ordering::SeqCst)!=capture_id{return Err("Talk was stopped.".into());}
+        let live=slot.as_ref().ok_or("Talk was stopped.")?;
+        (Arc::clone(&live.engine),Arc::clone(&live.warm_cancel))
+    };
+    tauri::async_runtime::spawn_blocking(move||{
+        let Transcriber::Native{runtime,language}=&engine.transcriber else{return false;};
+        if !runtime.is_accelerated()||cancel.load(Ordering::Acquire)||!engine.prepared_asr.begin(&wav){return false;}
+        let result=runtime.transcribe_audio(&wav,*language,&cancel).map_err(|e|e.to_string());
+        let success=result.is_ok();
+        engine.prepared_asr.finish(&wav,result);
+        success
+    }).await.map_err(|_|"Local ASR preparation stopped.".to_owned())
 }
 #[tauri::command]
 async fn caption_preview(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64,request_id:String,wav:Vec<u8>)->Result<CaptionPreview,String>{
@@ -1515,7 +1572,7 @@ fn main() {
             capture_cancel_pending,
             capture_end,
             talk_interrupt, talk_output_finished,
-            talk, caption_preview, caption_cancel_preview,
+            talk, asr_prepare, caption_preview, caption_cancel_preview,
             mic_test_begin,mic_test_end,voice_studio_capture_begin,voice_studio_capture_end,voice_studio_snapshot,voice_studio_create,voice_studio_preview,voice_studio_remove,characters, save_character, activate_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
@@ -1642,5 +1699,20 @@ mod speech_language_tests {
         assert_eq!(local_speech_language(Some("auto")).unwrap(),None);
         assert_eq!(local_speech_language(None).unwrap(),None);
         assert!(local_speech_language(Some("it --model other.gguf")).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod prepared_speech_tests{
+    use super::*;
+    #[test]fn prepared_speech_reuses_only_exact_audio(){
+        let prepared=PreparedSpeech::default();let cancel=AtomicBool::new(false);
+        assert!(prepared.begin(b"first"));
+        assert!(!prepared.begin(b"other"));
+        prepared.finish(b"first",Ok("one".into()));
+        assert!(prepared.take_exact(b"other",&cancel).is_none());
+        assert_eq!(prepared.take_exact(b"first",&cancel).unwrap().unwrap(),"one");
+        assert!(prepared.take_exact(b"first",&cancel).is_none());
     }
 }
