@@ -12,7 +12,7 @@ ARCHIVE_SHA="98753041f2e65744b989776f87bccb93f1f574a08afe1890c5427ec94cd6309c"
 PREFIX="pocket-tts-3.3.0-x86_64-pc-windows-msvc/"
 EXPECTED={
     "LICENSE":(1046,"36516aefdc84c5d5a1e7485425913a22dbda69eb1930c5e84d6ae4972b5194b9"),
-    "pocket-tts.exe":(22080000,"813cabfc2f8fc7a4e5310dea6025426b3164610dd9f3c3098a6078e5cc1895a"),
+    "pocket-tts.exe":(22080000,"813cabfc2f8fc7a4e5310deda6025426b3164610dd9f3c3098a6078e5cc1895a"),
 }
 def sha(p):
     with p.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()

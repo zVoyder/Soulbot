@@ -15,7 +15,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 const MODEL: &str = "model.safetensors";
 const TOKENIZER: &str = "tokenizer.json";
 const VOICE: &str = "embeddings/giovanni.safetensors";
-const RUNTIME_SHA: &str = "813cabfc2f8fc7a4e5310dea6025426b3164610dd9f3c3098a6078e5cc1895a";
+const RUNTIME_SHA: &str = "813cabfc2f8fc7a4e5310deda6025426b3164610dd9f3c3098a6078e5cc1895a";
 const CONFIG: &str = include_str!("pocket_italian_local.yaml");
 #[derive(Clone, Debug)]
 pub struct PocketTtsConfig {
