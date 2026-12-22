@@ -90,7 +90,7 @@
       </div>
       <section id="cloud-settings" class="card settings-card" aria-labelledby="cloud-settings-title" hidden>
         <h3 id="cloud-settings-title">AI providers</h3>
-        <p class="detail">Choose where your companion generates text. Voice recognition and synthesis stay local. Cloud Automatic tries enabled providers in priority order, then switches to the local model if unavailable.</p>
+        <p class="detail">Choose where your companion generates text. Voice recognition and synthesis stay local. Cloud Automatic races up to two configured free providers, uses the first complete spoken response and cancels the other. Both requests may count toward quota. If the cloud is too slow, the local model takes over.</p>
         <p class="detail" id="cloud-mode">Mode: Local · Free models only</p>
         <div class="cloud-mode-row">
           <label for="cloud-mode-select">AI mode<select id="cloud-mode-select"><option value="local">Local Only</option><option value="automatic">Cloud Automatic</option></select></label>

@@ -23,10 +23,10 @@ pub fn filter(text:String, language:Option<&str>)->String {
     for c in text.chars().filter(|c|c.is_alphabetic()) {
         if expected(c,language){matching+=1;}else{conflicting+=1;}
     }
-    // A single short word, punctuation or a proper name is not a reliable
-    // language signal. Reject multiple wrong-script characters only when
-    // they dominate and there is no reasonable in-language contribution.
-    if conflicting>=2 && (matching==0 || conflicting>matching*4) { String::new() } else { text }
+    // With an explicit language, a foreign-script-only micro-utterance
+    // is not valid speech in that language, even when it is a single glyph.
+    // Preserve foreign proper names inside otherwise matching speech.
+    if (matching==0 && conflicting>0) || (conflicting>=2 && conflicting>matching*4) { String::new() } else { text }
 }
 #[cfg(test)]
 mod tests{
@@ -36,6 +36,7 @@ mod tests{
             assert_eq!(filter(value.to_owned(),Some("it")),value);
         }
         assert_eq!(filter("谢谢观看".to_owned(),Some("it")),"");
+        assert_eq!(filter("啊".to_owned(),Some("it")),"");
     }
     #[test] fn multilingual_is_not_a_chinese_ban(){
         for (text,language) in [("谢谢观看",Some("zh")),("你好，ciao!",None),("你好",Some("yue")),("こんにちは",Some("ja")),("Привет",Some("ru")),("Olá, você",Some("pt"))]{

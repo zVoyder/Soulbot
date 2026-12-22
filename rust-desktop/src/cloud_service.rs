@@ -1,15 +1,15 @@
 //! Cloud routing is opt-in. Non-secret preferences persist locally; the
 //! credentials are stored by Windows, never serialized or returned to JS.
-use soulbot_core::{ChatMessage,cloud::{CloudRouter,CloudSettings,Provider,ProviderConfig,Failure,stream_completion},voice_reply::{self,ReplyPurpose}};
+use soulbot_core::{ChatMessage,cloud::{CloudRouter,CloudSettings,Provider,ProviderConfig,Failure,RaceLimits,start_stream_completion},voice_reply::{self,ReplyPurpose}};
 use serde::Serialize;
-use std::{path::PathBuf,sync::{Mutex,atomic::{AtomicBool,Ordering}}};
+use std::{path::PathBuf,sync::{Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},time::Instant};
 
 pub(crate) struct CloudService{
-    path:PathBuf,settings:Mutex<CloudSettings>,router:CloudRouter,last_route:Mutex<&'static str>,dialog_busy:AtomicBool,
+    path:PathBuf,settings:Mutex<CloudSettings>,router:CloudRouter,last_route:Mutex<&'static str>,first_text_ms:AtomicU64,dialog_busy:AtomicBool,
 }
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
-pub(crate) struct CloudState {settings:CloudSettings,providers:Vec<ProviderView>,last_route:&'static str}
+pub(crate) struct CloudState {settings:CloudSettings,providers:Vec<ProviderView>,last_route:&'static str,first_text_ms:Option<u64>}
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
 struct ProviderView{provider:Provider,name:&'static str,portal:&'static str,has_key:bool,status:&'static str,free_model:bool,verified_plan:&'static str}
@@ -33,7 +33,7 @@ impl Drop for DialogGuard<'_>{fn drop(&mut self){self.0.store(false,Ordering::Re
 impl CloudService{
     pub(crate) fn new(path:PathBuf)->Self{
         let settings=std::fs::read(&path).ok().filter(|v|v.len()<=16*1024).and_then(|v|serde_json::from_slice::<CloudSettings>(&v).ok()).filter(|s|s.validate().is_ok()).unwrap_or_default();
-        Self{path,settings:Mutex::new(settings),router:CloudRouter::default(),last_route:Mutex::new("Local"),dialog_busy:AtomicBool::new(false)}
+        Self{path,settings:Mutex::new(settings),router:CloudRouter::default(),last_route:Mutex::new("Local"),first_text_ms:AtomicU64::new(u64::MAX),dialog_busy:AtomicBool::new(false)}
     }
     fn current(&self)->Result<CloudSettings,String>{self.settings.lock().map(|s|s.clone()).map_err(|_|"Cloud settings are unavailable.".into())}
     pub(crate) fn snapshot(&self)->Result<CloudState,String>{
@@ -44,7 +44,7 @@ impl CloudService{
                 has_key:key.is_some(),status:self.router.state(p.provider),free_model:p.free_model(),
                 verified_plan:if p.provider==Provider::OpenRouter&&p.free_model(){"Zero-priced model selected; account plan not verified"}else{"Account plan not verified"}}
         }).collect();
-        Ok(CloudState{settings,providers,last_route:self.last_route.lock().map(|value|*value).unwrap_or("Local")})
+        Ok(CloudState{settings,providers,last_route:self.last_route.lock().map(|value|*value).unwrap_or("Local"),first_text_ms:match self.first_text_ms.load(Ordering::Acquire){u64::MAX=>None,n=>Some(n)}})
     }
     fn save(&self,settings:CloudSettings,owner:usize)->Result<(),String>{
         settings.validate()?;
@@ -56,7 +56,7 @@ impl CloudService{
             (p.enabled&&!old.enabled)||(p.enabled&&(p.model!=old.model||p.account_or_endpoint!=old.account_or_endpoint))||
             (p.allow_paid&&!old.allow_paid)||(p.free_account_confirmed&&!old.free_account_confirmed)));
         if (settings.cloud_automatic&&(!before.cloud_automatic||settings.preferred_provider!=before.preferred_provider))||(!settings.free_only&&before.free_only)||expanded{
-            native::approve(owner,"Cloud settings", "Cloud Automatic shares your Talk transcript and relevant memory with the enabled providers. Verify any free tier and disable auto-recharge in those accounts. Potentially paid or custom models may incur charges only when specifically enabled outside Free models only. Save these settings?")?;
+            native::approve(owner,"Cloud settings", "Cloud Automatic may send your Talk transcript and relevant memory to two enabled free providers at once to choose the fastest answer; both requests may count toward free quotas. Verify any free tier and disable auto-recharge in those accounts. Potentially paid or custom models may incur charges only when specifically enabled outside Free models only. Save these settings?")?;
         }
         self.persist(settings)
     }
@@ -147,15 +147,17 @@ impl CloudService{
     /// Discord participants' data and local consolidation remain on-device.
     pub(crate) fn stream(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<Option<String>,String>{
         let settings=self.current()?;
+        self.first_text_ms.store(u64::MAX,Ordering::Release);
         if !settings.cloud_automatic{if let Ok(mut route)=self.last_route.lock(){*route="Local";}return Ok(None);}
         let mut plan=voice_reply::voice_reply_plan(messages,request);
         if !matches!(plan.purpose,ReplyPurpose::Opening|ReplyPurpose::Conversation){return Ok(None);}
         crate::clock_context::add_clock(&mut plan.messages);
-        self.router.route(&settings,cancel,|p|{
+        let started=Instant::now();let mut measured_emit=|part:&str|{let elapsed=started.elapsed().as_millis().min(u128::from(u64::MAX-1)) as u64;let _=self.first_text_ms.compare_exchange(u64::MAX,elapsed,Ordering::AcqRel,Ordering::Acquire);emit(part)};
+        self.router.route_stream(&settings,RaceLimits::default(),cancel,|p,events|{
             let slot=p.key_slot().map_err(|_|Failure::Unavailable)?;
             let Ok(key)=native::read(&slot)else{return Ok(None);};
-            stream_completion(p,&key,&plan.messages,plan.max_tokens,cancel,emit).map(Some)
-        }).map(|result|{
+            start_stream_completion(p,&key,&plan.messages,plan.max_tokens,events).map(Some)
+        },&mut measured_emit).map(|result|{
             if let Ok(mut route)=self.last_route.lock(){*route=result.as_ref().map(|(p,_)|p.name()).unwrap_or("Local fallback");}
             result.map(|(_,text)|text)
         })

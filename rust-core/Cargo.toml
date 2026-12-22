@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"], optional = true }
 tempfile = { version = "3", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 base64 = { version = "0.22", optional = true }
-tokio = { version = "1", features = ["rt", "net", "time"], optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"], optional = true }
 
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 

@@ -258,7 +258,7 @@ async function startMicTest(){
 ui['mic-test-toggle'].addEventListener('click',()=>{if(micTest||micTestPending)stopMicTest();else void startMicTest();});
 resetMicTestDisplay();
 function endSilenceSeconds(segment) {
-  if(segment.overlap)return Math.min(1.35,.76+Math.min(.35,segment.voiced*.06)+Math.min(.24,segment.pauseBudget));
+  if(segment.overlap)return Math.min(1.20,.60+Math.min(.35,segment.voiced*.06)+Math.min(.24,segment.pauseBudget));
   if(segment.voiced<.30)return Math.min(.50,.26+segment.voiced*.10+Math.min(.13,segment.pauseBudget));
   const extra=typeof api!=='undefined'&&typeof api?.probeInterruption==='function' ? .12 : 0;
   return Math.min(.92,.39+extra+Math.min(.24,segment.voiced*.055)+Math.min(.20,segment.pauseBudget));
@@ -311,10 +311,11 @@ window.addEventListener('soulbot:discord-status',event=>{
 });
 api?.onDiscordCaption?.(caption=>{
   const s=discordStatus;
-  if(!workspaceTalk||discordHandoff||!s?.hostingSelected||!s.voiceJoined||s.switchingCompanion||s.companionUnavailable||
+  if(discordHandoff||!s?.hostingSelected||!s.voiceJoined||s.switchingCompanion||s.companionUnavailable||
       s.phase!=='gatewayTaskRunning'||!s.personaRevision||caption?.personaRevision!==s.personaRevision)return;
   const name=typeof caption.speakerName==='string'&&caption.speakerName.trim()?caption.speakerName.trim().slice(0,64):'Speaker '+String(caption.speaker);
-  append('discord',caption.text,'Discord · '+name);
+  if(caption.role==='assistant')append('soulbot',caption.text);
+  else append('discord',caption.text,'Discord · '+name);
 });
 function cancelCompanion(){
   if(prewarmTimer!==null){clearTimeout(prewarmTimer);prewarmTimer=null;}
@@ -957,7 +958,7 @@ function pumpStream(turn) {
 
 function prepareDuringPause(session,segment){
   if(!speechEngineNative||!api?.prepareAsr||session!==capture||session.muted||
-      segment.prefetchStarted||session.prefetchPending||segment.voiced<.23||segment.silence<.20)return;
+      segment.overlap||segment.prefetchStarted||session.prefetchPending||segment.voiced<.23||segment.silence<.20)return;
   // Predict exactly the WAV that submit() will produce if the speaker has
   // finished. Do not remove frames from the live segment.
   let stop=segment.parts.length,silence=segment.silence;
@@ -1095,7 +1096,7 @@ function cancelPreview(session){
   return state.cancelPromise||Promise.resolve();
 }
 function maybePreview(session,segment){
-  if(!captionsVisible||session!==capture||session.muted||typeof api?.captionPreview!=='function'||segment.voiced<2.5)return;
+  if(!captionsVisible||session!==capture||session.muted||typeof api?.captionPreview!=='function'||segment.overlap||active||playback||segment.voiced<2.5)return;
   const state=previewState(session),now=monotonicNow();
   if(state.pending||now-state.lastStarted<3000)return;
   // Keep at most eight seconds of real samples, taking the recent portion

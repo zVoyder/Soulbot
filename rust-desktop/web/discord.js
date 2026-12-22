@@ -22,7 +22,7 @@
   let busy=false,phase='off',available=false,localMessage='',turnState='',actionState='',request=0,published='',captionPersona=null;
   const turnLabels={transcribing:'Recognizing speech',thinking:'Preparing reply',speaking:'Playing voice',
     tooShort:'Voice was too short or quiet for recognition',asrFailed:'Local speech recognition failed',noSpeech:'No speech recognized',
-    notAddressed:'Recognized speech, but no direct request in this room',replyOrVoiceFailed:'Local reply or voice generation failed',playbackFailed:'Discord voice playback failed',summaryQueued:'Preparing conversation summary for Discord chat',summaryPosted:'Conversation summary posted in Discord chat',summaryDenied:'Summary not sent: permission or room changed',summaryUnconfirmed:'Summary delivery could not be confirmed',summaryFailed:'Could not prepare conversation summary'};
+    notAddressed:'Recognized speech, but no direct request in this room',replyOrVoiceFailed:'Local reply or voice generation failed',playbackFailed:'Discord voice playback failed',summaryQueued:'Preparing conversation summary for Discord chat',summaryPosted:'Conversation summary posted in Discord chat',summaryDenied:'Summary not sent: permission or room changed',summaryUnconfirmed:'Summary delivery could not be confirmed',summaryFailed:'Could not prepare conversation summary',messageQueued:'Preparing Discord chat message',messagePosted:'Message posted in Discord chat',messageDenied:'Message not sent: permission or room changed',messageUnconfirmed:'Message delivery could not be confirmed'};
   function render(){
     invite.disabled=!available||busy||phase==='stopping';
     invite.textContent=busy?'Please wait…':'Invite to Server';
@@ -92,11 +92,11 @@
     catch(error){localMessage=String(error?.message||error||'Could not open Discord.').slice(0,320);}
     finally{busy=false;await refresh();render();}
   });
-  api.onDiscordTurnState?.(state=>{if(phase==='gatewayTaskRunning'&&typeof state==='string'&&Object.hasOwn(turnLabels,state)){if(state.startsWith('summary'))actionState=turnLabels[state];else turnState=turnLabels[state];}});
+  api.onDiscordTurnState?.(state=>{if(phase==='gatewayTaskRunning'&&typeof state==='string'&&Object.hasOwn(turnLabels,state)){if(state.startsWith('summary')||state.startsWith('message'))actionState=turnLabels[state];else turnState=turnLabels[state];}});
   api.onDiscordCaption?.(caption=>{
     if(phase!=='gatewayTaskRunning'||!captions||typeof caption?.text!=='string'||(captionPersona&&caption.personaRevision!==captionPersona))return;
     const item=document.createElement('li');
-    item.textContent='Speaker '+String(caption.speaker)+' · Room '+String(caption.channel)+': '+caption.text.slice(0,8000);
+    item.textContent=(caption.role==='assistant'?'Companion':'Speaker '+String(caption.speaker))+' · Room '+String(caption.channel)+': '+caption.text.slice(0,8000);
     captions.append(item);
     while(captions.childElementCount>20)captions.firstElementChild.remove();
   });

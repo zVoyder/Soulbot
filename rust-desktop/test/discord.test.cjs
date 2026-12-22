@@ -129,7 +129,8 @@ test('Talk uses joined voice, not gateway readiness; transfer drops prior captio
   caption({personaRevision:'1',speaker:'101',text:'not in voice'});assert.equal(output.length,0);
   status({...a,voiceJoined:true});assert.equal(stages.at(-1),'Online on Discord');
   caption({personaRevision:'1',speaker:'101',text:'Ciao'});assert.deepEqual(output.pop(),['discord','Ciao','Discord · Speaker 101']);
-  ctx.workspaceTalk=false;caption({personaRevision:'1',speaker:'101',text:'not on Talk'});assert.equal(output.length,0);
+  ctx.workspaceTalk=false;caption({personaRevision:'1',speaker:'101',text:'while away from Talk'});assert.deepEqual(output.pop(),['discord','while away from Talk','Discord · Speaker 101']);
+  caption({personaRevision:'1',speaker:'companion',role:'assistant',text:'Ciao, come va?'});assert.deepEqual(output.pop(),['soulbot','Ciao, come va?']);
   ctx.workspaceTalk=true;assert.equal(stages.at(-1),'Online on Discord');
   status({...a,voiceJoined:true,switchingCompanion:true,personaRevision:'2'});
   assert.equal(stages.at(-1),'Switching Companion…');
@@ -140,7 +141,7 @@ test('Talk uses joined voice, not gateway readiness; transfer drops prior captio
   status({...a,voiceJoined:false,personaRevision:'2'});assert.match(stages.at(-1),/use \/join/);assert.ok(clears>=4);
   assert.match(renderer,/ui\.talk\.hidden=!!discord;/);
   assert.match(renderer,/ui\['mute-mic'\]\.hidden=!!discord;/);
-  assert.match(renderer,/async function start\(\) \{\r?\n  if \(discordPresentation\(\)/);
+  assert.match(renderer,/async function start\(\) \{\n  if \(discordPresentation\(\)/);
 });
 test('native transfer is restricted to actual active selection, not profile edits or tab navigation',()=>{
   const main=fs.readFileSync(path.join(__dirname,'..','src','main.rs'),'utf8');

@@ -561,13 +561,15 @@ impl NativeVoice{
 
 impl TalkRuntime for DesktopVoiceRuntime {
     fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, String> {
+        if let Some(Ok(text))=self.prepared_asr.take_exact(wav,cancel){
+            return Ok(speech_guard::filter(text,self.speech_language.map(|l|l.native)));
+        }
+        if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into());}
         let text=match &self.transcriber {
             Transcriber::Whisper(config)=>config.transcribe(wav,cancel).map_err(|e|e.to_string()),
             Transcriber::Qwen{worker,language}=>worker.transcribe(wav,*language,cancel).map_err(|e|e.to_string()),
             Transcriber::Native{runtime,language}=>{
-                if let Some(Ok(text))=self.prepared_asr.take_exact(wav,cancel){Ok(text)}
-                else if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into());}
-                else {runtime.transcribe_audio(wav,*language,cancel).map_err(|e|e.to_string())}
+                runtime.transcribe_audio(wav,*language,cancel).map_err(|e|e.to_string())
             },
         }?;
         Ok(speech_guard::filter(text,self.speech_language.map(|l|l.native)))
@@ -713,6 +715,8 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     let voice_id=character.as_ref().and_then(|p|p.voice_id.as_deref());
     let prefer_reference_detail=character.as_ref().is_some_and(|p|p.prefer_reference_detail);
     let preferred_language=local_speech_language(character.as_ref().and_then(|p|p.language.as_deref()))?.or(speech_language);
+    // Enforce the same explicitly selected language for every ASR route, preview and voice.
+    let speech_language=preferred_language;
     let voice_language=qwen_voice_language(preferred_language);
     let (native_language,tts_language,recommended)=voice_language.unwrap_or(("auto","Auto","Serena"));
     let development_whisper=development_file("SOULBOT_WHISPER_MODEL")?;
@@ -2100,7 +2104,7 @@ struct DiscordEvents(AppHandle);
 #[cfg(all(feature="discord",windows))]
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
-struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,speaker_name:Option<String>,text:&'a str,persona_revision:String}
+struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,speaker_name:Option<String>,role:&'static str,text:&'a str,persona_revision:String}
 #[cfg(all(feature="discord",windows))]
 impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
     fn stage(&self,_speaker:u64,stage:soulbot_core::TalkStage){
@@ -2116,7 +2120,12 @@ impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
         if frame.consent_now()==soulbot_core::discord::VoiceConsent::None{return;}
         // This live-caption callback does not archive text or retain raw audio.
         let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
-            guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),speaker_name:frame.speaker_display_name(),text,persona_revision:revision.to_string(),
+            guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),speaker_name:frame.speaker_display_name(),role:"user",text,persona_revision:revision.to_string(),
+        });
+    }
+    fn hosted_assistant_caption(&self,channel:soulbot_core::discord::Channel,text:&str,revision:u64){
+        let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
+            guild:channel.guild.to_string(),channel:channel.channel.to_string(),speaker:"companion".into(),speaker_name:None,role:"assistant",text,persona_revision:revision.to_string(),
         });
     }
 }

@@ -34,7 +34,7 @@
     for(const [value,label] of [['local','Local Only'],['automatic','Cloud Automatic']]){const e=elem('option',label);e.value=value;modeSelect.append(e);}
     for(const config of data.settings.providers){const id=String(config.provider).toLowerCase(),view=data.providers.find(v=>v.provider===config.provider);if(config.enabled&&view?.hasKey){const e=elem('option',providers.get(id));e.value='select/'+id;modeSelect.append(e);}}
     modeSelect.value=selected;budget.checked=Boolean(data.settings.freeOnly);
-    lastRoute.textContent='Last used: '+(data.lastRoute||'Local');
+    lastRoute.textContent='Last used: '+(data.lastRoute||'Local')+(Number.isFinite(data.firstTextMs)?' · First text: '+data.firstTextMs+' ms':'');
     list.replaceChildren();
     for(const config of data.settings.providers){
       const id=String(config.provider).toLowerCase();if(!providers.has(id))continue;

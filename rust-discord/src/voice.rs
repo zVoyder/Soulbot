@@ -2,7 +2,7 @@
 //! Discord voice signaling, packet handling, codecs and encryption.
 
 use crate::social::{GreetingTicket,QuietGroup,SocialState};
-use crate::voice_actions::{SummaryRequest,bounded_summary};
+use crate::voice_actions::{SummaryRequest,bounded_summary,PostRequest,PostDestination};
 use crate::voice_consent::{self, Key as ConsentKey};
 use crate::memory::{ContactIdentity,ContactMarker,MemoryGateway};
 use serenity::all::{
@@ -14,7 +14,7 @@ use serenity::all::{
 use serenity::async_trait;
 use songbird::driver::DecodeMode;
 use songbird::{CoreEvent, Event, EventContext, EventHandler, Songbird};
-use soulbot_core::discord::{Channel, DiscordPolicy, Snowflake, VoiceConsent, VoiceRoute};
+use soulbot_core::discord::{Channel, Destination, DiscordPolicy, Snowflake, VoiceConsent, VoiceRoute};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64, Ordering}};
@@ -410,29 +410,47 @@ impl VoiceEndpoint {
     pub(crate) async fn post_voice_summary(&self,frame:&VoiceFrame,
         cancelled:&AtomicBool,_request:SummaryRequest,text:&str)->SummaryPost
     {
+        self.send_voice_post(frame,cancelled,&PostDestination::Current,text).await
+    }
+
+    /// Literal dictated messages need a parsed explicit request. Another
+    /// channel is accepted only with owner authentication and exact unique
+    /// destination in the current guild, reusing the existing transport policy.
+    pub(crate) async fn post_voice_message(&self,frame:&VoiceFrame,
+        cancelled:&AtomicBool,request:&PostRequest)->SummaryPost
+    {
+        self.send_voice_post(frame,cancelled,request.destination(),request.text()).await
+    }
+
+    async fn send_voice_post(&self,frame:&VoiceFrame,cancelled:&AtomicBool,
+        destination:&PostDestination,text:&str)->SummaryPost
+    {
         let Some(text)=bounded_summary(text)else{return SummaryPost::Denied;};
         let route=frame.route();
         if !Arc::ptr_eq(&frame.sessions,&self.sessions)||cancelled.load(Ordering::Acquire){
             return SummaryPost::Denied;
         }
-        // Serialize with the native voice connection controller, never hold
-        // the synchronous session mutex across the external HTTP request.
         let ctrl=self.ctrl.lock().await;
         if ctrl.connected!=Some(route)||cancelled.load(Ordering::Acquire){return SummaryPost::Denied;}
-        let http={
-            let Ok(session)=self.sessions.lock()else{return SummaryPost::Denied;};
-            if !session.summary_authorized(frame){return SummaryPost::Denied;}
-            let Some((cache,bot))=session.room_cache.as_ref()else{return SummaryPost::Denied;};
-            if !can_post_summary(cache,route.channel,*bot,frame.speaker){return SummaryPost::Denied;}
-            let Some(http)=session.room_http.as_ref()else{return SummaryPost::Denied;};
-            Arc::clone(http)
+        let authorize=|session:&Session|{
+            if !session.summary_authorized(frame){return None;}
+            let (cache,bot)=session.room_cache.as_ref()?;
+            if !can_post_summary(cache,route.channel,*bot,frame.speaker){return None;}
+            let target=match destination{
+                PostDestination::Current=>route.channel,
+                PostDestination::Named(name)=>resolve_named_destination(cache,&session.policy,route.channel,*bot,frame.speaker,name,&text)?,
+            };
+            let http=Arc::clone(session.room_http.as_ref()?);
+            Some((target,http))
         };
-        // Recheck local authorization immediately before dispatch.
-        if cancelled.load(Ordering::Acquire)||!self.sessions.lock().is_ok_and(|session|session.summary_authorized(frame)){
+        let Some((target,http))=self.sessions.lock().ok().and_then(|session|authorize(&session))else{return SummaryPost::Denied;};
+        // Recheck local authorization, exact destination and live permissions
+        // immediately before dispatch. Do not retry an uncertain HTTP post.
+        if cancelled.load(Ordering::Acquire)||!self.sessions.lock().is_ok_and(|session|authorize(&session).is_some_and(|(current,_)|current==target)){
             return SummaryPost::Denied;
         }
         let message=CreateMessage::new().content(text).allowed_mentions(crate::gateway::allowed_mentions());
-        match tokio::time::timeout(Duration::from_secs(8),ChannelId::new(route.channel.channel).send_message(&http,message)).await {
+        match tokio::time::timeout(Duration::from_secs(8),ChannelId::new(target.channel).send_message(&http,message)).await {
             Ok(Ok(_))=>SummaryPost::Posted,
             _=>SummaryPost::Unconfirmed,
         }
@@ -579,6 +597,25 @@ fn can_post_summary(cache:&Cache,route:Channel,bot:Snowflake,requester:Snowflake
         guild.members.get(&id).or_else(||guild.voice_states.get(&id).and_then(|state|state.member.as_ref())).is_some_and(|member|
             (account==bot||!member.user.bot)&&guild.user_permissions_in(channel,member).contains(needed))
     })
+}
+
+fn resolve_named_destination(cache:&Cache,policy:&DiscordPolicy,source:Channel,bot:Snowflake,requester:Snowflake,name:&str,text:&str)->Option<Channel>{
+    let guild=cache.guild(GuildId::new(source.guild))?;
+    let member=|account:Snowflake|{
+        let id=UserId::new(account);
+        guild.members.get(&id).or_else(||guild.voice_states.get(&id).and_then(|state|state.member.as_ref()))
+    };
+    let owner=member(requester)?;
+    if owner.user.bot{return None;}
+    let bot_member=member(bot)?;
+    let needed=Permissions::VIEW_CHANNEL|Permissions::SEND_MESSAGES;
+    let available=guild.channels.values().filter(|channel|channel.kind==ChannelType::Text).map(|channel|Destination{
+        channel:Channel{guild:source.guild,channel:channel.id.get()},
+        name:&channel.name,
+        owner_can_view_and_send:guild.user_permissions_in(channel,owner).contains(needed),
+        bot_can_view_and_send:guild.user_permissions_in(channel,bot_member).contains(needed),
+    }).collect::<Vec<_>>();
+    policy.owner_send(source,requester,name,text,&available).ok().map(|action|action.destination)
 }
 
 fn consenting_room_members(cache: &Cache, route: Channel, bot: Snowflake) -> Vec<Snowflake> {

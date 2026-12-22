@@ -837,3 +837,23 @@ test('semantic overlap keeps playback alive until a meaningful utterance is conf
   assert.equal(first.paused,true);
   assert.equal(shell.commands.filter(([name])=>name==='talk').length,2);
 });
+
+test('overlapping speech never starts redundant preview or speculative pause ASR',async()=>{
+  const shell=preview(async(name,body)=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return {transcript:'First words',reply:'A reply',wav:[82,73,70,70]};
+    if(name==='asr_prepare'&&body?.verifyInterruption)return false;
+  },null,false,null,null,false,false,false,true);
+  await shell.start();await ticks();
+  const voice=voicedSamples(512,.08),silence=new Float32Array(512);
+  shell.frames(voice,40);shell.frames(silence,100);await ticks();
+  assert.ok(shell.calls.playing);
+  const baseline=shell.commands.length;
+  vm.runInContext('speechEngineNative=true',shell.sandbox);
+  shell.frames(voice,350);await ticks();
+  shell.frames(silence,140);await ticks();
+  const during=shell.commands.slice(baseline);
+  assert.equal(during.filter(([cmd])=>cmd==='caption_preview').length,0);
+  assert.equal(during.filter(([cmd,body])=>cmd==='asr_prepare'&&!body.verifyInterruption).length,0);
+  assert.equal(during.filter(([cmd,body])=>cmd==='asr_prepare'&&body.verifyInterruption).length,1);
+});

@@ -807,6 +807,7 @@ impl LlamaRuntime {
             body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
             body.extend_from_slice(wav);body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
             let (send,recv)=mpsc::sync_channel(1);
+            let requested_language=language.map(str::to_owned);
             thread::Builder::new().name("soulbot-local-asr".into()).spawn(move||{
                 let result=(||{
                     let response=client.post(format!("{endpoint}/v1/audio/transcriptions")).bearer_auth(api_key)
@@ -815,7 +816,7 @@ impl LlamaRuntime {
                     let value=bounded_json(response)?;
                     let text=value.get("text").and_then(Value::as_str)
                         .ok_or(EngineError::Protocol("Local audio server returned no transcript field."))?;
-                    clean_asr_text(text)
+                    clean_asr_text(text,requested_language.as_deref())
                 })();
                 let _=send.send(result);
             }).map_err(|e|io_at("Could not run local ASR worker",e))?;
@@ -1061,7 +1062,7 @@ impl LlamaRuntime {
     }
 
 }
-fn clean_asr_text(raw:&str)->Result<String,EngineError>{
+fn clean_asr_text(raw:&str,requested:Option<&str>)->Result<String,EngineError>{
     // Certain Qwen ASR GGUF chat templates include a language header.
     // Strip only a recognized leading metadata marker; never emit markup as
     // spoken words. A genuinely empty transcript remains empty.
@@ -1069,6 +1070,13 @@ fn clean_asr_text(raw:&str)->Result<String,EngineError>{
     let text=if let Some((header,value))=text.split_once("<asr_text>"){
         if !header.trim().is_empty()&&!header.trim().starts_with("language "){
             return Err(EngineError::Protocol("Unexpected local ASR metadata."));
+        }
+        // The ASR model may still emit detected-language metadata even when
+        // a language is forced. Do not treat an explicit contradictory tag
+        // (e.g. Spanish or Chinese in Italian mode) as a valid utterance.
+        if let (Some(wanted),Some(detected))=(requested,header.trim().strip_prefix("language ")){
+            let language_codes=[("italian","it"),("english","en"),("german","de"),("french","fr"),("spanish","es"),("portuguese","pt"),("russian","ru"),("japanese","ja"),("chinese","zh"),("korean","ko"),("arabic","ar"),("hindi","hi"),("dutch","nl"),("polish","pl"),("turkish","tr"),("swedish","sv"),("romanian","ro"),("czech","cs"),("greek","el"),("cantonese","yue"),("indonesian","id"),("thai","th"),("vietnamese","vi"),("malay","ms"),("danish","da"),("finnish","fi"),("filipino","fil"),("persian","fa"),("hungarian","hu"),("macedonian","mk")];
+            if language_codes.iter().find(|(name,code)|detected.trim().eq_ignore_ascii_case(name)||detected.trim().eq_ignore_ascii_case(code)).is_some_and(|(_,code)|*code!=wanted){return Ok(String::new());}
         }
         value.trim()
     }else{text};
@@ -1079,10 +1087,13 @@ fn clean_asr_text(raw:&str)->Result<String,EngineError>{
 mod local_asr_tests{
     use super::*;
     #[test]fn qwen_metadata_is_not_transcribed(){
-        assert_eq!(clean_asr_text("language Italian<asr_text>Ciao, come stai?").unwrap(),"Ciao, come stai?");
-        assert_eq!(clean_asr_text("Ciao").unwrap(),"Ciao");
-        assert_eq!(clean_asr_text("").unwrap(),"");
-        assert!(clean_asr_text("unexpected<asr_text>Ciao").is_err());
+        assert_eq!(clean_asr_text("language Italian<asr_text>Ciao, come stai?",Some("it")).unwrap(),"Ciao, come stai?");
+        assert_eq!(clean_asr_text("Ciao",Some("it")).unwrap(),"Ciao");
+        assert_eq!(clean_asr_text("",None).unwrap(),"");
+        assert!(clean_asr_text("unexpected<asr_text>Ciao",None).is_err());
+        assert_eq!(clean_asr_text("language Spanish<asr_text>Hola",Some("it")).unwrap(),"");
+        assert_eq!(clean_asr_text("language Chinese<asr_text>啊",Some("it")).unwrap(),"");
+        assert_eq!(clean_asr_text("language Spanish<asr_text>Hola",None).unwrap(),"Hola");
     }
 }
 
