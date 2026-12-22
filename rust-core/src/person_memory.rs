@@ -103,6 +103,8 @@ pub struct Fact { pub kind: FactKind, pub label:String, pub summary:String, pub 
     /// 0..=100 is provenance/grounding confidence, not proof of factual truth.
     pub confidence:u8,
     pub archived:bool,
+    pub observed_at_ms:i64,
+    pub last_used_ms:i64,
 }
 
 /// Construct only from a dedicated human review control; never raw transcripts
@@ -434,13 +436,13 @@ impl PersonMemory {
         }
         let mut stmt=tx.prepare("SELECT f.kind,f.label,f.summary,f.source,f.evidence,f.confidence,
             EXISTS(SELECT 1 FROM person_memory_import_origins o WHERE o.character=f.character AND o.principal=f.principal AND o.scope=f.scope AND o.kind=f.kind AND o.label=f.label)
-            ,t.archived FROM person_memory_facts f JOIN person_memory_fact_tiers t USING(character,principal,scope,kind,label) WHERE f.character=?1 AND f.principal=?2 AND f.scope=?3 AND (?4=1 OR t.archived=0) ORDER BY t.archived,t.last_used DESC,f.kind,f.label")?;
+            ,t.archived,t.updated_at,t.last_used FROM person_memory_facts f JOIN person_memory_fact_tiers t USING(character,principal,scope,kind,label) WHERE f.character=?1 AND f.principal=?2 AND f.scope=?3 AND (?4=1 OR t.archived=0) ORDER BY t.archived,t.last_used DESC,f.kind,f.label")?;
         let mut facts=Vec::new();
-        for row in stmt.query_map(params![k.character,k.principal,k.scope,include_archive],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,u8>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?)))? {
-            let (kind,label,summary,source,evidence,confidence,imported,archived)=row?;
+        for row in stmt.query_map(params![k.character,k.principal,k.scope,include_archive],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,u8>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?,r.get::<_,i64>(8)?,r.get::<_,i64>(9)?)))? {
+            let (kind,label,summary,source,evidence,confidence,imported,archived,observed_at_ms,last_used_ms)=row?;
             facts.push(Fact{kind:FactKind::parse(&kind)?,label,summary,
                 source:if imported{FactSource::OwnerImportedReview}else{FactSource::parse(&source)?},
-                evidence:if imported{EvidenceKind::ImportedRecord}else{EvidenceKind::parse(&evidence)?},confidence,archived});
+                evidence:if imported{EvidenceKind::ImportedRecord}else{EvidenceKind::parse(&evidence)?},confidence,archived,observed_at_ms,last_used_ms});
         }
         drop(stmt);
         if let Some(request)=request{facts=tiers::select(facts,request);tiers::promote(&tx,&k,&facts,now)?;}

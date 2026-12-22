@@ -92,6 +92,12 @@
       if(!data||data.byteLength>44+30*16000*2)throw new Error('Invalid speech preparation audio.');
       return app.core.invoke('asr_prepare',{captureId,requestId,wav:Array.from(data)});
     },
+    async probeInterruption({requestId,wav}){
+      if(!captureId)throw new Error('Talk is not active.');
+      const data=wav instanceof Uint8Array?wav:wav instanceof ArrayBuffer?new Uint8Array(wav):null;
+      if(!data||data.byteLength>44+30*16000*2)throw new Error('Invalid overlapping speech audio.');
+      return app.core.invoke('asr_prepare',{captureId,requestId,wav:Array.from(data),verifyInterruption:true});
+    },
     async captionPreview({requestId,wav}) {
       if(!captureId) throw new Error('Talk is not active.');
       const data=wav instanceof Uint8Array?wav:wav instanceof ArrayBuffer?new Uint8Array(wav):null;

@@ -19,3 +19,6 @@ mod social;
 
 #[cfg(feature = "voice")]
 mod voice_consent;
+
+#[cfg(feature = "voice")]
+pub(crate) mod voice_actions;

@@ -47,8 +47,8 @@ pub(super) fn clear_archive(db:&Connection,k:&Key)->Result<usize,MemoryError>{
     Ok(db.execute("DELETE FROM local_conversation_archive WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?)
 }
 fn primary(db:&Connection,k:&Key)->Result<Vec<ConversationMemory>,MemoryError>{
-    let mut q=db.prepare("SELECT session,summary,covered,updated_at,semantic FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3 ORDER BY updated_at,session")?;
-    let rows=q.query_map(params![k.persona,k.principal,k.bucket],|r|{let at=r.get(3)?;Ok(ConversationMemory{session:r.get(0)?,summary:r.get(1)?,covered:r.get(2)?,updated_at:at,semantic:r.get(4)?,archive_level:0,sessions:1,first_at:at,last_at:at})})?;
+    let mut q=db.prepare("SELECT session,summary,covered,updated_at,semantic,first_at FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3 ORDER BY updated_at,session")?;
+    let rows=q.query_map(params![k.persona,k.principal,k.bucket],|r|{let at=r.get(3)?;Ok(ConversationMemory{session:r.get(0)?,summary:r.get(1)?,covered:r.get(2)?,updated_at:at,semantic:r.get(4)?,archive_level:0,sessions:1,first_at:{let first:i64=r.get(5)?;if first>0{first.min(at)}else{at}},last_at:at})})?;
     Ok(rows.collect::<Result<Vec<_>,_>>()?)
 }
 fn archive(db:&Connection,k:&Key)->Result<Vec<ConversationMemory>,MemoryError>{

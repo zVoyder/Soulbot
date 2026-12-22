@@ -10,6 +10,7 @@ gateway = ["dep:serenity", "dep:tokio"]
 voice = ["gateway", "dep:songbird", "dep:symphonia", "serenity/cache"]
 
 [dependencies]
+chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
 soulbot-core = { path = "../rust-core" }
 serenity = { version = "=0.12.5", default-features = false, features = ["builder", "client", "gateway", "http", "model", "rustls_backend"], optional = true }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }

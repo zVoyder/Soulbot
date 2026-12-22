@@ -258,8 +258,10 @@ async function startMicTest(){
 ui['mic-test-toggle'].addEventListener('click',()=>{if(micTest||micTestPending)stopMicTest();else void startMicTest();});
 resetMicTestDisplay();
 function endSilenceSeconds(segment) {
+  if(segment.overlap)return Math.min(1.35,.76+Math.min(.35,segment.voiced*.06)+Math.min(.24,segment.pauseBudget));
   if(segment.voiced<.30)return Math.min(.50,.26+segment.voiced*.10+Math.min(.13,segment.pauseBudget));
-  return Math.min(.80,.39+Math.min(.24,segment.voiced*.055)+Math.min(.16,segment.pauseBudget));
+  const extra=typeof api!=='undefined'&&typeof api?.probeInterruption==='function' ? .12 : 0;
+  return Math.min(.92,.39+extra+Math.min(.24,segment.voiced*.055)+Math.min(.20,segment.pauseBudget));
 }
 function monotonicNow() { return performance.now(); }
 function feedbackLatency(turn, session) {
@@ -391,6 +393,7 @@ function toggleMute() {
   session.muted=!session.muted;
   if(session.muted){ui['mic-input-level'].value=0;void cancelPreview(session);}
   for(const track of session.stream.getAudioTracks())track.enabled=!session.muted;
+  if(capture){capture.overlapProbe=null;capture.unfinishedOverlap=null;}
   // Do not keep recording frames that preceded a mute; do not interrupt
   // a reply that is already processing or playing.
   session.segment=undefined;session.preroll=[];session.prerollTime=0;resetVoiceHistory(session);
@@ -1003,7 +1006,7 @@ async function openingGreeting(session){
 async function submit(session, segment) {
   if (session !== capture) return;
   const previewCancelled=cancelPreview(session);
-  if (segment.voiced < minSpeechSeconds) { show('listening','Microphone active. Speak when ready.'); return; }
+  if (segment.voiced < minSpeechSeconds) { if(!active&&!playback)show('listening','Microphone active. Speak when ready.'); return; }
   // Whisper does not need the full endpoint wait as input. Keep a short
   // tail for consonants, and trim only whole trailing silent frames.
   while (segment.trailingFrames.length && segment.silence - segment.trailingFrames.at(-1) >= tailSeconds) {
@@ -1014,6 +1017,22 @@ async function submit(session, segment) {
   }
   const wav = wavFromChunks(segment.parts, session.context.sampleRate);
   const id = crypto.randomUUID();
+  if(segment.overlap && typeof api?.probeInterruption==='function'){
+    const candidate={segment,id};session.overlapProbe=candidate;
+    let accepted=false;
+    try{accepted=await api.probeInterruption({requestId:id,wav})===true;}catch{/* Fail closed: no speculative interruption. */}
+    if(session!==capture||session.overlapProbe!==candidate||session.muted)return;
+    session.overlapProbe=null;
+    if(!accepted){
+      // A clause that has not yet made sense may be the first part of the
+      // next utterance. Keep its audio briefly, not as a recorded final turn.
+      session.unfinishedOverlap=segment;
+      if(!active&&!playback&&!session.segment)show('listening','Microphone active. Speak when ready.');
+      return;
+    }
+    // A validated intervention, not an audio peak, is now allowed to interrupt.
+    if(active||playback)stopTurn(false,session);
+  }
   const turn = {id, session, captionShown:false, speechEndedAt: segment.lastVoicedAt, chunks:new Map(), nextSequence:0, playingThrough:0, expectedChunks:null, queuedBytes:0, completedBlocks:0, bufferSince:null, bufferTimer:null, underruns:0, starved:false, packetRate:null, lastPacketAt:null, lastPacketSequence:-1, firstPlaying:false, phase:"transcribing", submittedAt:monotonicNow(), resumeSegment:segment};
   session.lastLatencyMs = undefined;
   session.lastRequestId = id;
@@ -1137,12 +1156,18 @@ function captureFrame(session, input) {
     // completes, this was likely a hesitation rather than a new request.
     // Cancel the provisional turn and re-submit both speech parts together.
     const previous=active;
-    const resume=previous?.phase==='transcribing' && !previous.captionShown && !playback
-      && previous.resumeSegment && session.lastVoicedAt-previous.speechEndedAt<1300
-      && previous.resumeSegment.length+session.prerollTime<maxSeconds-1
-      ? previous.resumeSegment : undefined;
-    stopTurn();
+    const probing=session.overlapProbe?.segment||session.unfinishedOverlap;
+    const canJoin=segment=>segment&&session.lastVoicedAt-segment.lastVoicedAt<1800&&segment.length+session.prerollTime<maxSeconds-1;
+    const resume=canJoin(probing)?probing:
+      (previous?.phase==='transcribing' && !previous.captionShown && !playback && canJoin(previous.resumeSegment)
+      ? previous.resumeSegment : undefined);
+    // New speech supersedes an unfinished probe; its recorded prefix is retained.
+    session.overlapProbe=null;session.unfinishedOverlap=null;
+    const semantic=typeof api!=='undefined'&&typeof api?.probeInterruption==='function';
+    const overlap=semantic&&!!(probing||active||playback)&&!(resume&&resume===previous?.resumeSegment);
+    if(!overlap)stopTurn();
     session.segment = {
+      overlap,
       parts:[...(resume?.parts||[]),...session.preroll.map(frame => frame.part)],
       length:(resume?.length||0)+session.prerollTime, voiced:(resume?.voiced||0)+session.onset,
       silence:0, pauseBudget:(resume?.pauseBudget||0)+(resume?.silence||0), trailingFrames:[], lastVoicedAt:session.lastVoicedAt,
@@ -1151,7 +1176,7 @@ function captureFrame(session, input) {
     // This is the same utterance: transfer verified history instead of losing
     // its next 38ms while the new segment re-primes. End/mute still reset.
     if(session.voiceHistory)session.voiceHistory.inTurn=true;session.onset=0;session.aboveRun=0;
-    show('recording','Recording this utterance.');
+    if(!overlap)show('recording','Recording this utterance.');
     return;
   }
   const segment = session.segment;

@@ -34,6 +34,15 @@ fn words(value:&str)->BTreeSet<String>{
         .map(str::to_lowercase).filter(|w|!matches!(w.as_str(),"the"|"and"|"that"|"what"|"with"|"was"|"you"|"this"|"have"|"sono"|"come"|"che"|"per"|"con"|"una"|"del"|"della"|"quale"|"cosa"|"ricordi"|"quando"|"tutto"))
         .collect()
 }
+/// Only exclude unmistakable standalone small-talk fillers from durable
+/// memory. Short answers such as "yes", "no", "tomorrow" can carry decisions
+/// and must remain. Full live messages are untouched.
+fn durable_content(message:&ChatMessage)->bool{
+    let normalized=message.content.to_lowercase().chars().map(|c|if c.is_alphanumeric(){c}else{' '}).collect::<String>();
+    let text=normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    !text.is_empty()&&!matches!(text.as_str(),"um"|"uh"|"erm"|"eh"|"mmm"|"mhm"|"hmm"|"uh huh"|"ciao"|"ciao ciao"|"ehi"|"hello"|"hi"|"hey"|"bonjour"|"salut"|"hola"|"hallo"|"buongiorno"|"buonasera")
+}
+
 fn evidence(message:&ChatMessage,max:usize)->String {
     let label=if message.role=="user"{"User"}else{"Assistant"};
     format!("{label}: {}",clip(&clean(&message.content),max))
@@ -106,7 +115,8 @@ impl ConversationHistory {
         if !finalize&&(all_chars<=CONTEXT_CHARS||end==covered||(covered>0&&fresh_chars<COMPACT_DELTA_CHARS&&end-covered<8)){return None;}
         let previous=self.rolling.clone();
         let mut fresh=String::new();
-        let new=&self.messages[covered..end];
+        let new=self.messages[covered..end].iter().filter(|message|durable_content(message)).collect::<Vec<_>>();
+        if new.is_empty()&&self.rolling.is_empty(){self.covered=end;return None;}
         // Sample all newly covered exchanges fairly rather than summarizing
         // only the last turn. Full originals remain available in RAM.
         let budget=if previous.is_empty(){1550}else{1000};
@@ -131,7 +141,7 @@ impl ConversationHistory {
         // When closing a short call all finalized messages fit. For long calls,
         // the rolling summary and newest exchanges are the bounded model input.
         let mut excerpts=Vec::new();let mut remaining=raw_budget;
-        for m in self.messages[..end].iter().rev(){if remaining<40{break;}let line=clip(&evidence(m,800),remaining-1);remaining=remaining.saturating_sub(line.chars().count()+1);excerpts.push(line);}
+        for m in self.messages[..end].iter().rev().filter(|message|durable_content(message)){if remaining<40{break;}let line=clip(&evidence(m,800),remaining-1);remaining=remaining.saturating_sub(line.chars().count()+1);excerpts.push(line);}
         excerpts.reverse();semantic.push_str(&excerpts.join("\n"));
         Some(ConversationCheckpoint{covered:end,summary:bounded_bytes(&self.rolling,SUMMARY_BYTES),semantic_input:semantic})
     }
@@ -158,6 +168,17 @@ mod tests{
         let (_,older)=h.context("What was the codename?",false);
         assert!(older.contains("Starforge"));
         assert_eq!(h.messages.len(),1);
+    }
+    #[test]fn memory_trims_only_obvious_fillers_not_decisions_or_live_context(){
+        let mut h=ConversationHistory::default();
+        for word in ["Ciao","Mhm","Eh","Ci vediamo alle 15","Sì"]{h.messages.push(msg("user",word.into()));}
+        let result=h.checkpoint(false,true).unwrap();
+        assert_eq!(h.messages.len(),5);
+        assert!(result.semantic_input.contains("Ci vediamo alle 15"));
+        assert!(result.semantic_input.contains("Sì"));
+        assert!(!result.semantic_input.contains("Mhm"));
+        let mut chatter=ConversationHistory::default();chatter.messages.push(msg("user","Ciao".into()));
+        assert!(chatter.checkpoint(false,true).is_none());
     }
     #[test]fn empty_session_and_short_context_do_not_persist_until_close(){
         let mut h=ConversationHistory::default();assert!(h.checkpoint(false,true).is_none());

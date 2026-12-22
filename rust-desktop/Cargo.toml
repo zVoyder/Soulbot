@@ -1,6 +1,6 @@
 [package]
 name = "soulbot-desktop"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version = "1.92"
 publish = false
@@ -14,6 +14,7 @@ discord = ["dep:soulbot-discord", "dep:tokio", "dep:zeroize", "dep:async-trait",
 release-updater = ["dep:reqwest", "dep:tauri-plugin-updater", "dep:tokio"]
 
 [dependencies]
+chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 soulbot-core = { path = "../rust-core", features = ["native-http", "profiles", "catalogue", "archive"] }
 tauri = { version = "=2.13.1", features = ["tray-icon"] }

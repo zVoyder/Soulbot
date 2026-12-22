@@ -84,7 +84,7 @@ impl std::error::Error for MemoryError {}
 impl From<rusqlite::Error> for MemoryError {fn from(e:rusqlite::Error)->Self{Self::Database(e)}}
 impl From<std::io::Error> for MemoryError {fn from(e:std::io::Error)->Self{Self::Io(e)}}
 #[derive(Clone, Eq, PartialEq)]
-pub struct MemoryNote {pub label:String,pub summary:String}
+pub struct MemoryNote {pub label:String,pub summary:String,pub observed_at:i64}
 
 /// Short, user-reviewed fact from a dedicated Memory action. Do not construct
 /// this from implicit conversation extraction, model tool calls or archive rows.
@@ -112,7 +112,7 @@ pub struct Familiarity { pub enabled:bool,pub known:bool,pub revision:i64 }
 
 /// Owner-local session summary authorization. Never valid for Discord.
 #[derive(Clone)]
-pub struct ConversationTicket {key:Key,revision:i64,session:String}
+pub struct ConversationTicket {key:Key,revision:i64,session:String,started_at:i64}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ConversationMemory {pub session:String,pub summary:String,pub covered:usize,pub updated_at:i64,pub semantic:bool,pub archive_level:u8,pub sessions:usize,pub first_at:i64,pub last_at:i64}
 #[path="conversation_hierarchy.rs"] mod hierarchy;
@@ -152,14 +152,14 @@ impl CharacterMemory {
              ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS notes(
                persona TEXT NOT NULL, principal TEXT NOT NULL, bucket TEXT NOT NULL,
-               label TEXT NOT NULL, summary TEXT NOT NULL,
+               label TEXT NOT NULL, summary TEXT NOT NULL, observed_at INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY(persona,principal,bucket,label),
                FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
              ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS local_conversation_summaries(
                persona TEXT NOT NULL,principal TEXT NOT NULL CHECK(principal='desktop-owner'),bucket TEXT NOT NULL CHECK(bucket='desktop'),
                session TEXT NOT NULL,summary TEXT NOT NULL,covered INTEGER NOT NULL CHECK(covered>0),
-               semantic INTEGER NOT NULL CHECK(semantic IN(0,1)),updated_at INTEGER NOT NULL,
+               semantic INTEGER NOT NULL CHECK(semantic IN(0,1)),updated_at INTEGER NOT NULL, first_at INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY(persona,principal,bucket,session),
                FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
              ) WITHOUT ROWID;
@@ -172,6 +172,17 @@ impl CharacterMemory {
                FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
              ) WITHOUT ROWID;"
         )?;
+        // Add nullable-by-convention observation metadata without inventing
+        // timestamps for existing notes or calls.
+        for (table,column,ddl) in [
+            ("notes","observed_at","ALTER TABLE notes ADD COLUMN observed_at INTEGER NOT NULL DEFAULT 0"),
+            ("local_conversation_summaries","first_at","ALTER TABLE local_conversation_summaries ADD COLUMN first_at INTEGER NOT NULL DEFAULT 0")
+        ]{
+            let present={let mut query=db.prepare(&format!("PRAGMA table_info({table})"))?;
+                let names=query.query_map([],|r|r.get::<_,String>(1))?.collect::<Result<Vec<_>,_>>()?;
+                names.iter().any(|name|name==column)};
+            if !present{db.execute_batch(ddl)?;}
+        }
         db.execute_batch(hierarchy::SCHEMA)?;
         Ok(Self{db})
     }
@@ -293,7 +304,7 @@ impl CharacterMemory {
         let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let ticket=if let Some(revision)=revision(&tx,&key)?{
             hierarchy::set_cursor(&tx,&key,session)?;
-            Some(ConversationTicket{key,revision,session:session.into()})
+            Some(ConversationTicket{key,revision,session:session.into(),started_at:tx.query_row("SELECT unixepoch()",[],|r|r.get(0))?})
         }else{None};tx.commit()?;Ok(ticket)
     }
     pub fn conversation_authorized(&self,ticket:&ConversationTicket)->Result<bool,MemoryError>{
@@ -307,9 +318,9 @@ impl CharacterMemory {
         let k=&ticket.key; let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if revision(&tx,k)?!=Some(ticket.revision){return Ok(false)}
         if !hierarchy::can_write(&tx,k,&ticket.session)?{return Ok(false)}
-        let changed=tx.execute("INSERT INTO local_conversation_summaries(persona,principal,bucket,session,summary,covered,semantic,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch())
+        let changed=tx.execute("INSERT INTO local_conversation_summaries(persona,principal,bucket,session,summary,covered,semantic,updated_at,first_at) VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch(),?8)
             ON CONFLICT(persona,principal,bucket,session) DO UPDATE SET summary=excluded.summary,covered=excluded.covered,semantic=excluded.semantic,updated_at=excluded.updated_at
-            WHERE excluded.covered>local_conversation_summaries.covered OR (excluded.covered=local_conversation_summaries.covered AND excluded.semantic>local_conversation_summaries.semantic)",params![k.persona,k.principal,k.bucket,ticket.session,summary,covered,semantic])?!=0;
+            WHERE excluded.covered>local_conversation_summaries.covered OR (excluded.covered=local_conversation_summaries.covered AND excluded.semantic>local_conversation_summaries.semantic)",params![k.persona,k.principal,k.bucket,ticket.session,summary,covered,semantic,ticket.started_at])?!=0;
         if changed {let now:i64=tx.query_row("SELECT unixepoch()",[],|r|r.get(0))?;hierarchy::compact(&tx,k,&ticket.session,now)?;}
         tx.commit()?;Ok(changed)
     }
@@ -347,8 +358,8 @@ impl CharacterMemory {
             params![key.persona,key.principal,key.bucket,approved.label],|row|row.get(0))?;
         if total>=MAX_NOTES{return Err(MemoryError::Capacity);}
         tx.execute(
-            "INSERT INTO notes(persona,principal,bucket,label,summary) VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(persona,principal,bucket,label) DO UPDATE SET summary=excluded.summary",
+            "INSERT INTO notes(persona,principal,bucket,label,summary,observed_at) VALUES(?1,?2,?3,?4,?5,unixepoch())
+             ON CONFLICT(persona,principal,bucket,label) DO UPDATE SET summary=excluded.summary,observed_at=excluded.observed_at",
             params![key.persona,key.principal,key.bucket,approved.label,summary],
         )?;
         bump(&tx,&key)?;
@@ -370,7 +381,7 @@ impl CharacterMemory {
         if tx.execute("INSERT INTO consent(persona,principal,bucket,enabled,revision) VALUES(?1,?2,?3,1,1) ON CONFLICT DO NOTHING",
             params![key.persona,key.principal,key.bucket])?!=1{return Err(MemoryError::InvalidInput)}
         for note in notes {
-            tx.execute("INSERT INTO notes(persona,principal,bucket,label,summary) VALUES(?1,?2,?3,?4,?5)",
+            tx.execute("INSERT INTO notes(persona,principal,bucket,label,summary,observed_at) VALUES(?1,?2,?3,?4,?5,unixepoch())",
                 params![key.persona,key.principal,key.bucket,note.label,note.summary.trim()])?;
         }
         tx.commit()?;
@@ -407,10 +418,10 @@ impl CharacterMemory {
         let revision=revision(&tx,&key)?.ok_or(MemoryError::Unavailable)?;
         let notes={
             let mut query=tx.prepare(
-                "SELECT label,summary FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3 ORDER BY label LIMIT ?4"
+                "SELECT label,summary,observed_at FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3 ORDER BY label LIMIT ?4"
             )?;
             let rows=query.query_map(params![key.persona,key.principal,key.bucket,limit],|row|
-                Ok(MemoryNote{label:row.get(0)?,summary:row.get(1)?}))?;
+                Ok(MemoryNote{label:row.get(0)?,summary:row.get(1)?,observed_at:row.get(2)?}))?;
             rows.collect::<Result<Vec<_>,_>>()?
         };
         tx.commit()?;

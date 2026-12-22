@@ -19,7 +19,7 @@ const ticks=()=>new Promise(resolve=>setImmediate(resolve));
 // 187.5 Hz at 48 kHz is a 256-sample period, exact for both 512 and 2048 frames.
 const voicedSamples=(length,rms)=>Float32Array.from({length},(_,i)=>rms*Math.sqrt(2/1.09)*(Math.sin(2*Math.PI*i/256)+.3*Math.sin(4*Math.PI*i/256)));
 
-function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null, identity=null, pcmSupport=false, companionSupport=false,greetingSupport=false) {
+function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null, identity=null, pcmSupport=false, companionSupport=false,greetingSupport=false,semanticSupport=false) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
   let processor, elapsed=0, animationFrame=0, width=1000, timerSeq=0;
   const timers=new Map();
@@ -96,6 +96,7 @@ function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLangu
   // Existing capture tests also cover the previous native API (no prewarm).
   if(!companionSupport)window.soulbot={...window.soulbot,companionPrepare:undefined,companionCancel:undefined};
   if(!greetingSupport)window.soulbot={...window.soulbot,companionGreet:undefined};
+  if(!semanticSupport)window.soulbot={...window.soulbot,probeInterruption:undefined};
   vm.runInContext(sources[1],sandbox);
   return {commands,elements,events,window,sandbox,calls,stored,advance,resize(next){width=next;window.dispatchEvent(new Event('resize'));},animate(){const pending=[...animationCallbacks.values()];animationCallbacks.clear();pending.forEach(cb=>cb());},frames(arr,count){
     for(let n=0;n<count;n++) { elapsed += arr.length / 48; processor.onaudioprocess({inputBuffer:{getChannelData:()=>arr}}); }
@@ -813,4 +814,26 @@ test('interrupting a proposed farewell cannot close a newer turn',async()=>{
   goodbye.dispatchEvent(new Event('ended'));await ticks();
   assert.ok(!shell.commands.some(([name])=>name==='capture_end'));
   assert.equal(shell.calls.tracksStopped,false);
+});
+
+test('semantic overlap keeps playback alive until a meaningful utterance is confirmed',async()=>{
+  let recognized=false;
+  const shell=preview(async (name,body)=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return {transcript:'First words',reply:'A reply',wav:[82,73,70,70]};
+    if(name==='asr_prepare'&&body?.verifyInterruption)return recognized;
+  },null,false,null,null,false,false,false,true);
+  await shell.start();await ticks();
+  const voice=voicedSamples(512,.08),silence=new Float32Array(512);
+  shell.frames(voice,40);shell.frames(silence,100);await ticks();
+  const first=shell.calls.playing;assert.ok(first);
+  shell.frames(voice,25);assert.notEqual(first.paused,true);
+  shell.frames(silence,140);await ticks();
+  assert.ok(shell.commands.some(([name,body])=>name==='asr_prepare'&&body.verifyInterruption));
+  assert.notEqual(first.paused,true);
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,1);
+  recognized=true;
+  shell.frames(voice,40);shell.frames(silence,140);await ticks();
+  assert.equal(first.paused,true);
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,2);
 });

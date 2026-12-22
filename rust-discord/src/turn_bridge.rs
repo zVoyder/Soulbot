@@ -2,6 +2,8 @@
 
 use crate::voice::{GreetingAuthorization,VoiceEndpoint, VoiceFrame, SAMPLE_RATE};
 use crate::social::{addressed,reciprocal,GreetingKind,QuietGroup};
+use crate::voice_actions::{requested_summary,bounded_summary,ConversationHistory,SummaryHistory,SummaryRequest};
+use crate::voice::SummaryPost;
 use songbird::input::{Input, RawAdapter};
 use songbird::tracks::{PlayMode,Track,TrackHandle};
 use songbird::{Event,EventContext,EventHandler,TrackEvent};
@@ -44,6 +46,7 @@ pub trait VoiceTurnEvents: Send + Sync + 'static {
     }
     /// A fixed, content-free reason for a consented turn that could not reply.
     fn failure(&self, _reason: VoiceTurnFailure) {}
+    fn action(&self,_state:&'static str) {}
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum VoiceTurnFailure{TooShort,Asr,NoSpeech,NotAddressed,ReplyOrVoice,Playback}
@@ -281,6 +284,34 @@ struct Pending {
     segment: Segment,
 }
 
+/// Action execution is independent of audio-turn cancellation. A new
+/// utterance never aborts a previously requested action; route/consent/persona
+/// changes do. The model cannot select the destination or report success.
+struct SummaryAction{
+    frame:Arc<VoiceFrame>,request:SummaryRequest,messages:Vec<ChatMessage>,
+}
+async fn action_worker(mut queue:Receiver<SummaryAction>,endpoint:VoiceEndpoint,runtime:Arc<dyn TalkRuntime>,
+    events:Arc<dyn VoiceTurnEvents>,cancelled:Arc<AtomicBool>){
+    while let Some(action)=queue.recv().await{
+        if cancelled.load(Ordering::Acquire)||action.frame.consent_now()==VoiceConsent::None{continue;}
+        let local=Arc::clone(&runtime);let signal=Arc::clone(&cancelled);let prompt=action.messages;
+        let summary=tokio::task::spawn_blocking(move||{
+            if signal.load(Ordering::Acquire){return None;}
+            bounded_summary(&local.reply(&prompt,&signal).ok()?)
+        }).await.ok().flatten();
+        if cancelled.load(Ordering::Acquire)||action.frame.consent_now()==VoiceConsent::None{continue;}
+        let Some(summary)=summary else{events.action("summaryFailed");continue;};
+        let state=match endpoint.post_voice_summary(&action.frame,&cancelled,action.request,&summary).await{
+            SummaryPost::Posted=>"summaryPosted",SummaryPost::Denied=>"summaryDenied",SummaryPost::Unconfirmed=>"summaryUnconfirmed"
+        };
+        if !cancelled.load(Ordering::Acquire){events.action(state);}
+    }
+}
+struct OverlapProbe{
+    frame:Arc<VoiceFrame>, wave:Vec<u8>, cancelled:Arc<AtomicBool>,
+    worker:JoinHandle<Option<String>>,
+}
+impl Drop for OverlapProbe{fn drop(&mut self){self.cancelled.store(true,Ordering::Release);}}
 struct Job {
     authorization: Authorization,
     worker: Option<JoinHandle<Option<Turn>>>,
@@ -445,13 +476,28 @@ fn evaluate(
     contextual: Option<ContextCandidate>,
     emit:&mut dyn FnMut(OutputBlock)->Result<(),String>,
 ) -> Option<Turn> {
+    evaluate_prepared(runtime,config,events,authorization,wave,None,recent,contextual,None,emit)
+}
+
+fn evaluate_prepared(
+    runtime: Arc<dyn TalkRuntime>,
+    config: Arc<VoiceTurnConfig>,
+    events: Arc<dyn VoiceTurnEvents>,
+    authorization: Authorization,
+    wave: Vec<u8>,
+    prepared: Option<String>,
+    recent: Option<Vec<ChatMessage>>,
+    contextual: Option<ContextCandidate>,
+    action:Option<(Sender<SummaryAction>,Option<SummaryHistory>)>,
+    emit:&mut dyn FnMut(OutputBlock)->Result<(),String>,
+) -> Option<Turn> {
     let speaker = authorization.frame.speaker;
     let cancel = &authorization.cancelled;
     if !authorization.allowed() {
         return None;
     }
     events.stage(speaker, TalkStage::Transcribing);
-    let raw=match runtime.transcribe(&wave,cancel){
+    let raw=match prepared.map(Ok).unwrap_or_else(||runtime.transcribe(&wave,cancel)){
         Ok(text)=>text,
         Err(_)=>{if authorization.allowed(){events.failure(VoiceTurnFailure::Asr);}return None;}
     };
@@ -472,11 +518,35 @@ fn evaluate(
     if !authorization.allowed() {
         return None;
     }
+    // Extended memory is only presented in a verified one-person room.
+    // The existing authorization fence stops playback if that room changes.
+    let extended=if authorization.frame.solo_peer_now(){
+        let messages=action.as_ref().and_then(|(_,history)|history.as_ref()).map(|h|h.conversation_context(&transcript)).unwrap_or_default();
+        if !messages.is_empty(){authorization.solo_only.store(true,Ordering::Release);}
+        messages
+    }else{Vec::new()};
+    let action_context=if let Some(request)=requested_summary(&transcript){
+        if let Some((sender,history))=action{
+            if let Some(messages)=history.and_then(|h|h.prompt(&config.opening_language)){
+                if sender.try_send(SummaryAction{frame:Arc::clone(&authorization.frame),request,messages}).is_ok(){
+                    events.action("summaryQueued");
+                    "A separate action worker accepted the requested summary job. Acknowledge it briefly in the speaker's language; it has not been sent yet. Do not promise success or claim it was sent."
+                }else{"The summary action queue is currently unavailable. Clearly say you could not start the action."}
+            }else{"There is no authorized preceding conversation to summarize. Tell the speaker that honestly."}
+        }else{"The summary action is unavailable. Do not say it was sent."}
+    }else{"Only actual action-worker receipts establish that an external action occurred. Never claim an external operation has been completed merely because the user requested it."};
     let mut prompt = vec![ChatMessage {
         role: "system",
         content: config.soul.chars().take(8000).collect(),
     }];
-    prompt.extend(recent.unwrap_or_default());
+    prompt[0].content.push_str("\n\n");prompt[0].content.push_str(action_context);
+    if extended.is_empty(){prompt.extend(recent.unwrap_or_default());}
+    else{
+        for message in extended {
+            if message.role=="system"{prompt[0].content.push_str("\n\n");prompt[0].content.push_str(&message.content);}
+            else{prompt.push(message);}
+        }
+    }
     prompt.push(ChatMessage {
         role: "user",
         content: transcript.clone(),
@@ -527,6 +597,8 @@ impl VoiceTurnEvents for FencedEvents {
     fn stage(&self,speaker:Snowflake,stage:TalkStage){
         if self.live.load(Ordering::Acquire){self.events.stage(speaker,stage);}
     }
+    fn action(&self,state:&'static str){if self.live.load(Ordering::Acquire){self.events.action(state);}}
+    fn failure(&self,reason:VoiceTurnFailure){if self.live.load(Ordering::Acquire){self.events.failure(reason);}}
     fn transcript(&self,frame:&VoiceFrame,text:&str){
         if self.live.load(Ordering::Acquire){self.events.hosted_transcript(frame,text,self.revision);}
     }
@@ -567,10 +639,16 @@ async fn run_persona(
     mut persona: Option<&mut tokio::sync::watch::Receiver<Option<Arc<HostedVoice>>>>,
 ) {
     let config = Arc::new(config);
+    let mut conversation=ConversationHistory::default();
+    let (action_sender,action_receiver)=mpsc::channel(4);
+    let action_cancel=Arc::new(AtomicBool::new(false));
+    let action_task=tokio::spawn(action_worker(action_receiver,endpoint.clone(),Arc::clone(&runtime),Arc::clone(&events),Arc::clone(&action_cancel)));
     let mut scheduler = tokio::time::interval(TICK);
     scheduler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending = BTreeMap::<Snowflake, Pending>::new();
-    let mut waiting = None::<(Arc<VoiceFrame>, Vec<u8>)>;
+    let mut waiting = None::<(Arc<VoiceFrame>, Vec<u8>,Option<String>)>;
+    let mut overlap=None::<OverlapProbe>;
+    let mut candidates=VecDeque::<(Arc<VoiceFrame>,Vec<u8>)>::new();
     let mut current = None::<Job>;
     let mut playing = None::<Playback>;
     let mut recent = None::<Recent>;
@@ -596,6 +674,7 @@ async fn run_persona(
                     || now.saturating_duration_since(history.time) > FOLLOWUP_WINDOW) {
                     recent = None;
                 }
+                conversation.prune();
                 pending.retain(|_, entry| entry.voice.consent_now() != VoiceConsent::None);
                 let mut finished = pending.iter()
                     .filter(|(_, entry)| entry.segment.has_finished(now))
@@ -606,14 +685,46 @@ async fn run_persona(
                     if let Some(entry) = pending.remove(&speaker) {
                         let heard=entry.segment.voiced>0;
                         if let Some(wave) = entry.segment.wave() {
-                            waiting = Some((entry.voice, wave));
+                            if candidates.len()<MAX_SPEAKERS {candidates.push_back((entry.voice,wave));}
                         }else if heard&&entry.voice.consent_now()!=VoiceConsent::None{
                             events.failure(VoiceTurnFailure::TooShort);
                         }
                     }
                 }
+                candidates.retain(|(voice,_)|voice.consent_now()!=VoiceConsent::None);
+                if let Some(probe)=overlap.as_ref(){
+                    if probe.frame.consent_now()==VoiceConsent::None{probe.cancelled.store(true,Ordering::Release);}
+                }
+                if overlap.as_ref().is_some_and(|probe|probe.worker.is_finished()){
+                    let mut probe=overlap.take().unwrap();
+                    if let Ok(Some(transcript))=(&mut probe.worker).await{
+                        if probe.frame.consent_now()!=VoiceConsent::None&&!probe.cancelled.load(Ordering::Acquire){
+                            waiting=Some((Arc::clone(&probe.frame),std::mem::take(&mut probe.wave),Some(transcript)));
+                        }
+                    }
+                }
+                if overlap.is_none()&&waiting.is_none(){
+                    if let Some((voice,wave))=candidates.pop_front(){
+                        if current.is_some()||playing.is_some()||greeting_job.is_some()||greeting_playing.is_some(){
+                            let local=Arc::clone(&runtime);
+                            let name=config.character_name.clone();
+                            let frame=Arc::clone(&voice);
+                            let followup=recent.as_ref().is_some_and(|history|history.user==voice.speaker&&history.route==voice.route());
+                            let cancelled=Arc::new(AtomicBool::new(false));
+                            let signal=Arc::clone(&cancelled);let audio=wave.clone();
+                            let worker=tokio::task::spawn_blocking(move||{
+                                if frame.consent_now()==VoiceConsent::None||signal.load(Ordering::Acquire){return None;}
+                                let text=local.transcribe(&audio,&signal).ok()?;
+                                if !(frame.solo_peer_now()||addressed(&name,&text)||followup&&reciprocal(&text)){return None;}
+                                if !soulbot_core::voice_reply::intentional_interruption(&*local,&text,&signal){return None;}
+                                (frame.consent_now()!=VoiceConsent::None&&!signal.load(Ordering::Acquire)).then_some(text)
+                            });
+                            overlap=Some(OverlapProbe{frame:voice,wave,cancelled,worker});
+                        }else{waiting=Some((voice,wave,None));}
+                    }
+                }
                 if let Some(greeting)=greeting_job.as_ref(){
-                    if !endpoint.greeting_allowed(&greeting.authorization,now)||waiting.is_some()||!pending.is_empty(){
+                    if !endpoint.greeting_allowed(&greeting.authorization,now)||waiting.is_some(){
                         greeting.cancelled.store(true,Ordering::Release);
                     }
                 }
@@ -702,6 +813,7 @@ async fn run_persona(
                         if let Some(turn)=job.result.take(){
                             let mut messages=recent.take().filter(|history|history.route==active_route&&history.user==speaker&&now.saturating_duration_since(history.time)<=FOLLOWUP_WINDOW)
                                 .map(|history|history.messages).unwrap_or_default();
+                            conversation.record(Arc::clone(&job.authorization.frame),&turn.transcript,&turn.reply);
                             messages.push_back(ChatMessage{role:"user",content:turn.transcript});
                             messages.push_back(ChatMessage{role:"assistant",content:turn.reply});
                             while messages.len()>8{messages.pop_front();}
@@ -712,7 +824,7 @@ async fn run_persona(
                     events.stage(speaker,TalkStage::Idle);
                 }
                 if current.is_none() && greeting_job.is_none() {
-                    if let Some((voice, wave)) = waiting.take() {
+                    if let Some((voice, wave, prepared)) = waiting.take() {
                         if voice.consent_now() == VoiceConsent::None { continue; }
                         stop_greeting(&mut greeting_playing,&*events);
                         let active_route = voice.route();
@@ -730,6 +842,8 @@ async fn run_persona(
                                 ContextCandidate{ticket,recent:messages}
                             })
                         } else { None };
+                        let history=conversation.snapshot(&voice);
+                        let action=Some((action_sender.clone(),history));
                         let authorization = Authorization { frame:voice,cancelled:Default::default(),solo_only:Default::default(),context:Default::default() };
                         let recent = recent.as_ref().filter(|history| history.route == active_route && history.user == speaker
                             && endpoint.reciprocal_allowed(active_route,speaker)
@@ -744,12 +858,12 @@ async fn run_persona(
                         let (output_tx,output)=mpsc::channel(OUTPUT_QUEUE);
                         let worker=tokio::task::spawn_blocking(move||{
                             let gate=thread_auth.clone();
-                            evaluate(local,cfg,sink,thread_auth,wave,recent,contextual,&mut |input|send_block(&output_tx,&gate,input))
+                            evaluate_prepared(local,cfg,sink,thread_auth,wave,prepared,recent,contextual,action,&mut |input|send_block(&output_tx,&gate,input))
                         });
                         current=Some(Job{authorization,worker:Some(worker),output,result:None,finished:false,started:false,uses_recent});
                     }
                 }
-                if current.is_none()&&waiting.is_none()&&pending.is_empty()&&playing.is_none()&&greeting_job.is_none()&&greeting_playing.is_none(){
+                if current.is_none()&&waiting.is_none()&&overlap.is_none()&&candidates.is_empty()&&pending.is_empty()&&playing.is_none()&&greeting_job.is_none()&&greeting_playing.is_none(){
                     if let Some(authorization)=endpoint.reserve_greeting(Instant::now()){
                         let local=Arc::clone(&runtime);
                         let prompt=soulbot_core::voice_reply::opening_messages(&config.soul,&config.opening_language,true,authorization.ticket.kind==GreetingKind::WelcomeBack);
@@ -779,6 +893,8 @@ async fn run_persona(
                     route = Some(active_route);
                     pending.clear();
                     waiting = None;
+                    candidates.clear();conversation.clear();
+                    if let Some(probe)=overlap.as_ref(){probe.cancelled.store(true,Ordering::Release);}
                     recent = None;
                     if let Some(job) = current.as_mut() { job.cancel_output(); }
                     if let Some(greeting)=greeting_job.as_ref(){greeting.cancelled.store(true,Ordering::Release);}
@@ -798,32 +914,30 @@ async fn run_persona(
                     voice: Arc::clone(&frame),
                     segment: Segment::new(now),
                 });
-                if entry.segment.add(&frame.pcm, now) {
-                    if recent.as_ref().is_some_and(|history|history.user!=user){recent=None;}
-                    if let Some(greeting)=greeting_job.as_ref(){greeting.cancelled.store(true,Ordering::Release);}
-                    stop_greeting(&mut greeting_playing,&*events);
-                    if let Some(job) = current.as_mut() { job.cancel_output(); }
-                    waiting = None;
-                    stop_playback(&mut playing, &*events);
-                }
+                // Raw audio can start a candidate segment, never interrupt
+                // already audible speech. Only a recognized meaningful turn
+                // can displace an existing response.
+                entry.segment.add(&frame.pcm, now);
             }
         }
     }
+    action_cancel.store(true,Ordering::Release);
+    drop(action_sender);
+    if let Some(probe)=overlap.as_ref(){probe.cancelled.store(true,Ordering::Release);}
+    if let Some(job)=current.as_mut(){job.cancel_output();}
+    if let Some(greeting)=greeting_job.as_ref(){greeting.cancelled.store(true,Ordering::Release);}
     stop_playback(&mut playing,&*events);
+    stop_greeting(&mut greeting_playing,&*events);
     if let Some(mut job) = current {
-        job.cancel_output();
-        if let Some(worker) = job.worker.take() {
-            let _ = worker.await;
-        }
+        if let Some(worker) = job.worker.take() {let _ = worker.await;}
         events.stage(job.authorization.frame.speaker, TalkStage::Idle);
     }
     if let Some(mut greeting)=greeting_job{
-        greeting.cancelled.store(true,Ordering::Release);
         if let Some(worker)=greeting.worker.take(){let _=worker.await;}
         events.stage(greeting.authorization.speaker(),TalkStage::Idle);
     }
-    stop_greeting(&mut greeting_playing,&*events);
-    stop_playback(&mut playing, &*events);
+    if let Some(mut probe)=overlap.take(){let _=(&mut probe.worker).await;}
+    let _=action_task.await;
 }
 
 fn stop_playback(playing: &mut Option<Playback>, events: &dyn VoiceTurnEvents) {
@@ -932,6 +1046,25 @@ mod tests {
             assert_eq!(permit.consent_now(), VoiceConsent::LiveOnly);
             self.0.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn spoken_summary_request_enqueues_only_own_authorized_history(){
+        let (authorization,_)=auth();
+        let mut history=ConversationHistory::default();
+        history.record(Arc::clone(&authorization.frame),"Abbiamo scelto Giovanni.","È una voce veloce.");
+        let snapshot=history.snapshot(&authorization.frame);
+        let (sender,mut receiver)=mpsc::channel(1);
+        let outcome=evaluate_prepared(
+            Arc::new(Engines{said:"Mario, manda un riassunto in chat.",stage:Arc::new(AtomicUsize::new(0)),stt:None,model:None}),
+            Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Do not include private Soul.".into(),opening_language:"Italian".into()}),
+            Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),None,None,None,Some((sender,snapshot)),&mut |_|Ok(())
+        );
+        assert!(outcome.is_some());
+        let action=receiver.try_recv().unwrap();
+        assert!(action.messages[1].content.contains("Abbiamo scelto Giovanni"));
+        assert!(!action.messages[1].content.contains("private Soul"));
+        assert!(receiver.try_recv().is_err());
     }
 
     type Hook = Box<dyn Fn(&AtomicBool) + Send + Sync>;
