@@ -17,6 +17,8 @@ ARCHIVES = (
      "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef",
      "llama-server.exe"),
 )
+VULKAN_ARCHIVE = ("llama-vulkan", "llama.cpp", "b13171", "llama-b13171-bin-win-vulkan-x64.zip",
+     "71436f810fce3195ce5f90603184cc14da31f5401c60d1624ef8c723ff74a0cd", "llama-server.exe")
 MAX_ZIP = 160 * 1024**2
 MAX_UNPACKED = 512 * 1024**2
 
@@ -73,6 +75,7 @@ def unpack(archive, target, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="new directory under an existing directory")
+    parser.add_argument("--vulkan", action="store_true", help="Stage the optional pinned official GPU runtime in addition to the CPU fallback.")
     args = parser.parse_args()
     requested = args.destination.absolute()
     dest = requested.parent.resolve(strict=True) / requested.name
@@ -82,7 +85,7 @@ def main():
         work = Path(tmp)
         staged = work / "staged"
         paths = []
-        for slug, project, tag, asset, expected, binary in ARCHIVES:
+        for slug, project, tag, asset, expected, binary in ARCHIVES + ((VULKAN_ARCHIVE,) if args.vulkan else ()):
             source = f"https://github.com/ggml-org/{project}/releases/download/{tag}/{asset}"
             archive = work / asset
             fetch(source, archive, expected)

@@ -75,7 +75,14 @@ impl SocialState {
         }
         self.known.insert(account,now);
     }
-    pub fn forget(&mut self,account:Snowflake){self.known.remove(&account);self.last_target.remove(&account);}
+    pub fn forget(&mut self,account:Snowflake){
+        self.known.remove(&account);self.last_target.remove(&account);
+        // If a familiarity preference was revoked during a queued greeting,
+        // invalidate that ticket as well as the cached marker.
+        if let Some(room)=self.room.as_mut().filter(|r|r.members.as_ref().is_some_and(|m|m.contains(&account))){
+            room.epoch=room.epoch.saturating_add(1);
+        }
+    }
     pub fn single_member(&self,route:VoiceRoute,account:Snowflake)->bool{
         self.room.as_ref().is_some_and(|r|r.route==route&&r.members.as_ref().is_some_and(|m|m.len()==1&&m.contains(&account)))
     }

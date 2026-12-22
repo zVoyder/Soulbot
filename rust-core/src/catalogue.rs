@@ -141,6 +141,17 @@ fn allowed_asset(name:&str,kind:ModelKind)->bool {
     }
 }
 fn model_layout(package:&ModelPackage)->Result<(&str,Option<String>),CatalogueError>{
+    if package.kind==ModelKind::Tts&&package.engine=="qwentts.cpp"{
+        let mut talkers=package.files.iter().filter(|f|f.path.starts_with("qwen-talker-")&&f.path.ends_with(".gguf"));
+        let mut codecs=package.files.iter().filter(|f|f.path.starts_with("qwen-tokenizer-")&&f.path.ends_with(".gguf"));
+        let talker=talkers.next().ok_or(CatalogueError::InvalidCatalogue("missing native speech talker"))?;
+        let codec=codecs.next().ok_or(CatalogueError::InvalidCatalogue("missing native speech tokenizer"))?;
+        if talkers.next().is_some()||codecs.next().is_some()||package.files.iter().filter(|f|f.path.ends_with(".gguf")).count()!=2{
+            return Err(CatalogueError::InvalidCatalogue("invalid native speech pair"))
+        }
+        return Ok((&talker.path,Some(codec.path.clone())))
+    }
+
     let suffix=match package.kind {ModelKind::Llm=>".gguf",ModelKind::Stt=>".bin",ModelKind::Tts=>".onnx"};
     let mut primaries=package.files.iter().filter(|f|f.path.ends_with(suffix));
     let main=primaries.next().ok_or(CatalogueError::InvalidCatalogue("missing primary model"))?.path.as_str();
@@ -152,7 +163,7 @@ fn model_layout(package:&ModelPackage)->Result<(&str,Option<String>),CatalogueEr
     }else{Ok((main,None))}
 }
 fn validate_package(package:&ModelPackage)->Result<(),CatalogueError>{
-    let engine=match package.kind{ModelKind::Llm=>"llama.cpp",ModelKind::Stt=>"whisper.cpp",ModelKind::Tts=>"Piper"};
+    let engine=match package.kind{ModelKind::Llm=>"llama.cpp",ModelKind::Stt=>"whisper.cpp",ModelKind::Tts if package.engine=="qwentts.cpp"=>"qwentts.cpp",ModelKind::Tts=>"Piper"};
     let source=package.source.split('/').collect::<Vec<_>>();
     if !clean_id(&package.id)||!path_segment(&package.id)||package.title.trim().is_empty()||package.engine!=engine||
         package.license.trim().is_empty()||source.len()!=2||!source.iter().all(|s|path_segment(s))||
@@ -163,7 +174,7 @@ fn validate_package(package:&ModelPackage)->Result<(),CatalogueError>{
     for file in &package.files {
         let segments:Vec<_>=file.path.split('/').collect();
         if file.path.len()>512||segments.len()>9||!segments.iter().all(|s|path_segment(s))||
-            !segments.last().is_some_and(|name|allowed_asset(name,package.kind))||
+            !segments.last().is_some_and(|name|allowed_asset(name,package.kind)||(package.kind==ModelKind::Tts&&engine=="qwentts.cpp"&&name.ends_with(".gguf")))||
             file.bytes==0||file.bytes>MAX_FILE_BYTES||!hex(&file.sha256,64) {
             return Err(CatalogueError::InvalidCatalogue("invalid or unsafe model file"));
         }

@@ -120,7 +120,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
   return self.output(200, {'choices':[{'message':{'content':str(os.getpid())}}]})
 http.server.HTTPServer(('127.0.0.1', int(arg('--port'))), Handler).serve_forever()
 "#);
- let llama=LlamaRuntime::new(LlamaConfig{executable,model,model_id:"fixture-chat".into(),context_size:None,thinking:false}).unwrap();
+ let accelerator=f.executable("fake-vulkan",r#"#!/usr/bin/env python3
+import sys
+from pathlib import Path
+args=sys.argv[1:]
+assert args[args.index('--n-gpu-layers')+1]=='auto'
+p=Path(args[args.index('--model')+1]).parent/'gpu-attempts'
+with p.open('a') as out:out.write('attempt\n')
+sys.exit(1)
+"#);
+ let marker=f.0.join("gpu-attempts");
+ let llama=LlamaRuntime::new(LlamaConfig{executable,accelerated_executable:Some(accelerator),model,model_id:"fixture-chat".into(),context_size:None,thinking:false}).unwrap();
  let cancel=AtomicBool::new(false);
  let reply=|text:&str|llama.reply(&[ChatMessage{role:"user",content:text.into()}],&cancel);
  let first=reply("start").unwrap();
@@ -133,6 +143,7 @@ http.server.HTTPServer(('127.0.0.1', int(arg('--port'))), Handler).serve_forever
  assert!(started.elapsed()<Duration::from_secs(3));
  cancel.store(false,Ordering::Release);
  assert_ne!(first,reply("restart").unwrap());
+ assert_eq!(fs::read_to_string(marker).unwrap(),"attempt\n");
 }
 
 
@@ -179,7 +190,7 @@ http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
         ];
         router.reply(requested_tier(text,Mode::Auto,false),candidates,||memory,|id,_|{
             resolutions.borrow_mut().push(id.to_string());
-            Ok(LlamaConfig{executable:executable.clone(),model:model.clone(),model_id:id.into(),context_size:None,thinking:false})
+            Ok(LlamaConfig{executable:executable.clone(),accelerated_executable:None,model:model.clone(),model_id:id.into(),context_size:None,thinking:false})
         },&messages,&cancel)
     };
     let fast = ask("Ciao!",&pool,250).unwrap();
@@ -230,7 +241,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
   self.wfile.write(b'data: [DONE]\n\n');self.wfile.flush()
 http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
 "#);
- let runtime=LlamaRuntime::new(LlamaConfig{executable,model,model_id:"stream-fixture".into(),context_size:None,thinking:false}).unwrap();
+ let runtime=LlamaRuntime::new(LlamaConfig{executable,accelerated_executable:None,model,model_id:"stream-fixture".into(),context_size:None,thinking:false}).unwrap();
  let cancel=AtomicBool::new(false);
  runtime.warm(&cancel).unwrap();
  assert!(!marker.exists());

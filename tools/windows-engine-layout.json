@@ -23,12 +23,26 @@
       "license": "MIT"
     },
     {
+      "id": "llama-vulkan",
+      "source": "https://github.com/ggml-org/llama.cpp/tree/b13171",
+      "upstreamArchive": "llama-b13171-bin-win-vulkan-x64.zip",
+      "archiveSha256": "71436f810fce3195ce5f90603184cc14da31f5401c60d1624ef8c723ff74a0cd",
+      "resourceExecutable": "engines/llama-vulkan/llama-server.exe",
+      "stage": "Optional acceleration candidate, stage separately from CPU llama and preserve all sibling dependencies. Requires actual Windows GPU qualification; fallback retains independent CPU engine.",
+      "license": "MIT"
+    },
+    {
       "id": "piper",
       "source": "https://github.com/OHF-Voice/piper1-gpl/tree/f75591b90419460f8ae6414389ebe313b6cfbe73",
       "commit": "f75591b90419460f8ae6414389ebe313b6cfbe73",
       "version": "1.9.1",
       "resourceExecutable": "engines/piper/piper_exe.exe",
-      "requiredSiblings": ["piper.dll", "onnxruntime.dll", "onnxruntime_providers_shared.dll", "espeak-ng-data/phondata"],
+      "requiredSiblings": [
+        "piper.dll",
+        "onnxruntime.dll",
+        "onnxruntime_providers_shared.dll",
+        "espeak-ng-data/phondata"
+      ],
       "stage": "Source-build official libpiper, map its complete CMake install prefix bin contents into engines/piper, and preserve separate redistribution notices and corresponding source.",
       "license": "GPL-3.0-or-later"
     }

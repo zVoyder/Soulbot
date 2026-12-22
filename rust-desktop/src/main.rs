@@ -13,7 +13,7 @@ mod discord_service;
 
 use archive::{ArchiveTicket, DesktopArchive, DesktopPersona, HistorySnapshot};
 
-use library::{Library, ModelView, VoiceStudioSnapshot};
+use library::{Library, ModelView, VoiceStudioSnapshot,native_speaker};
 use desktop_memory::{DesktopMemory, DesktopMemoryIdentity, DesktopMemorySnapshot, DesktopRecall, DesktopPersonRecall, PersonMemorySnapshot};
 use serde::Serialize;
 use soulbot_core::{
@@ -22,6 +22,7 @@ use soulbot_core::{
     profiles::{Profile, ProfileDraft, ProfileSnapshot, PortableCharacter},
     qwen_provider::{Kind as SpeechKind, QwenSpeechWorker, Profile as SpeechProfile},
     voice_clone::{VoiceReference,is_clone_id,validate_reference},
+    native_tts::{NativeTtsWorker,NativeTtsConfig,NativeDevice},
     engines::{LlamaConfig, LlamaRouter, PiperConfig, RoutingCandidate, WhisperConfig},
 };
 use std::{
@@ -140,7 +141,7 @@ struct TalkStatus<'a> {
 
 #[derive(Clone,Serialize)]
 #[serde(rename_all = "camelCase")]
-struct AudioChunk<'a>{request_id:&'a str,sequence:u32,wav:&'a [u8]}
+struct AudioChunk<'a>{request_id:&'a str,sequence:u32,wav:&'a [u8],streaming:bool}
 
 #[derive(Serialize)]
 struct Reply {
@@ -188,14 +189,16 @@ fn configured_engines(resources: Option<&Path>) -> Result<EnginePaths, String> {
     let llama = development_file("SOULBOT_LLAMA_BIN")?;
     let piper = development_file("SOULBOT_PIPER_BIN")?;
     if let (Some(whisper), Some(llama), Some(piper)) = (&whisper, &llama, &piper) {
-        return Ok(EnginePaths { whisper: whisper.clone(), llama: llama.clone(), piper: piper.clone() });
+        return Ok(EnginePaths { whisper: whisper.clone(), llama: llama.clone(), llama_accelerated:None,native_tts:None,piper: piper.clone() });
     }
     let packaged = EnginePaths::from_resources(resources.ok_or(
         "The Soulbot engine resources could not be located. Repair the installation."
     )?).map_err(|error| error.to_string())?;
     Ok(EnginePaths {
         whisper: whisper.unwrap_or(packaged.whisper),
+        llama_accelerated:if llama.is_some(){None}else{packaged.llama_accelerated},
         llama: llama.unwrap_or(packaged.llama),
+        native_tts:packaged.native_tts,
         piper: piper.unwrap_or(packaged.piper),
     })
 }
@@ -246,6 +249,7 @@ struct DesktopVoiceRuntime {
     caption_transcriber:Option<WhisperConfig>,
     voice: VoiceSynthesis,
     llama_path: PathBuf,
+    llama_accelerated:Option<PathBuf>,
     legacy_model: Option<PathBuf>,
     candidates: Vec<RoutingCandidate>,
     library: Arc<Library>,
@@ -257,6 +261,53 @@ enum VoiceSynthesis {
     Piper(PiperConfig),
     Qwen { worker: QwenSpeechWorker, speaker: &'static str },
     Clone {worker:QwenSpeechWorker,reference:VoiceReference},
+    Native(NativeVoice),
+}
+
+struct NativeVoice{
+    cpu:NativeTtsWorker,
+    accelerated:Option<NativeTtsWorker>,
+    acceleration_failed:AtomicBool,
+    speaker:&'static str,
+}
+impl NativeVoice{
+    fn new(library:&Library,speaker:&'static str,cancel:&AtomicBool)->Result<Self,String>{
+        let (executable,talker,codec,cache)=library.native_engine(cancel)?;
+        let config=|device|NativeTtsConfig{executable:executable.clone(),talker:talker.clone(),codec:codec.clone(),cache:cache.clone(),device};
+        let accelerated=if option_env!("SOULBOT_NATIVE_QWENTTS_VULKAN_TESTED")==Some("1"){
+            NativeTtsWorker::new(config(NativeDevice::Vulkan)).ok()
+        }else{None};
+        Ok(Self{cpu:NativeTtsWorker::new(config(NativeDevice::Cpu))?,accelerated,acceleration_failed:AtomicBool::new(false),speaker})
+    }
+    fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
+        if let Some(worker)=self.accelerated.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){
+            if worker.warm(cancel).is_ok(){return Ok(())}
+            if cancel.load(Ordering::Acquire){return Err("Speech warm-up cancelled.".into())}
+            self.acceleration_failed.store(true,Ordering::Release);
+        }
+        self.cpu.warm(cancel)
+    }
+    fn stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
+        if let Some(worker)=self.accelerated.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){
+            let mut began=false;
+            let result=worker.synthesize_stream(text,"auto",self.speaker,cancel,&mut |wav|{began=true;emit(&wav)});
+            if result.is_ok(){return result}
+            if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into())}
+            self.acceleration_failed.store(true,Ordering::Release);
+            // Once real speech escaped, never speak the same phrase a second time.
+            if began{return result}
+        }
+        self.cpu.synthesize_stream(text,"auto",self.speaker,cancel,&mut |wav|emit(&wav))
+    }
+    fn speak(&self,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
+        if let Some(worker)=self.accelerated.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){
+            let result=worker.synthesize(text,"auto",self.speaker,cancel);
+            if result.is_ok(){return result}
+            if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into())}
+            self.acceleration_failed.store(true,Ordering::Release);
+        }
+        self.cpu.synthesize(text,"auto",self.speaker,cancel)
+    }
 }
 
 impl TalkRuntime for DesktopVoiceRuntime {
@@ -280,7 +331,13 @@ impl TalkRuntime for DesktopVoiceRuntime {
                 .map_err(|e|e.to_string()),
             VoiceSynthesis::Clone{worker,reference}=>worker.synthesize_clone(text,"Auto",&reference.wav,reference.transcript.as_deref(),cancel)
                 .map_err(|e|e.to_string()),
+            VoiceSynthesis::Native(voice)=>voice.speak(text,cancel),
         }
+    }
+    fn synthesize_stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
+        if let VoiceSynthesis::Native(voice)=&self.voice{return voice.stream(text,cancel,emit)}
+        let wav=self.synthesize(text,cancel)?;
+        emit(&wav)
     }
 }
 
@@ -289,7 +346,7 @@ impl DesktopVoiceRuntime {
         let model=if id==LEGACY_MODEL {
             self.legacy_model.clone().ok_or("Missing manually configured local model.")?
         } else { self.library.resolve(id,ModelKind::Llm,cancel)?.primary_model };
-        Ok(LlamaConfig{executable:self.llama_path.clone(),model,model_id:id.into(),context_size:Some(4096),thinking:false})
+        Ok(LlamaConfig{executable:self.llama_path.clone(),accelerated_executable:self.llama_accelerated.clone(),model,model_id:id.into(),context_size:Some(4096),thinking:false})
     }
     fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
         if let Transcriber::Qwen(worker)=&self.transcriber {
@@ -299,6 +356,7 @@ impl DesktopVoiceRuntime {
         if let VoiceSynthesis::Qwen{worker,..}|VoiceSynthesis::Clone{worker,..}=&self.voice {
             worker.warm(cancel).map_err(|e|e.to_string())?;
         }
+        if let VoiceSynthesis::Native(voice)=&self.voice{voice.warm(cancel)?;}
         Ok(())
     }
     fn stream_for_request(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
@@ -314,7 +372,7 @@ impl DesktopVoiceRuntime {
                 self.library.resolve(id, ModelKind::Llm, cancel)?.primary_model
             };
             Ok(LlamaConfig {
-                executable: self.llama_path.clone(), model, model_id: id.into(),
+                executable: self.llama_path.clone(), accelerated_executable:self.llama_accelerated.clone(), model, model_id: id.into(),
                 context_size: Some(4096), thinking: false,
             })
         }, messages, cancel)
@@ -325,6 +383,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
     let stt_id=character.as_ref().and_then(|p|p.stt_id.as_deref());
     let voice_id=character.as_ref().and_then(|p|p.voice_id.as_deref());
     let qwen_stt=stt_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Asr));
+    let native_choice=voice_id.and_then(native_speaker).or_else(||if voice_id.is_none()&&library.native_ready(){Some("Serena")}else{None});
     let clone_reference=voice_id.filter(|id|is_clone_id(id)).map(|id|library.studio_reference(id)).transpose()?;
     let qwen_voice=if clone_reference.is_some(){Some(qwen_speech::Choice::clone_base())}
         else{voice_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Tts))};
@@ -364,7 +423,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
     if !candidates.iter().any(|candidate| candidate.minimum_available_bytes <= memory) {
         return Err("Install a local model that fits the currently available RAM in Models before starting Talk.".into());
     }
-    let piper_model = if qwen_voice.is_some(){None}else{Some(match voice_id {
+    let piper_model = if qwen_voice.is_some()||native_choice.is_some(){None}else{Some(match voice_id {
         Some(id) => {
             let voice=library.resolve(id, ModelKind::Tts, cancel)?;
             (voice.primary_model, voice.config_file)
@@ -378,7 +437,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
             }
         },
     })};
-    let EnginePaths { whisper: whisper_executable, llama: llama_executable, piper: piper_executable } =
+    let EnginePaths { whisper: whisper_executable, llama: llama_executable, llama_accelerated,native_tts:_,piper: piper_executable } =
         configured_engines(engine_resources.as_deref())?;
     // Interim captions use an independent process, never cancel or unload the
     // selected Qwen ASR worker when the final utterance arrives. A previously
@@ -394,18 +453,18 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
             language:development_text("SOULBOT_WHISPER_LANGUAGE")}),
         _=>return Err("Speech recognition configuration is unavailable.".into()),
     };
-    let voice=match (qwen_voice,piper_model){
+    let voice=if let Some(speaker)=native_choice { VoiceSynthesis::Native(NativeVoice::new(&library,speaker,cancel)?) }else{match (qwen_voice,piper_model){
         (Some(choice),None) if choice.profile==SpeechProfile::Clone=>VoiceSynthesis::Clone{
             worker:library.qwen_worker(choice,cancel)?,reference:clone_reference.ok_or("Choose a cloned voice in Voice Studio.")?},
         (Some(choice),None)=>VoiceSynthesis::Qwen{worker:library.qwen_worker(choice,cancel)?,
             speaker:choice.speaker.ok_or("Qwen preset is unavailable.")?},
         (None,Some((model,config)))=>VoiceSynthesis::Piper(PiperConfig{executable:piper_executable,model,config}),
         _=>return Err("Voice configuration is unavailable.".into()),
-    };
+    }};
     let engine = DesktopVoiceRuntime {
         _activity: activity,
         transcriber, caption_transcriber, voice,
-        llama_path: llama_executable, legacy_model, candidates, library, router: LlamaRouter::default(),
+        llama_path: llama_executable, llama_accelerated, legacy_model, candidates, library, router: LlamaRouter::default(),
     };
     let soul = match character {
         Some(character) => format!("You are {}. Answer in the speaker’s language. Character guidance: {}", character.name_for_talk(), character.soul),
@@ -465,6 +524,14 @@ impl TalkRuntime for CaptureRuntime<'_> {
         self.check()?;
         self.runtime.synthesize(text, cancel)
     }
+    fn synthesize_stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
+        self.check()?;
+        self.runtime.synthesize_stream(text,cancel,&mut |wav|{
+            self.check()?;
+            emit(wav)
+        })
+    }
+
 }
 
 fn require_main(window: &WebviewWindow) -> Result<(), String> {
@@ -717,7 +784,7 @@ async fn talk(
                 &mut |sequence,wav| {
                     scoped_runtime.check()?;
                     window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:audio-chunk",
-                        AudioChunk{request_id:&request_id,sequence,wav})
+                        AudioChunk{request_id:&request_id,sequence,wav,streaming:matches!(&runtime.voice,VoiceSynthesis::Native(_))})
                         .map_err(|e|e.to_string())?;
                     chunks=sequence+1;
                     Ok(())

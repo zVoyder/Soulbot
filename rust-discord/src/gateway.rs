@@ -108,6 +108,7 @@ pub async fn build_client_with_voice_and_memory_token(
         return Err(StartupError::EmptyConfiguration);
     }
     let (voice, endpoint, frames) = VoiceRuntime::new(config.owner, &config.guilds, voice_config);
+    voice.set_contact_store(memory.clone());
     let manager = voice.manager();
     let mut handler = Handler::new(config, engine);
     handler.voice = Some(voice);
@@ -135,6 +136,7 @@ pub async fn build_discovered_client(
     if owner == 0 { return Err(StartupError::EmptyConfiguration); }
     if token.trim().is_empty() { return Err(StartupError::MissingToken); }
     let (voice, endpoint, frames) = VoiceRuntime::discovered(owner);
+    voice.set_contact_store(memory.clone());
     let manager = voice.manager();
     let mut handler = Handler::new(GatewayConfig { owner, guilds: BTreeSet::new() }, engine);
     handler.discovered = true;
@@ -341,6 +343,10 @@ impl EventHandler for Handler {
             return;
         }
         if command.data.name == crate::memory::COMMAND_NAME {
+            #[cfg(feature="voice")]
+            let _contact_guard=if crate::memory::revokes_portable_contact(&command){
+                if let Some(voice)=&self.voice{Some(voice.contact_revocation_guard(command.user.id.get()).await)}else{None}
+            }else{None};
             if let Some(memory) = &self.memory {
                 crate::memory::dispatch(&ctx, command, memory.as_ref(), &self.capacity).await;
             }

@@ -27,3 +27,6 @@ pub mod character_memory;
 
 #[cfg(feature = "archive")]
 pub mod person_memory;
+
+#[cfg(feature = "profiles")]
+pub mod native_tts;

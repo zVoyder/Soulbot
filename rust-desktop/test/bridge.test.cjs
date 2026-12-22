@@ -17,11 +17,14 @@ class Element extends EventTarget {
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
 function preview(invoke, sidebarStored=null) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
-  let processor, elapsed=0, animationFrame=0, width=1000;
+  let processor, elapsed=0, animationFrame=0, width=1000, timerSeq=0;
+  const timers=new Map();
+  function advance(ms){elapsed+=ms;let ready;do{ready=[...timers.entries()].filter(([,timer])=>timer.at<=elapsed);for(const [id,timer] of ready){if(timers.delete(id))timer.callback();}}while(ready.length);}
   const stored=new Map();if(sidebarStored)stored.set("soulbot:sidebar",sidebarStored);
   const animationCallbacks=new Map();
   class Audio extends EventTarget {
-    async play(){calls.playing=this}
+    constructor(uri){super();this.uri=uri;}
+    async play(){calls.playing=this;(calls.played||=[]).push(this);}
     async setSinkId(id){calls.output=id}
     captureStream(){return {getAudioTracks:()=>[{}]}}
     pause(){this.paused=true}
@@ -56,12 +59,14 @@ function preview(invoke, sidebarStored=null) {
     ArrayBuffer,Uint8Array,DataView,Audio,HTMLMediaElement:Audio,URL,Blob,crypto:{randomUUID},performance:{now:()=>elapsed},
     requestAnimationFrame:callback=>{const id=++animationFrame;animationCallbacks.set(id,callback);return id;},
     cancelAnimationFrame:id=>animationCallbacks.delete(id),
+    setTimeout:(callback,delay)=>{const id=++timerSeq;timers.set(id,{callback,at:elapsed+delay});return id;},
+    clearTimeout:id=>timers.delete(id),
     document:{getElementById(id){const e=new Element();e.id=id;elements.set(id,e);return e;},createElement(){return new Element();}},
     Option:class{constructor(label,value){this.label=label;this.value=value;}},
     localStorage:{getItem:k=>k.endsWith(':output')?'speaker-test':stored.get(k)||null,setItem(k,v){stored.set(k,v)}},
   });
   sources.forEach(src=>vm.runInContext(src,sandbox));
-  return {commands,elements,events,sandbox,calls,stored,resize(next){width=next;window.dispatchEvent(new Event('resize'));},animate(){const pending=[...animationCallbacks.values()];animationCallbacks.clear();pending.forEach(cb=>cb());},frames(arr,count){
+  return {commands,elements,events,sandbox,calls,stored,advance,resize(next){width=next;window.dispatchEvent(new Event('resize'));},animate(){const pending=[...animationCallbacks.values()];animationCallbacks.clear();pending.forEach(cb=>cb());},frames(arr,count){
     for(let n=0;n<count;n++) { elapsed += arr.length / 48; processor.onaudioprocess({inputBuffer:{getChannelData:()=>arr}}); }
   },start:()=>vm.runInContext('start()',sandbox)};
 }
@@ -411,4 +416,71 @@ test('local profile and settings use editable local preference, never native cre
   assert.equal(el.get('workspace-settings').open,false);
   assert.equal(el.get('talk-advanced').open,true);
   assert.equal(shell.calls.mic,0);
+});
+
+function pcmPacket(seconds, sample=100, rate=24000) {
+  const size=Math.round(seconds*rate)*2, buffer=new ArrayBuffer(44+size),view=new DataView(buffer);
+  const tag=(offset,text)=>[...text].forEach((letter,i)=>view.setUint8(offset+i,letter.charCodeAt(0)));
+  tag(0,'RIFF');view.setUint32(4,36+size,true);tag(8,'WAVE');tag(12,'fmt ');view.setUint32(16,16,true);
+  view.setUint16(20,1,true);view.setUint16(22,1,true);view.setUint32(24,rate,true);view.setUint32(28,rate*2,true);view.setUint16(32,2,true);view.setUint16(34,16,true);
+  tag(36,'data');view.setUint32(40,size,true);
+  for(let offset=44;offset<44+size;offset+=2)view.setInt16(offset,sample,true);
+  return Array.from(new Uint8Array(buffer));
+}
+async function beginStream(shell){
+  await shell.start();await ticks();
+  shell.frames(new Float32Array(512).fill(.08),40);
+  shell.frames(new Float32Array(512),76);await ticks();
+  return shell.commands.find(([name])=>name==='talk')[1].requestId;
+}
+function sendPacket(shell,requestId,sequence,seconds,sample,streaming=true){
+  shell.events.get('soulbot:audio-chunk')({payload:{requestId,sequence,streaming,wav:pcmPacket(seconds,sample)}});
+}
+test('short streaming PCM packets merge without changing samples or selected sink; ack waits for entire block',async()=>{
+  let finish;
+  const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(resolve=>{finish=resolve}):undefined);
+  const id=await beginStream(shell);
+  sendPacket(shell,id,0,.16,100);await ticks();assert.equal(shell.calls.playing,undefined);
+  shell.advance(80);sendPacket(shell,id,1,.16,200);await ticks();assert.equal(shell.calls.playing,undefined);
+  shell.advance(80);sendPacket(shell,id,2,.16,300);await ticks();
+  const audio=shell.calls.playing;assert.ok(audio);assert.equal(shell.calls.output,'speaker-test');
+  const wav=new DataView(await (await fetch(audio.uri)).arrayBuffer());
+  assert.equal(wav.getUint32(40,true),.48*24000*2);
+  assert.equal(wav.getInt16(44,true),100);
+  assert.equal(wav.getInt16(44+.16*24000*2,true),200);
+  assert.equal(wav.getInt16(44+.32*24000*2,true),300);
+  sendPacket(shell,id,1,.16,999); // duplicate in currently playing block
+  finish({transcript:'Test',reply:'Reply',wav:[],chunks:3});await ticks();
+  assert.equal(shell.calls.played.length,1);
+  assert.doesNotMatch(shell.elements.get('status-message').textContent,/First audio/);
+  audio.dispatchEvent(new Event('playing'));assert.match(shell.elements.get('status-message').textContent,/First audio/);
+  audio.dispatchEvent(new Event('ended'));await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk_output_finished').length,1);
+  assert.equal(shell.calls.played.length,1);
+});
+test('initial wait is bounded and barge-in cancels buffered audio before playback',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(()=>{}):undefined);
+  const id=await beginStream(shell);
+  sendPacket(shell,id,0,.08,100);
+  shell.advance(249);await ticks();assert.equal(shell.calls.playing,undefined);
+  shell.advance(1);await ticks();assert.ok(shell.calls.playing);
+  const interrupted=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(()=>{}):undefined);
+  const id2=await beginStream(interrupted);
+  sendPacket(interrupted,id2,0,.08,100);
+  interrupted.frames(new Float32Array(512).fill(.08),24);await ticks();
+  interrupted.advance(1000);await ticks();
+  assert.equal(interrupted.calls.playing,undefined);
+  assert.ok(interrupted.commands.some(([name,body])=>name==='talk_interrupt'&&body.requestId===id2));
+});
+test('explicit whole-phrase WAV retains immediate playback while final stream flushes tiny remaining block',async()=>{
+  let finish;
+  const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(resolve=>{finish=resolve}):undefined);
+  const id=await beginStream(shell);
+  sendPacket(shell,id,0,.1,400,false);await ticks();assert.ok(shell.calls.playing);
+  shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
+  sendPacket(shell,id,1,.08,500,true);await ticks();assert.equal(shell.calls.played.length,1);
+  finish({transcript:'Test',reply:'Reply',wav:[],chunks:2});await ticks();
+  assert.equal(shell.calls.played.length,2);
+  shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
+  assert.ok(shell.commands.some(([name])=>name==='talk_output_finished'));
 });

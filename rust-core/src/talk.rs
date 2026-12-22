@@ -36,6 +36,14 @@ pub trait TalkRuntime: Send+Sync {
         Ok(reply)
     }
     fn synthesize(&self, text:&str, cancel:&AtomicBool)->Result<Vec<u8>,String>;
+    /// Engines capable of emitting live audio override this method. Legacy
+    /// engines deliver their whole phrase as one valid, independently playable
+    /// PCM WAV block. No partial audio is fabricated by the coordinator.
+    fn synthesize_stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
+        let wav=self.synthesize(text,cancel)?;
+        emit(&wav)
+    }
+
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -155,11 +163,20 @@ impl TalkCoordinator {
                     if text.is_empty(){return Ok(());}
                     self.verify(&job).map_err(|e|e.to_string())?;
                     if streamed_chunks==0{notify(TalkStage::Speaking,"");}
-                    let wav=runtime.synthesize(text,job.flags())?;
+                    let first=streamed_chunks;
+                    let mut phrase_bytes=0usize;
+                    runtime.synthesize_stream(text,job.flags(),&mut |wav|{
+                        self.verify(&job).map_err(|e|e.to_string())?;
+                        validate_wave(wav).map_err(|e|e.to_string())?;
+                        phrase_bytes=phrase_bytes.checked_add(wav.len()).filter(|n|*n<=8*1024*1024)
+                            .ok_or("Spoken phrase exceeded its bounded audio size.")?;
+                        if streamed_chunks>=4096{return Err("Too many speech blocks.".into())}
+                        emit(streamed_chunks,wav)?;
+                        streamed_chunks+=1;
+                        Ok(())
+                    })?;
                     self.verify(&job).map_err(|e|e.to_string())?;
-                    validate_wave(&wav).map_err(|e|e.to_string())?;
-                    emit(streamed_chunks,&wav)?;
-                    streamed_chunks+=1;
+                    if streamed_chunks==first{return Err("The voice engine produced no audio.".into())}
                     if !delivered.is_empty(){delivered.push(' ');}
                     delivered.push_str(text);
                     Ok(())

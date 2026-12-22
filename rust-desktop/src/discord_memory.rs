@@ -1,5 +1,6 @@
-//! Native ephemeral Discord memory adapter. No renderer controls, raw captions,
-//! shared-channel mentions or shared voice use this store.
+//! Native ephemeral Discord private-note adapter. Shared voice can access
+//! only a separately authorized, account-scoped first-contact marker; never
+//! notes, aliases or raw captions. No renderer or public mention access.
 use crate::update_service::ActivityLease;
 use async_trait::async_trait;
 use soulbot_core::character_memory::{
@@ -7,7 +8,7 @@ use soulbot_core::character_memory::{
 };
 use soulbot_core::{ChatMessage, TalkRuntime};
 use soulbot_discord::memory::{
-    MemoryAction, MemoryGateway, MemoryReply, MemoryRequest, MemoryScope, PrivateContext, ReplyFence,
+    MemoryAction, MemoryGateway, MemoryReply, MemoryRequest, MemoryScope, PrivateContext, ReplyFence,ContactIdentity,ContactMarker,
 };
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -148,6 +149,33 @@ impl DiscordMemory {
 
 #[async_trait]
 impl MemoryGateway for DiscordMemory {
+    async fn contact_marker(&self,id:ContactIdentity)->Option<ContactMarker>{
+        let service=self.clone();
+        tokio::task::spawn_blocking(move||{
+            if !service.live.load(Ordering::Acquire){return None;}
+            let row=service.store.with(false,|db|db.familiarity(&service.persona,contact_delivery(id))).ok().flatten()?;
+            Some(ContactMarker{enabled:row.enabled,known:row.known,revision:row.revision})
+        }).await.ok().flatten()
+    }
+    async fn set_contact_enabled(&self,id:ContactIdentity,enabled:bool)->Option<ContactMarker>{
+        let service=self.clone();
+        tokio::task::spawn_blocking(move||{
+            if !service.live.load(Ordering::Acquire){return None;}
+            let row=service.store.with(enabled,|db|db.set_familiarity(&service.persona,contact_delivery(id),enabled)).ok()?;
+            // An absent marker means a forget with nothing stored succeeded,
+            // not a new opt-in. Never fabricate a known/enabled value.
+            if let Some(row)=row{Some(ContactMarker{enabled:row.enabled,known:row.known,revision:row.revision})}
+            else if !enabled{Some(ContactMarker{enabled:false,known:false,revision:0})}
+            else{None}
+        }).await.ok().flatten()
+    }
+    async fn remember_contact(&self,id:ContactIdentity,revision:i64)->bool{
+        let service=self.clone();
+        tokio::task::spawn_blocking(move||{
+            if !service.live.load(Ordering::Acquire){return false;}
+            service.store.with(false,|db|db.remember_contact(&service.persona,contact_delivery(id),revision)).unwrap_or(false)
+        }).await.unwrap_or(false)
+    }
     async fn execute(&self, context:PrivateContext, request:MemoryRequest)->MemoryReply {
         let service=self.clone();
         let cancel=CancelOnDrop(Arc::new(AtomicBool::new(false)));
@@ -170,6 +198,9 @@ impl MemoryGateway for DiscordMemory {
     }
 }
 
+fn contact_delivery(id:ContactIdentity)->Delivery{
+    Delivery::DiscordEphemeral{account:id.account(),guild:id.guild(),channel:id.channel()}
+}
 async fn host_closing(live:&AtomicBool) {
     while live.load(Ordering::Acquire) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

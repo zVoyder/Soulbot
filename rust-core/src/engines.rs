@@ -454,6 +454,7 @@ const MAX_LLAMA_JSON: usize = 256 * 1024;
 #[derive(Clone, Debug)]
 pub struct LlamaConfig {
     pub executable:PathBuf,
+    pub accelerated_executable:Option<PathBuf>,
     pub model:PathBuf,
     pub model_id:String,
     pub context_size:Option<usize>,
@@ -629,6 +630,7 @@ pub struct LlamaRuntime {
     config:LlamaConfig,
     client:Client,
     server:Mutex<Option<LlamaProcess>>,
+    acceleration_failed:AtomicBool,
 }
 impl LlamaRuntime {
     pub fn new(config:LlamaConfig) -> Result<Self, EngineError> {
@@ -642,7 +644,7 @@ impl LlamaRuntime {
         }
         let client=Client::builder().no_proxy().redirect(Policy::none()).timeout(LLAMA_REPLY_TIMEOUT).build()
             .map_err(|_|EngineError::Configuration("Could not initialize the local llama HTTP client."))?;
-        Ok(Self{config,client,server:Mutex::new(None)})
+        Ok(Self{config,client,server:Mutex::new(None),acceleration_failed:AtomicBool::new(false)})
     }
     fn lock(&self,cancel:&AtomicBool)->Result<MutexGuard<'_,Option<LlamaProcess>>,EngineError>{
         loop {
@@ -656,7 +658,17 @@ impl LlamaRuntime {
     }
     fn start(&self,cancel:&AtomicBool)->Result<LlamaProcess,EngineError>{
         check_cancel(cancel)?;
-        let executable=local_file(&self.config.executable,"Configure an absolute, accessible local llama-server executable.")?;
+        if let Some(executable)=self.config.accelerated_executable.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){
+            match self.start_executable(executable,true,cancel){
+                Ok(process)=>return Ok(process),
+                Err(_)=>{check_cancel(cancel)?;self.acceleration_failed.store(true,Ordering::Release);}
+            }
+        }
+        self.start_executable(&self.config.executable,false,cancel)
+    }
+    fn start_executable(&self,path:&Path,accelerated:bool,cancel:&AtomicBool)->Result<LlamaProcess,EngineError>{
+        check_cancel(cancel)?;
+        let executable=local_file(path,"Configure an absolute, accessible local llama-server executable.")?;
         let model=local_file(&self.config.model,"Configure an absolute, accessible local GGUF model.")?;
         let scratch=Scratch::new()?;
         let key_path=scratch.0.join("local.key");
@@ -675,11 +687,14 @@ impl LlamaRuntime {
             .arg("--ctx-size").arg(self.config.context_size.unwrap_or(4096).to_string())
             .args(["--host","127.0.0.1","--port"]).arg(port.to_string()).arg("--api-key-file")
             .arg(key_path).arg("--no-webui");
+        // The pinned Vulkan build uses device-aware fitting. CPU remains an
+        // independent executable and cannot accidentally use an untrusted backend.
+        if accelerated {cmd.args(["--n-gpu-layers","auto","--fit","on"]);}
         let mut child=Running(cmd.spawn().map_err(|e|io_at("Could not launch local llama-server",e))?);
         let start=Instant::now();
         loop {
             check_cancel(cancel)?;
-            if start.elapsed()>=LLAMA_START_TIMEOUT { return Err(EngineError::TimedOut("llama-server startup")); }
+            if start.elapsed()>=if accelerated{Duration::from_secs(20)}else{LLAMA_START_TIMEOUT} { return Err(EngineError::TimedOut("llama-server startup")); }
             if let Some(status)=child.0.try_wait().map_err(|e|io_at("Could not check local llama-server",e))?{
                 return Err(EngineError::Exit{engine:"llama-server",code:status.code()});
             }

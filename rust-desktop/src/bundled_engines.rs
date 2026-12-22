@@ -16,6 +16,8 @@ const PE32_PLUS: u16 = 0x020b;
 pub struct EnginePaths {
     pub whisper: PathBuf,
     pub llama: PathBuf,
+    pub llama_accelerated: Option<PathBuf>,
+    pub native_tts:Option<PathBuf>,
     pub piper: PathBuf,
 }
 
@@ -73,7 +75,11 @@ impl EnginePaths {
         directory(&phonemes, "Piper phoneme data")?;
         file(&phonemes.join("phondata"), "Piper phoneme data")?;
 
-        Ok(Self { whisper, llama, piper })
+        // Optional isolated official Vulkan asset. A missing or malformed
+        // acceleration tree must never block the known CPU engine.
+        let llama_accelerated=engine(&engines,"llama-vulkan","llama-server.exe","llama-server Vulkan").ok();
+        let native_tts=engine(&engines,"qwentts","soulbot-qwentts-sidecar.exe","Native Qwen speech").ok();
+        Ok(Self { whisper, llama, llama_accelerated, native_tts,piper })
     }
 }
 

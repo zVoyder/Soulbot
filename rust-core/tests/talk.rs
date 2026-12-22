@@ -133,3 +133,30 @@ fn streaming_speaks_a_complete_phrase_before_model_finishes() {
     assert_eq!(result.reply,"This is the first spoken sentence. Another sentence.");
     assert!(result.wav.is_empty());
 }
+
+#[test]
+fn actual_subphrase_audio_is_emitted_as_generated_and_cancelled_immediately(){
+    struct Live { sent:AtomicBool, completed:AtomicBool }
+    impl TalkRuntime for Live{
+        fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok("test".into())}
+        fn reply(&self,_:&[ChatMessage],_:&AtomicBool)->Result<String,String>{Ok("A real streaming sentence.".into())}
+        fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{panic!("must not wait for full audio")}
+        fn synthesize_stream(&self,_:&str,_:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
+            emit(&wave())?;assert!(self.sent.load(Ordering::Acquire));
+            emit(&wave())?;self.completed.store(true,Ordering::Release);Ok(())
+        }
+    }
+    let runtime=Live{sent:AtomicBool::new(false),completed:AtomicBool::new(false)};
+    let coordinator=TalkCoordinator::new();let mut blocks=Vec::new();
+    let reply=coordinator.talk_streaming(&runtime,"live",&wave(),"",|_,_|{},&mut |seq,_|{
+        assert!(!runtime.completed.load(Ordering::Acquire));
+        blocks.push(seq);runtime.sent.store(true,Ordering::Release);Ok(())
+    }).unwrap();
+    assert_eq!(blocks,vec![0,1]);assert!(reply.wav.is_empty());
+    runtime.sent.store(false,Ordering::Release);runtime.completed.store(false,Ordering::Release);
+    let mut count=0;
+    let result=coordinator.talk_streaming(&runtime,"interrupt",&wave(),"",|_,_|{},&mut |_,_|{
+        count+=1;runtime.sent.store(true,Ordering::Release);coordinator.interrupt("interrupt");Ok(())
+    });
+    assert!(result.is_err());assert_eq!(count,1);assert!(!runtime.completed.load(Ordering::Acquire));
+}

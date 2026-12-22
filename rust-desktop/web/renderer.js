@@ -233,6 +233,7 @@ function settleNativeTurn(session, method, requestId, parameters={}) {
 function stopTurn(endSession = false, session = capture) {
   void cancelPreview(session);
   const requestId = active?.id ?? playback?.requestId ?? (endSession ? session?.lastRequestId : undefined);
+  clearPlayoutTimer(active);
   active = undefined;
   if (endSession) {
     // capture_end releases the native session; keep an immediate cancellation for
@@ -307,29 +308,50 @@ function errorMessage(error) {
 // It does not replace the output route or bypass the selected output device.
 // If the WebView lacks captureStream, derive the envelope from the actual
 // PCM WAV at the current playback position instead.
-function pcmEnvelope(wav) {
+function parsePcmWave(wav){
   try {
     const view=ArrayBuffer.isView(wav)?new DataView(wav.buffer,wav.byteOffset,wav.byteLength):new DataView(wav);
-    if(view.byteLength<44||view.getUint32(0)!==0x52494646)return null;
-    let channels=0, sampleRate=0, bits=0, dataStart=0,dataLength=0;
+    if(view.byteLength<44||view.getUint32(0)!==0x52494646||view.getUint32(8)!==0x57415645||view.getUint32(4,true)!==view.byteLength-8)return null;
+    let format,data;
     for(let offset=12;offset+8<=view.byteLength;){
-      const tag=view.getUint32(offset),size=view.getUint32(offset+4,true);
-      if(offset+8+size>view.byteLength)return null;
-      if(tag===0x666d7420&&size>=16&&view.getUint16(offset+8,true)===1){
-        channels=view.getUint16(offset+10,true);sampleRate=view.getUint32(offset+12,true);bits=view.getUint16(offset+22,true);
+      const tag=view.getUint32(offset),size=view.getUint32(offset+4,true),start=offset+8;
+      if(start+size>view.byteLength)return null;
+      if(tag===0x666d7420&&size>=16&&view.getUint16(start,true)===1){
+        if(format)return null;
+        const channels=view.getUint16(start+2,true),rate=view.getUint32(start+4,true),align=view.getUint16(start+12,true);
+        if(![1,2].includes(channels)||rate<8000||rate>48000||view.getUint16(start+14,true)!==16||align!==channels*2||view.getUint32(start+8,true)!==rate*align)return null;
+        format={channels,rate,align};
       }
-      if(tag===0x64617461){dataStart=offset+8;dataLength=size;break;}
-      offset+=8+size+(size%2);
+      if(tag===0x64617461){if(data)return null;data=new Uint8Array(view.buffer,view.byteOffset+start,size);}
+      offset=start+size+(size%2);
     }
-    if(!channels||!sampleRate||bits!==16||!dataStart)return null;
-    return time=>{
-      const from=Math.max(0,Math.floor(time*sampleRate)*channels*2);
-      const end=Math.min(dataLength,from+Math.floor(sampleRate*.045)*channels*2);
-      let sum=0,count=0;
-      for(let i=from;i+1<end;i+=2){const sample=view.getInt16(dataStart+i,true)/32768;sum+=sample*sample;count++;}
-      return count?Math.sqrt(sum/count):0;
-    };
+    if(!format||!data?.length||data.length%format.align)return null;
+    return {...format,data,seconds:data.byteLength/(format.rate*format.align)};
   }catch{return null;}
+}
+function joinPcmWaves(packets){
+  if(packets.length===1)return packets[0].wav;
+  const {channels,rate,align}=packets[0].pcm;
+  const size=packets.reduce((sum,packet)=>sum+packet.pcm.data.byteLength,0);
+  const buffer=new ArrayBuffer(44+size),view=new DataView(buffer),bytes=new Uint8Array(buffer);
+  const tag=(offset,value)=>[...value].forEach((letter,index)=>view.setUint8(offset+index,letter.charCodeAt(0)));
+  tag(0,'RIFF');view.setUint32(4,36+size,true);tag(8,'WAVE');tag(12,'fmt ');view.setUint32(16,16,true);
+  view.setUint16(20,1,true);view.setUint16(22,channels,true);view.setUint32(24,rate,true);
+  view.setUint32(28,rate*align,true);view.setUint16(32,align,true);view.setUint16(34,16,true);
+  tag(36,'data');view.setUint32(40,size,true);
+  let offset=44;for(const packet of packets){bytes.set(packet.pcm.data,offset);offset+=packet.pcm.data.byteLength;}
+  return bytes;
+}
+function pcmEnvelope(wav) {
+  const pcm=parsePcmWave(wav);if(!pcm)return null;
+  const view=new DataView(pcm.data.buffer,pcm.data.byteOffset,pcm.data.byteLength);
+  return time=>{
+    const from=Math.max(0,Math.floor(time*pcm.rate)*pcm.align);
+    const end=Math.min(view.byteLength,from+Math.floor(pcm.rate*.045)*pcm.align);
+    let sum=0,count=0;
+    for(let i=from;i+1<end;i+=2){const sample=view.getInt16(i,true)/32768;sum+=sample*sample;count++;}
+    return count?Math.sqrt(sum/count):0;
+  };
 }
 function meterPlayback(audio,wav,session,version) {
   if(typeof requestAnimationFrame!=='function')return ()=>{};
@@ -403,33 +425,83 @@ async function playWave(wav, session, requestId, turn, onComplete) {
   }
 }
 
+function clearPlayoutTimer(turn){
+  if(turn?.bufferTimer!==undefined&&turn.bufferTimer!==null){
+    if(typeof clearTimeout==='function')clearTimeout(turn.bufferTimer);
+    turn.bufferTimer=null;
+  }
+}
+function failPlayout(turn,message){
+  if(active!==turn)return;
+  clearPlayoutTimer(turn);active=undefined;stopAudio();
+  settleNativeTurn(turn.session,'stop',turn.id);show('error',message);
+}
+function streamingBlock(turn){
+  const first=turn.chunks.get(turn.nextSequence);
+  if(!first)return null;
+  if(!first.streaming||!first.pcm)return {wav:first.wav,count:1};
+  const packets=[first];let duration=first.pcm.seconds;
+  const initial=turn.completedBlocks===0;
+  const slow=turn.packetRate!==null&&turn.packetRate<.9;
+  // Small PCM packets should not each incur a new media element, sink
+  // change, and WAV decode. Start with a short bounded prebuffer; later
+  // stitch larger blocks, increasing the target after a real underrun.
+  const target=initial?(slow?.58:.42):Math.min(1.35,(slow?.88:.60)+Math.min(.4,turn.underruns*.16));
+  const waitLimit=initial?(slow?340:250):Math.min(550,330+turn.underruns*70);
+  let boundary=false;
+  while(duration<target+0.42&&duration<1.65){
+    const next=turn.chunks.get(turn.nextSequence+packets.length);
+    if(!next)break;
+    if(!next.streaming||!next.pcm||next.pcm.rate!==first.pcm.rate||next.pcm.channels!==first.pcm.channels){boundary=true;break;}
+    if(duration+next.pcm.seconds>1.85)break;
+    packets.push(next);duration+=next.pcm.seconds;
+  }
+  const final=turn.expectedChunks!==null&&turn.nextSequence+packets.length>=turn.expectedChunks;
+  const now=monotonicNow();
+  if(turn.bufferSince===null)turn.bufferSince=now;
+  const waiting=now-turn.bufferSince;
+  if(duration<target&&!final&&!boundary&&waiting<waitLimit&&typeof setTimeout==='function'){
+    clearPlayoutTimer(turn);
+    turn.bufferTimer=setTimeout(()=>{turn.bufferTimer=null;pumpStream(turn);},Math.max(1,waitLimit-waiting));
+    return null;
+  }
+  return {wav:joinPcmWaves(packets),count:packets.length};
+}
 function pumpStream(turn) {
   const {session,id}=turn;
   if(active!==turn || session!==capture || playback) return;
-  const wave=turn.chunks.get(turn.nextSequence);
-  if(wave) {
-    turn.chunks.delete(turn.nextSequence);
-    void playWave(wave,session,id,turn,(stage,message)=>{
+  const block=streamingBlock(turn);
+  if(block) {
+    clearPlayoutTimer(turn);turn.bufferSince=null;
+    const start=turn.nextSequence,end=start+block.count;
+    for(let seq=start;seq<end;seq++){
+      turn.queuedBytes-=turn.chunks.get(seq)?.wav.byteLength||0;
+      turn.chunks.delete(seq);
+    }
+    // A duplicated event for a packet already merged into this in-flight
+    // block must not re-enter the queue.
+    turn.playingThrough=end;turn.starved=false;
+    void playWave(block.wav,session,id,turn,(stage,message)=>{
       if(active!==turn || session!==capture)return;
-      if(stage==='error'){
-        active=undefined; settleNativeTurn(session,'stop',id); show(stage,message); return;
+      if(stage==='error'){failPlayout(turn,message);return;}
+      turn.nextSequence=end;turn.completedBlocks++;
+      if(!turn.chunks.has(end)&&(turn.expectedChunks===null||end<turn.expectedChunks)&&!turn.starved){
+        turn.starved=true;turn.underruns++;
       }
-      turn.nextSequence++;
       pumpStream(turn);
-      if(!playback && active===turn)show('thinking','Preparing the next part of the reply.');
+      if(!playback && active===turn)show('thinking','Buffering the next part of the reply.');
     }).then(ok=>{
-      if(!ok && active===turn && session===capture && !playback) {
-        active=undefined; settleNativeTurn(session,'stop',id); show('error','A reply audio chunk was invalid.');
-      }
+      if(!ok && active===turn && session===capture && !playback)failPlayout(turn,'A reply audio chunk was invalid.');
     });
     return;
   }
   if(turn.expectedChunks!==null && turn.nextSequence===turn.expectedChunks){
-    active=undefined;
+    clearPlayoutTimer(turn);active=undefined;
     settleNativeTurn(session,'outputFinished',id);
     show('listening','Listening for your next turn.');
   }
 }
+
 async function submit(session, segment) {
   if (session !== capture) return;
   const previewCancelled=cancelPreview(session);
@@ -444,7 +516,7 @@ async function submit(session, segment) {
   }
   const wav = wavFromChunks(segment.parts, session.context.sampleRate);
   const id = crypto.randomUUID();
-  const turn = {id, session, captionShown:false, speechEndedAt: segment.lastVoicedAt, chunks:new Map(), nextSequence:0, expectedChunks:null, firstPlaying:false, phase:"transcribing", resumeSegment:segment};
+  const turn = {id, session, captionShown:false, speechEndedAt: segment.lastVoicedAt, chunks:new Map(), nextSequence:0, playingThrough:0, expectedChunks:null, queuedBytes:0, completedBlocks:0, bufferSince:null, bufferTimer:null, underruns:0, starved:false, packetRate:null, lastPacketAt:null, lastPacketSequence:-1, firstPlaying:false, phase:"transcribing", resumeSegment:segment};
   session.lastLatencyMs = undefined;
   session.lastRequestId = id;
   active = turn;
@@ -458,6 +530,7 @@ async function submit(session, segment) {
     if(!turn.captionShown)append('user', reply?.transcript);
     append('soulbot', reply?.reply);
     if(Number.isSafeInteger(reply?.chunks) && reply.chunks>0) {
+      if(reply.chunks>4096){failPlayout(turn,'The reply exceeded the local audio packet limit.');return;}
       turn.expectedChunks=reply.chunks;
       pumpStream(turn);
       return;
@@ -469,7 +542,7 @@ async function submit(session, segment) {
     }
   } catch (error) {
     if (active === turn && session === capture) {
-      active = undefined;
+      clearPlayoutTimer(turn);active = undefined;
       stopAudio();
       settleNativeTurn(session,'stop',id);
       show('error', errorMessage(error));
@@ -684,8 +757,20 @@ const unsub = api?.onStatus?.(event => {
 });
 const unsubChunks=api?.onAudioChunk?.(event=>{
   const turn=active;
-  if(!turn || event.requestId!==turn.id || !Number.isSafeInteger(event.sequence) || event.sequence<turn.nextSequence || event.sequence>256 || !event.wav?.byteLength)return;
-  if(!turn.chunks.has(event.sequence))turn.chunks.set(event.sequence,event.wav);
+  if(!turn || event.requestId!==turn.id || !Number.isSafeInteger(event.sequence) || event.sequence<Math.max(turn.nextSequence,turn.playingThrough) || event.sequence>=4096 || !event.wav?.byteLength)return;
+  if(turn.chunks.has(event.sequence))return;
+  if(turn.queuedBytes+event.wav.byteLength>32*1024*1024){failPlayout(turn,'The reply exceeded the local audio buffer limit.');return;}
+  const pcm=parsePcmWave(event.wav);
+  const streaming=event.streaming===true||(event.streaming!==false&&!!pcm&&pcm.seconds<.7);
+  if(streaming&&pcm&&event.sequence>turn.lastPacketSequence){
+    const now=monotonicNow();
+    if(turn.lastPacketAt!==null){
+      const interval=Math.max(.025,(now-turn.lastPacketAt)/1000),speed=Math.min(4,Math.max(.1,pcm.seconds/interval));
+      turn.packetRate=turn.packetRate===null?speed:turn.packetRate*.7+speed*.3;
+    }
+    turn.lastPacketAt=now;turn.lastPacketSequence=event.sequence;
+  }
+  turn.chunks.set(event.sequence,{wav:event.wav,pcm,streaming});turn.queuedBytes+=event.wav.byteLength;
   pumpStream(turn);
 });
 const unsubTrayStop = api?.onStopListening?.(() => stopAll());

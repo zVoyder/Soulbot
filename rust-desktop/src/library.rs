@@ -1,10 +1,11 @@
 use crate::update_service::ActivityLease;
 use crate::qwen_speech::{Choice, ManagedSpeech};
+use crate::bundled_engines::EnginePaths;
 use serde::Serialize;
 use soulbot_core::{
     catalogue::{InstallStatus, InstalledModel, ModelCatalogue, ModelKind, ModelPackage},
     profiles::{Profile, ProfileDraft, ProfileSnapshot, ProfileStore, PortableCharacter, PortableNote, PortableOwnerMemory},
-    qwen_provider::{Kind as SpeechKind, QwenSpeechWorker},
+    qwen_provider::{Kind as SpeechKind, QwenSpeechWorker, SPEAKERS},
     voice_clone::{VoiceStore,VoiceInfo,VoiceReference,is_clone_id},
 };
 use std::{
@@ -43,6 +44,8 @@ pub struct Library {
     catalogue: ModelCatalogue,
     models_dir: PathBuf,
     speech: ManagedSpeech,
+    native_bin:Option<PathBuf>,
+    native_cache:PathBuf,
     voices:Mutex<VoiceStore>,
     downloads: Mutex<HashMap<String, Download>>,
     failures: Mutex<HashMap<String, String>>,
@@ -50,6 +53,11 @@ pub struct Library {
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+pub const NATIVE_TTS_PACK:&str="qwen-native-tts-0.6b-q4";
+pub fn native_speaker(id:&str)->Option<&'static str>{
+    SPEAKERS.iter().copied().find(|speaker|id==format!("qwen-native-fast-{}",speaker.to_ascii_lowercase()))
+}
+fn native_voice_id(speaker:&str)->String{format!("qwen-native-fast-{}",speaker.to_ascii_lowercase())}
 fn kind_name(kind: ModelKind) -> &'static str {
     match kind {
         ModelKind::Llm => "llm",
@@ -61,11 +69,15 @@ impl Library {
     pub fn open(root: PathBuf, resources:Option<PathBuf>) -> Result<Self, String> {
         let mut profiles=ProfileStore::open(root.join("characters.json"))?;
         profiles.seed_souly(include_bytes!("../assets/soul-mascot.png"))?;
+        let native_bin=if option_env!("SOULBOT_NATIVE_QWENTTS_TESTED")==Some("1"){
+            resources.as_ref().and_then(|path|EnginePaths::from_resources(path).ok()).and_then(|paths|paths.native_tts)
+        }else{None};
         Ok(Self {
             profiles: Mutex::new(profiles),
             catalogue: ModelCatalogue::bundled().map_err(|e| e.to_string())?,
             models_dir: root.join("models"),
             speech: ManagedSpeech::new(root.join("speech-providers"),resources),
+            native_bin,native_cache:root.join("native-speech-cache"),
             voices:Mutex::new(VoiceStore::new(root.join("voice-studio"))),
             downloads: Mutex::default(),
             failures: Mutex::default(),
@@ -87,7 +99,7 @@ impl Library {
                     ModelKind::Tts=>Choice::lookup(id,SpeechKind::Tts).is_some(),
                     ModelKind::Llm=>false,
                 };
-                if !qwen&&!self.catalogue.package(id).is_some_and(|p|p.kind==kind){
+                if !(qwen||kind==ModelKind::Tts&&native_speaker(id).is_some())&&!self.catalogue.package(id).is_some_and(|p|p.kind==kind){
                     return Err("The character references an unknown package. Update Soulbot before importing.".into())
                 }
             }
@@ -100,6 +112,11 @@ impl Library {
     pub fn save(&self, draft: ProfileDraft) -> Result<ProfileSnapshot, String> {
         for (requested, kind) in [(&draft.model_id, ModelKind::Llm), (&draft.stt_id, ModelKind::Stt), (&draft.voice_id, ModelKind::Tts)] {
             if let Some(id) = requested.as_ref().filter(|v| !v.is_empty()) {
+                if kind==ModelKind::Tts&&native_speaker(id).is_some(){
+                    if !self.native_ready(){return Err("Install the verified Native Qwen fast voice package first.".into())}
+                    continue;
+                }
+                if id==NATIVE_TTS_PACK{return Err("Choose one of the installed Native Qwen voices.".into())}
                 if kind==ModelKind::Tts&&is_clone_id(id){
                     if !self.speech.ready(Choice::clone_base())||!locked(&self.voices).list()?.iter().any(|v|v.id==*id){
                         return Err("Choose an existing Voice Studio voice and install its Base package.".into())
@@ -127,7 +144,10 @@ impl Library {
         locked(&self.profiles).avatar(id, data)
     }
     pub fn models(&self) -> Vec<ModelView> {
-        let mut items = self.catalogue.packages().iter().map(|package| self.view(package)).collect::<Vec<_>>();
+        let mut items = self.catalogue.packages().iter().filter(|package|package.id!=NATIVE_TTS_PACK||self.native_bin.is_some()).map(|package| self.view(package)).collect::<Vec<_>>();
+        if self.native_ready(){
+            items.extend(SPEAKERS.iter().map(|&speaker|self.native_view(speaker)));
+        }
         self.speech.refresh(&AtomicBool::new(false));
         items.extend(self.speech.catalogue().into_iter().map(|choice|self.qwen_view(choice)));
         if self.speech.ready(Choice::clone_base()){
@@ -137,6 +157,20 @@ impl Library {
             }
         }
         items
+    }
+    pub fn native_ready(&self)->bool {self.native_bin.is_some()&&matches!(self.catalogue.status(&self.models_dir,NATIVE_TTS_PACK),Ok(InstallStatus::Installed))}
+    fn native_view(&self,speaker:&str)->ModelView{
+        ModelView{id:native_voice_id(speaker),kind:"tts",title:format!("Qwen Native · {speaker} (fast)") ,
+            license:"Apache-2.0 (converted model)".into(),bytes:0,status:"installed",received_bytes:None,message:None,
+            routing_preset:Some("fast".into()),languages:["it","en","zh","ja","ko","de","fr","ru","pt","es"].into_iter().map(str::to_owned).collect()}
+    }
+    pub fn native_engine(&self,cancel:&AtomicBool)->Result<(PathBuf,PathBuf,PathBuf,PathBuf),String>{
+        let exe=self.native_bin.clone().ok_or("The native voice engine has not been qualified for this release.")?;
+        let pack=self.resolve(NATIVE_TTS_PACK,ModelKind::Tts,cancel)?;
+        let codec=pack.config_file.ok_or("Native voice tokenizer is missing.")?;
+        // Directory belongs to app data; the worker independently validates ancestors.
+        std::fs::create_dir_all(&self.native_cache).map_err(|_|"Cannot create the native voice cache.")?;
+        Ok((exe,pack.primary_model,codec,self.native_cache.clone()))
     }
     pub fn studio_snapshot(&self)->Result<VoiceStudioSnapshot,String>{
         let available=self.speech.ready(Choice::clone_base())||self.speech.refresh_clone(&AtomicBool::new(false));
@@ -246,10 +280,16 @@ impl Library {
                 "soulbot:model-update",
                 self.view(pkg),
             );
+            if id==NATIVE_TTS_PACK&&self.native_ready(){
+                for &speaker in SPEAKERS{
+                    let _=window.emit_to(tauri::EventTarget::webview_window(super::MAIN_WINDOW),"soulbot:model-update",self.native_view(speaker));
+                }
+            }
         }
     }
     pub fn start(self: &Arc<Self>, window: WebviewWindow, id: String, activity: ActivityLease) -> Result<(), String> {
         if let Some(choice)=Self::qwen_choice(&id){return self.start_qwen(window,choice,activity);}
+        if id==NATIVE_TTS_PACK&&self.native_bin.is_none(){return Err("This release has no verified native Qwen engine.".into())}
         if self.catalogue.package(&id).is_none() {
             return Err("Choose a model from the Soulbot catalogue.".into());
         }
@@ -318,7 +358,7 @@ impl Library {
     }
 
     pub fn installed_default(&self,kind:ModelKind,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
-        if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==kind
+        if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==kind&&p.id!=NATIVE_TTS_PACK
             &&matches!(self.catalogue.status(&self.models_dir,&p.id),Ok(InstallStatus::Installed))){
             self.resolve(&pkg.id,kind,cancel).map(Some)
         }else{Ok(None)}

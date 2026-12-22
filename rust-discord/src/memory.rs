@@ -1,5 +1,6 @@
-//! Memory is a separate, ephemeral Discord slash flow. Public mentions,
-//! regular /ask, and voice capture cannot access this adapter.
+//! Private notes are a separate ephemeral Discord slash flow. Public mentions,
+//! ordinary /ask and voice cannot read private notes. The distinct optional
+//! familiarity methods expose only a consent-fenced first-contact boolean.
 use serenity::all::{
     CommandDataOption, CommandDataOptionValue, CommandInteraction, CommandOptionType, Context,
     CreateCommand, CreateCommandOption, CreateInteractionResponse, CreateInteractionResponseMessage,
@@ -49,6 +50,22 @@ impl PrivateContext {
     pub fn channel(self) -> u64 { self.channel }
 }
 
+/// Authenticated Discord account identity for the separate first-contact
+/// marker. Only gateway/voice adapters can construct it. Its API cannot
+/// fetch notes, aliases, transcripts or other private data.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ContactIdentity(PrivateContext);
+impl ContactIdentity {
+    pub(crate) fn new(account:u64,guild:u64,channel:u64)->Option<Self>{
+        (account!=0&&guild!=0&&channel!=0).then_some(Self(PrivateContext{account,guild,channel}))
+    }
+    pub fn account(self)->u64{self.0.account}
+    pub fn guild(self)->u64{self.0.guild}
+    pub fn channel(self)->u64{self.0.channel}
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ContactMarker { pub enabled:bool,pub known:bool,pub revision:i64 }
+
 #[async_trait]
 pub trait ReplyFence: Send + Sync {
     /// Called directly before editing the private reply, after inference.
@@ -85,6 +102,11 @@ impl MemoryReply {
 #[async_trait]
 pub trait MemoryGateway: Send + Sync + 'static {
     async fn execute(&self, context: PrivateContext, request: MemoryRequest) -> MemoryReply;
+    // Optional separate durable contact adapter; unsupported hosts safely
+    // retain only the transient contact indicator.
+    async fn contact_marker(&self,_identity:ContactIdentity)->Option<ContactMarker>{None}
+    async fn set_contact_enabled(&self,_identity:ContactIdentity,_enabled:bool)->Option<ContactMarker>{None}
+    async fn remember_contact(&self,_identity:ContactIdentity,_revision:i64)->bool{false}
 }
 
 pub(crate) fn registration() -> CreateCommand {
@@ -142,6 +164,12 @@ fn parse(options: &[CommandDataOption]) -> Option<MemoryRequest> {
         _ => return None,
     };
     Some(MemoryRequest {scope,action})
+}
+
+#[cfg(feature="voice")]
+pub(crate) fn revokes_portable_contact(command:&CommandInteraction)->bool{
+    !command.user.bot&&matches!(parse(&command.data.options),
+        Some(MemoryRequest{scope:MemoryScope::PortablePersonal,action:MemoryAction::DisableAndErase}))
 }
 
 /// Never call the memory adapter until Discord accepts an ephemeral response.

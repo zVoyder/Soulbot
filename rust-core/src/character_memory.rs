@@ -104,6 +104,12 @@ impl Recall {
     pub fn notes(&self) -> &[MemoryNote] {&self.notes}
 }
 
+/// Minimal, account-bound first-contact marker. No display name, room, time,
+/// transcript, inferred trait or private note is included. The revision is a
+/// consent fence, not an identity or confidence assertion.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Familiarity { pub enabled:bool,pub known:bool,pub revision:i64 }
+
 pub struct CharacterMemory {db:Connection}
 impl CharacterMemory {
     /// Caller supplies a trusted OS-user app-data path, not a remote link or an
@@ -141,6 +147,14 @@ impl CharacterMemory {
                label TEXT NOT NULL, summary TEXT NOT NULL,
                PRIMARY KEY(persona,principal,bucket,label),
                FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS discord_voice_familiarity(
+               persona TEXT NOT NULL,principal TEXT NOT NULL,bucket TEXT NOT NULL CHECK(bucket='personal'),
+               enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),
+               known INTEGER NOT NULL CHECK(known IN(0,1)),
+               revision INTEGER NOT NULL CHECK(revision>0),
+               PRIMARY KEY(persona,principal,bucket),
+               FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
              ) WITHOUT ROWID;"
         )?;
         Ok(Self{db})
@@ -160,9 +174,58 @@ impl CharacterMemory {
         if !enabled {
             tx.execute("DELETE FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3",
                 params![key.persona,key.principal,key.bucket])?;
+            // Revoking portable private consent also erases its separate
+            // optional public first-contact marker. Retain a revision
+            // tombstone so an old in-flight conversation cannot recreate it.
+            if scope==Scope::PortablePersonal {
+                tx.execute("UPDATE discord_voice_familiarity SET enabled=0,known=0,revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket=?3",
+                    params![key.persona,key.principal,key.bucket])?;
+            }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Separate explicit familiarity preference from a trusted Discord
+    /// interaction, never implicit private-memory or live-transcription opt-in.
+    pub fn set_familiarity(&mut self,persona:&str,delivery:Delivery,enabled:bool)->Result<Option<Familiarity>,MemoryError>{
+        let k=access(persona,delivery,Scope::PortablePersonal)?;
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Enabling requires still-current portable private-memory consent.
+        // Forget can also be requested when that consent is absent/revoked.
+        if enabled&&revision(&tx,&k)?.is_none(){return Err(MemoryError::Unavailable);}
+        if enabled {
+            tx.execute("INSERT INTO discord_voice_familiarity(persona,principal,bucket,enabled,known,revision) VALUES(?1,?2,?3,1,0,1)
+                ON CONFLICT(persona,principal,bucket) DO UPDATE SET enabled=1,revision=discord_voice_familiarity.revision+1",
+                params![k.persona,k.principal,k.bucket])?;
+        } else {
+            tx.execute("UPDATE discord_voice_familiarity SET enabled=0,known=0,revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket=?3",
+                params![k.persona,k.principal,k.bucket])?;
+        }
+        let marker=Self::read_familiarity(&tx,&k)?;
+        tx.commit()?;Ok(marker)
+    }
+    fn read_familiarity(db:&Connection,k:&Key)->Result<Option<Familiarity>,MemoryError>{
+        Ok(db.query_row("SELECT f.enabled,f.known,f.revision FROM discord_voice_familiarity f JOIN consent c
+            ON f.persona=c.persona AND f.principal=c.principal AND f.bucket=c.bucket
+            WHERE f.persona=?1 AND f.principal=?2 AND f.bucket=?3 AND c.enabled=1",
+            params![k.persona,k.principal,k.bucket],|row|Ok(Familiarity{enabled:row.get(0)?,known:row.get(1)?,revision:row.get(2)?})).optional()?)
+    }
+    pub fn familiarity(&self,persona:&str,delivery:Delivery)->Result<Option<Familiarity>,MemoryError>{
+        let k=access(persona,delivery,Scope::PortablePersonal)?;
+        Self::read_familiarity(&self.db,&k)
+    }
+    /// Record only an actually addressed direct conversation after both
+    /// authorizations, with the exact prior durable-consent revision.
+    pub fn remember_contact(&mut self,persona:&str,delivery:Delivery,expected_revision:i64)->Result<bool,MemoryError>{
+        let k=access(persona,delivery,Scope::PortablePersonal)?;
+        if expected_revision<=0{return Ok(false);}
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed=tx.execute("UPDATE discord_voice_familiarity SET known=1
+            WHERE persona=?1 AND principal=?2 AND bucket=?3 AND enabled=1 AND revision=?4 AND
+              EXISTS(SELECT 1 FROM consent c WHERE c.persona=?1 AND c.principal=?2 AND c.bucket=?3 AND c.enabled=1)",
+            params![k.persona,k.principal,k.bucket,expected_revision])?;
+        tx.commit()?;Ok(changed==1)
     }
 
     /// Missing desktop preferences inherit the product default. Explicit
@@ -412,5 +475,42 @@ mod tests{
         store.save("mario",desktop,Scope::DesktopOnly,note("Prefer Italian.")).unwrap();
         assert!(matches!(store.review("mario",private(1,10,20),Scope::DesktopOnly),Err(MemoryError::Unavailable)));
         assert!(matches!(store.save("mario",desktop,Scope::DesktopOnly,note("A\nraw\ntranscript")),Err(MemoryError::InvalidInput)));
+    }
+    #[test]
+    fn familiarity_is_separate_durable_account_consent_and_revocation_fences(){
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!("soulbot-contact-{}-{now}.sqlite3",std::process::id()));
+        let home=Delivery::DiscordEphemeral{account:42,guild:1,channel:2};
+        let away=Delivery::DiscordEphemeral{account:42,guild:3,channel:4};
+        let other=Delivery::DiscordEphemeral{account:43,guild:3,channel:4};
+        let rev;
+        {
+            let mut db=CharacterMemory::open(&path).unwrap();
+            assert!(db.set_familiarity("souly",home,true).is_err());
+            db.set_consent("souly",home,Scope::PortablePersonal,true).unwrap();
+            assert!(db.familiarity("souly",home).unwrap().is_none());
+            rev=db.set_familiarity("souly",home,true).unwrap().unwrap().revision;
+            assert!(!db.familiarity("souly",home).unwrap().unwrap().known);
+            assert!(db.remember_contact("souly",home,rev).unwrap());
+            assert!(!db.remember_contact("souly",other,rev).unwrap());
+            assert!(db.familiarity("souly",Delivery::DesktopPrivate).is_err());
+        }
+        {
+            let mut db=CharacterMemory::open(&path).unwrap();
+            assert!(db.familiarity("souly",away).unwrap().unwrap().known);
+            assert!(db.familiarity("other-character",away).unwrap().is_none());
+            assert!(db.familiarity("souly",other).unwrap().is_none());
+            db.set_consent("souly",away,Scope::PortablePersonal,false).unwrap();
+            assert!(db.familiarity("souly",home).unwrap().is_none());
+            assert!(!db.remember_contact("souly",home,rev).unwrap());
+            db.set_consent("souly",home,Scope::PortablePersonal,true).unwrap();
+            assert!(!db.familiarity("souly",away).unwrap().unwrap().enabled);
+            let fresh=db.set_familiarity("souly",away,true).unwrap().unwrap();
+            assert!(!fresh.known);assert_ne!(fresh.revision,rev);
+            assert!(!db.remember_contact("souly",home,rev).unwrap());
+            db.set_familiarity("souly",away,false).unwrap();
+            assert!(!db.remember_contact("souly",home,fresh.revision).unwrap());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }
