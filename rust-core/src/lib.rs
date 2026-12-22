@@ -37,3 +37,5 @@ pub mod native_tts;
 pub mod pocket_tts;
 
 pub mod voice_reply;
+
+pub mod call_intent;
