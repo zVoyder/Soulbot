@@ -90,6 +90,10 @@ impl Pipes {
             .env("HF_HUB_DISABLE_IMPLICIT_TOKEN","1").env("HF_HOME",&c.cache).env("TORCH_HOME",&c.cache)
             .env("TMP",&c.cache).env("TEMP",&c.cache).env("TMPDIR",&c.cache)
             .env("HOME",&c.cache).env("USERPROFILE",&c.cache)
+            .env("USERNAME","soulbot-runtime").env("LOGNAME","soulbot-runtime")
+            .env("TORCHINDUCTOR_CACHE_DIR",c.cache.join("inductor"))
+            .env("TORCH_EXTENSIONS_DIR",c.cache.join("torch-extensions"))
+            .env("NUMBA_CACHE_DIR",c.cache.join("numba"))
             .env("OMP_NUM_THREADS","4").env("MKL_NUM_THREADS","4")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
