@@ -342,10 +342,12 @@ struct LlamaCloneVoice{
     reference:Vec<u8>,
     transcript:Option<String>,
     language:&'static str,
-    fallback:Option<NativeVoice>,
+    library:Arc<Library>,
+    native_language:&'static str,
+    fallback:Mutex<Option<Arc<NativeVoice>>>,
 }
 impl LlamaCloneVoice{
-    fn new(library:&Library,executable:&Path,accelerated:Option<&PathBuf>,reference:Vec<u8>,
+    fn new(library:&Arc<Library>,executable:&Path,accelerated:Option<&PathBuf>,reference:Vec<u8>,
         transcript:Option<String>,language:SpeechLanguage,cancel:&AtomicBool)->Result<Self,String>{
         let pack=library.resolve(LLAMA_CLONE_PACK,ModelKind::Tts,cancel)?;
         let codec=pack.config_file.ok_or("Local cloned voice codec is missing.")?;
@@ -355,15 +357,22 @@ impl LlamaCloneVoice{
             accelerated_executable:if option_env!("SOULBOT_LLAMA_CLONE_VULKAN_TESTED")==Some("1"){accelerated.cloned()}else{None},
             model:pack.primary_model,model_id:pack.id,context_size:Some(4096),thinking:false};
         let runtime=LlamaRuntime::new_audio(config,codec).map_err(|e|e.to_string())?;
-        let fallback=if library.native_base_ready(){
-            NativeVoice::new_base(library,&reference,transcript.as_deref(),cancel).ok().map(|voice|voice.with_language(native_lang))
-        }else{None};
-        Ok(Self{runtime,reference,transcript,language:language.native,fallback})
+        // The CPU reference engine is only needed on failure. Hashing its
+        // gigabytes during every successful GPU capture delays startup.
+        Ok(Self{runtime,reference,transcript,language:language.native,library:Arc::clone(library),
+            native_language:native_lang,fallback:Mutex::new(None)})
+    }
+    fn fallback(&self,cancel:&AtomicBool)->Option<Arc<NativeVoice>>{
+        let mut slot=self.fallback.lock().ok()?;
+        if let Some(voice)=slot.as_ref(){return Some(Arc::clone(voice));}
+        if cancel.load(Ordering::Acquire)||!self.library.native_base_ready(){return None;}
+        let voice=Arc::new(NativeVoice::new_base(&self.library,&self.reference,self.transcript.as_deref(),cancel).ok()?.with_language(self.native_language));
+        *slot=Some(Arc::clone(&voice));Some(voice)
     }
     fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
         match self.runtime.warm(cancel){
             Ok(())=>Ok(()),
-            Err(error) if !cancel.load(Ordering::Acquire)=>self.fallback.as_ref().map_or_else(||Err(error.to_string()),|voice|voice.warm(cancel)),
+            Err(error) if !cancel.load(Ordering::Acquire)=>self.fallback(cancel).map_or_else(||Err(error.to_string()),|voice|voice.warm(cancel)),
             Err(error)=>Err(error.to_string()),
         }
     }
@@ -373,7 +382,7 @@ impl LlamaCloneVoice{
             began=true;emit(part).map_err(|_|soulbot_core::engines::EngineError::Cancelled)
         }).map_err(|e|e.to_string());
         if result.is_err()&&!began&&!cancel.load(Ordering::Acquire){
-            if let Some(voice)=&self.fallback{return voice.stream(text,cancel,emit)}
+            if let Some(voice)=self.fallback(cancel){return voice.stream(text,cancel,emit)}
         }
         result
     }
@@ -495,7 +504,14 @@ impl TalkRuntime for DesktopVoiceRuntime {
     }
     fn synthesize_stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
         if let VoiceSynthesis::Native(voice)=&self.voice{return voice.stream(text,cancel,emit)}
-        if let VoiceSynthesis::LlamaClone(voice)=&self.voice{return voice.stream(text,cancel,emit)}
+        // This server currently buffers a complete phrase before returning PCM.
+        // Reassemble its transport packets once, so the renderer does not
+        // mistake HTTP read boundaries for independent spoken fragments.
+        if let VoiceSynthesis::LlamaClone(voice)=&self.voice{
+            let wav=voice.speak(text,cancel)?;
+            if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into())}
+            return emit(&wav);
+        }
         let wav=self.synthesize(text,cancel)?;
         emit(&wav)
     }
@@ -1065,7 +1081,7 @@ async fn talk(
                 &mut |sequence,wav| {
                     scoped_runtime.check()?;
                     window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:audio-chunk",
-                        AudioChunk{request_id:&request_id,sequence,wav,streaming:matches!(&runtime.voice,VoiceSynthesis::Native(_)|VoiceSynthesis::LlamaClone(_))})
+                        AudioChunk{request_id:&request_id,sequence,wav,streaming:matches!(&runtime.voice,VoiceSynthesis::Native(_))})
                         .map_err(|e|e.to_string())?;
                     chunks=sequence+1;
                     Ok(())

@@ -393,10 +393,18 @@ function append(role, value) {
 function stopAudio() {
   outputRevision += 1;
   if (!playback) return;
-  const { audio, uri, meter } = playback;
+  const prior=playback;
+  const { audio, uri, meter } = prior;
   playback = undefined;
   meter?.();
   setVoiceLevel(0);
+  if(prior.pcm){
+    for(const node of prior.sources){node.onended=null;try{node.stop();node.disconnect();}catch{}}
+    prior.sources.clear();
+    if(prior.startTimer!=null)clearTimeout(prior.startTimer);
+    try{prior.analyser?.disconnect();}catch{}
+    return;
+  }
   audio.pause();
   audio.removeAttribute('src');
   audio.load();
@@ -653,10 +661,108 @@ function streamingBlock(turn){
   }
   return {wav:joinPcmWaves(packets),count:packets.length};
 }
+// Schedule decoded PCM against the AudioContext clock, rather than tearing
+// down a media element on every network packet. All contiguous packets share
+// one output graph and are queued ahead of the DAC without HTML audio gaps.
+function startPcmPlayout(turn){
+  const context=turn.session.context;
+  if(!turn.session.pcmOutput||typeof context.createBuffer!=='function'||typeof context.createBufferSource!=='function')return null;
+  let analyser;
+  try{
+    analyser=context.createAnalyser?.();
+    if(analyser){analyser.fftSize=1024;analyser.connect(context.destination);}
+  }catch{analyser=null;}
+  const lane={pcm:true,turn,requestId:turn.id,version:++outputRevision,sources:new Set(),nextTime:context.currentTime+.035,
+    scheduled:false,waiting:false,analyser,startTimer:null};
+  playback=lane;
+  if(analyser&&typeof requestAnimationFrame==='function'){
+    let frame;const levels=new Float32Array(analyser.fftSize);
+    const step=()=>{
+      if(playback!==lane)return;
+      analyser.getFloatTimeDomainData(levels);
+      let energy=0;for(const value of levels)energy+=value*value;
+      setVoiceLevel(Math.min(1,Math.sqrt(energy/levels.length)*4.5));
+      frame=requestAnimationFrame(step);
+    };
+    frame=requestAnimationFrame(step);
+    lane.meter=()=>{if(frame!==undefined&&typeof cancelAnimationFrame==='function')cancelAnimationFrame(frame);};
+  }
+  return lane;
+}
+function pumpPcm(turn,lane){
+  if(active!==turn||capture!==turn.session||playback!==lane)return;
+  const context=turn.session.context;
+  // After genuine starvation, accumulate the same bounded adaptive buffer
+  // used for startup before resuming; never launch a separate media player.
+  if(!lane.sources.size&&turn.expectedChunks!==null&&turn.nextSequence===turn.expectedChunks){
+    stopAudio();active=undefined;settleNativeTurn(turn.session,'outputFinished',turn.id);
+    show('listening','Listening for your next turn.');return;
+  }
+  if(lane.waiting){
+    if(!streamingBlock(turn))return;
+    lane.waiting=false;lane.nextTime=context.currentTime+.035;
+  }
+  clearPlayoutTimer(turn);turn.bufferSince=null;
+  try{
+    while(turn.chunks.has(turn.nextSequence)){
+      const packet=turn.chunks.get(turn.nextSequence), pcm=packet.pcm;
+      if(!pcm)throw Error('An audio packet was not valid PCM.');
+      const frames=pcm.data.byteLength/pcm.align;
+      const buffer=context.createBuffer(pcm.channels,frames,pcm.rate);
+      const raw=new DataView(pcm.data.buffer,pcm.data.byteOffset,pcm.data.byteLength);
+      for(let channel=0;channel<pcm.channels;channel++){
+        const samples=buffer.getChannelData(channel);
+        for(let i=0;i<frames;i++)samples[i]=raw.getInt16(i*pcm.align+channel*2,true)/32768;
+      }
+      const node=context.createBufferSource();node.buffer=buffer;
+      node.connect(lane.analyser||context.destination);
+      const when=Math.max(lane.nextTime,context.currentTime+.008);
+      if(lane.scheduled&&when>lane.nextTime+.025&&!turn.starved){turn.underruns++;turn.starved=true;}
+      lane.nextTime=when+frames/pcm.rate;
+      lane.sources.add(node);
+      node.onended=()=>{
+        lane.sources.delete(node);try{node.disconnect();}catch{}
+        if(playback!==lane||active!==turn||capture!==turn.session)return;
+        if(!lane.sources.size){
+          if(turn.expectedChunks!==null&&turn.nextSequence===turn.expectedChunks){
+            stopAudio();active=undefined;settleNativeTurn(turn.session,'outputFinished',turn.id);
+            show('listening','Listening for your next turn.');return;
+          }
+          if(!turn.starved){turn.underruns++;turn.starved=true;}
+          lane.waiting=true;setVoiceLevel(0);show('thinking','Buffering the next part of the reply.');
+        }
+        pumpPcm(turn,lane);
+      };
+      node.start(when);
+      if(!lane.scheduled){
+        lane.scheduled=true;
+        const delay=Math.max(0,(when-context.currentTime)*1000);
+        lane.startTimer=setTimeout(()=>{
+          lane.startTimer=null;
+          if(playback!==lane||active!==turn)return;
+          show('speaking','Playing the reply. Speak to interrupt, or choose Stop.');
+          if(!turn.firstPlaying){turn.firstPlaying=true;feedbackLatency(turn,turn.session);}
+        },delay);
+      }else if(lane.waiting===false&&turn.starved){turn.starved=false;show('speaking','Playing the reply.');}
+      turn.queuedBytes-=packet.wav.byteLength;turn.chunks.delete(turn.nextSequence);
+      turn.nextSequence++;turn.playingThrough=turn.nextSequence;turn.completedBlocks++;
+    }
+    if(!lane.sources.size&&turn.expectedChunks!==null&&turn.nextSequence===turn.expectedChunks){
+      stopAudio();active=undefined;settleNativeTurn(turn.session,'outputFinished',turn.id);
+      show('listening','Listening for your next turn.');
+    }
+  }catch(error){failPlayout(turn,errorMessage(error));}
+}
 function pumpStream(turn) {
   const {session,id}=turn;
-  if(active!==turn || session!==capture || playback) return;
+  if(active!==turn || session!==capture) return;
+  if(playback?.pcm&&playback.turn===turn){pumpPcm(turn,playback);return;}
+  if(playback)return;
   const block=streamingBlock(turn);
+  if(block&&turn.chunks.get(turn.nextSequence)?.pcm&&session.pcmOutput){
+    const lane=startPcmPlayout(turn);
+    if(lane){pumpPcm(turn,lane);return;}
+  }
   if(block) {
     clearPlayoutTimer(turn);turn.bufferSince=null;
     const start=turn.nextSequence,end=start+block.count;
@@ -901,7 +1007,15 @@ async function start() {
     const source = context.createMediaStreamSource(stream), processor = context.createScriptProcessor(512,1,1);
     const mute = context.createGain();
     mute.gain.value = 0;
-    session = { context, stream, source, processor, mute, floor:.0015, preroll:[], prerollTime:0, onset:0, muted:false };
+    const selectedOutput=ui.output.value!=='default'?ui.output.value:getSelection('output');
+    let pcmOutput=typeof context.createBuffer==='function'&&typeof context.createBufferSource==='function';
+    if(pcmOutput&&selectedOutput!=='default'){
+      if(typeof context.setSinkId==='function'){
+        try{await context.setSinkId(selectedOutput);}catch{pcmOutput=false;}
+      }else pcmOutput=false;
+    }
+    if(token!==generation){dispose({context,stream,source,processor,mute});return;}
+    session = { context, stream, source, processor, mute, pcmOutput, floor:.0015, preroll:[], prerollTime:0, onset:0, muted:false };
     capture = session;
     reportNoiseSettings(stream);
     processor.onaudioprocess = event => captureFrame(session,event.inputBuffer.getChannelData(0));
@@ -953,7 +1067,10 @@ ui.microphone.addEventListener('change', () => {
 });
 ui.output.addEventListener('change', () => {
   saveSelection('output',ui.output.value);
-  if (playback?.audio.setSinkId) {
+  if(capture?.pcmOutput&&typeof capture.context.setSinkId==='function'){
+    void capture.context.setSinkId(ui.output.value==='default'?'':ui.output.value).catch(error=>{if(capture)show('error',errorMessage(error));});
+  }
+  if (playback?.audio?.setSinkId) {
     void playback.audio.setSinkId(ui.output.value).catch(error => {
       if (capture) show('error', errorMessage(error));
     });

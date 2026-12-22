@@ -15,7 +15,7 @@ class Element extends EventTarget {
   append(...n){this.children.push(...n)}
 }
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
-function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null, identity=null) {
+function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null, identity=null, pcmSupport=false) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
   let processor, elapsed=0, animationFrame=0, width=1000, timerSeq=0;
   const timers=new Map();
@@ -49,6 +49,18 @@ function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLangu
       const note={frequency:0,at:0,stopAt:0};
       (calls.cueNotes||=[]).push(note);
       return {frequency:{setValueAtTime(freq){note.frequency=freq;}},connect(){},disconnect(){},start(at){note.at=at;},stop(at){note.stopAt=at;}};
+    };
+  }
+  if(pcmSupport){
+    Object.defineProperty(Context.prototype,'currentTime',{get(){return elapsed/1000;}});
+    Context.prototype.setSinkId=async function(id){calls.output=id;};
+    Context.prototype.createBuffer=function(channels,frames,rate){
+      const samples=Array.from({length:channels},()=>new Float32Array(frames));
+      return {duration:frames/rate,getChannelData:i=>samples[i]};
+    };
+    Context.prototype.createBufferSource=function(){
+      const node={connect(){},disconnect(){},start(when){this.when=when;(calls.scheduled||=[]).push(this);},stop(){this.stopped=true;}};
+      return node;
     };
   }
   const track=Object.assign(new EventTarget(),{enabled:true,stop(){calls.tracksStopped=true;}});
@@ -622,4 +634,45 @@ test('native ASR begins tentatively during a short pause and final utterance WAV
   const final=shell.commands.find(([cmd])=>cmd==='talk');
   assert.ok(final);
   assert.deepEqual(tentative[1].wav,final[1].wav);
+});
+
+test('PCM output uses one audio clock, contiguous scheduling, chosen sink, and only acknowledges actual completion',async()=>{
+  let finish;
+  const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(resolve=>{finish=resolve}):undefined,null,false,null,null,true);
+  const id=await beginStream(shell);
+  sendPacket(shell,id,0,.4,100);shell.advance(40);
+  sendPacket(shell,id,1,.4,200);await ticks();
+  assert.equal(shell.calls.playing,undefined);
+  assert.equal(shell.calls.output,'speaker-test');
+  assert.equal(shell.calls.scheduled.length,2);
+  assert.ok(Math.abs(shell.calls.scheduled[1].when-(shell.calls.scheduled[0].when+.4))<1e-8);
+  assert.ok(Math.abs(shell.calls.scheduled[1].buffer.getChannelData(0)[0]-200/32768)<1e-8);
+  sendPacket(shell,id,2,.8,300,false);await ticks();
+  assert.equal(shell.calls.scheduled.length,3);
+  assert.ok(Math.abs(shell.calls.scheduled[2].when-(shell.calls.scheduled[1].when+.4))<1e-8);
+  sendPacket(shell,id,1,.2,999);assert.equal(shell.calls.scheduled.length,3);
+  finish({transcript:'Test',reply:'Reply',wav:[],chunks:3});await ticks();
+  shell.advance(36);
+  assert.match(shell.elements.get('status-message').textContent,/First audio/);
+  shell.calls.scheduled[0].onended();shell.calls.scheduled[1].onended();await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk_output_finished').length,0);
+  shell.calls.scheduled[2].onended();await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk_output_finished').length,1);
+});
+test('PCM playout interrupts all future scheduled audio and settles only after final signal even after starvation',async()=>{
+  let finish;
+  const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(resolve=>{finish=resolve}):undefined,null,false,null,null,true);
+  const id=await beginStream(shell);
+  sendPacket(shell,id,0,.8,100,false);await ticks();
+  shell.calls.scheduled[0].onended();await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk_output_finished').length,0);
+  finish({transcript:'Test',reply:'Reply',wav:[],chunks:1});await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk_output_finished').length,1);
+  const second=preview(async name=>name==='capture_begin'?17:name==='talk'?new Promise(()=>{}):undefined,null,false,null,null,true);
+  const id2=await beginStream(second);
+  sendPacket(second,id2,0,.8,100,false);sendPacket(second,id2,1,.8,100,false);await ticks();
+  second.frames(new Float32Array(512).fill(.08),24);await ticks();
+  assert.ok(second.calls.scheduled.every(node=>node.stopped));
+  assert.ok(second.commands.some(([name,body])=>name==='talk_interrupt'&&body.requestId===id2));
+  assert.equal(second.commands.filter(([name])=>name==='talk_output_finished').length,0);
 });
