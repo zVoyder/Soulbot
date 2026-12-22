@@ -6,6 +6,7 @@ import base64
 import binascii
 import contextlib
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import sys
 import wave
 
 PROTOCOL = 1
-MAX_REQUEST = 1_400_000
+MAX_REQUEST = 2_100_000
 MAX_RESPONSE = 7_000_000
 MAX_INPUT_FRAMES = 30 * 16_000
 MAX_OUTPUT_BYTES = 4_000_000
@@ -107,6 +108,28 @@ def checked_audio(encoded):
         raise InvalidRequest from None
 
 
+def checked_reference(encoded):
+    """Owner-approved local WAV reference; no path, URL, or executable input."""
+    if not isinstance(encoded, str) or len(encoded) > MAX_REQUEST:
+        raise InvalidRequest
+    try:
+        payload = base64.b64decode(encoded, validate=True)
+        if not 44 <= len(payload) <= 1_500_000 or payload[:4] != b"RIFF" or payload[8:12] != b"WAVE" or struct.unpack_from("<I",payload,4)[0] != len(payload)-8:
+            raise InvalidRequest
+        with wave.open(io.BytesIO(payload), "rb") as wav:
+            rate,frames=wav.getframerate(),wav.getnframes()
+            if rate not in (16000,24000) or not rate*3 <= frames <= rate*30:
+                raise InvalidRequest
+            if (wav.getnchannels(),wav.getsampwidth(),wav.getcomptype()) != (1,2,"NONE"):
+                raise InvalidRequest
+            raw=wav.readframes(frames)
+            if len(raw)!=frames*2:
+                raise InvalidRequest
+        return raw,rate
+    except (ValueError,wave.Error,EOFError,binascii.Error):
+        raise InvalidRequest from None
+
+
 def scalar_text(value, size):
     if not isinstance(value, str) or not 1 <= len(value) <= size or "\x00" in value or not value.strip():
         raise InvalidRequest
@@ -123,6 +146,8 @@ class Provider:
         self.device = device
         self.engine = None
         self.np = None
+        self.clone_key = None
+        self.clone_prompt = None
 
     def warm(self):
         if self.engine is not None:
@@ -162,6 +187,23 @@ class Provider:
         if instruct is not None:
             params["instruct"] = instruct
         audio, rate = self.engine.generate_custom_voice(**params)
+        return self.encode_audio(audio,rate)
+
+    def clone_synthesize(self,text,language,reference,rate,transcript):
+        self.warm()
+        # Prepare once per warm worker; raw sample never written by the worker.
+        # Changed reference or transcript necessarily rebuilds the prompt.
+        key=hashlib.sha256(reference+str(rate).encode("ascii")+(transcript or "").encode("utf-8")).digest()
+        if self.clone_key!=key:
+            samples=self.np.frombuffer(reference,dtype="<i2").astype(self.np.float32)/32768.0
+            self.clone_prompt=self.engine.create_voice_clone_prompt(
+                ref_audio=(samples,rate),ref_text=transcript,
+                x_vector_only_mode=transcript is None)
+            self.clone_key=key
+        audio,rate=self.engine.generate_voice_clone(text=text,language=language,voice_clone_prompt=self.clone_prompt)
+        return self.encode_audio(audio,rate)
+
+    def encode_audio(self,audio,rate):
         sample = self.np.asarray(audio[0])
         rate = int(rate)
         if sample.ndim != 1 or not 8_000 <= rate <= 48_000 or sample.size * 2 > MAX_OUTPUT_BYTES or not sample.size:
@@ -197,7 +239,7 @@ def dispatch(body, provider):
             if language is not None and (not isinstance(language, str) or language not in ASR_LANGUAGES):
                 raise InvalidRequest
             response = {"transcript": provider.transcribe(checked_audio(body["audio"]), language)}
-        elif operation == "synthesize" and provider.kind == "tts" and common | {"text", "language", "speaker", "instruct"} == body.keys():
+        elif operation == "synthesize" and provider.kind == "tts" and provider.profile != "1.7b-base" and common | {"text", "language", "speaker", "instruct"} == body.keys():
             text = scalar_text(body["text"], 800)
             language = body["language"]
             speaker = body["speaker"]
@@ -209,6 +251,16 @@ def dispatch(body, provider):
                     raise InvalidRequest
                 instruct = scalar_text(instruct, 160)
             response = {"wav": provider.synthesize(text, language, speaker, instruct)}
+        elif operation == "clone_synthesize" and provider.kind == "tts" and provider.profile == "1.7b-base" and common | {"text","language","reference","transcript"} == body.keys():
+            text=scalar_text(body["text"],800)
+            language=body["language"]
+            transcript=body["transcript"]
+            if not isinstance(language,str) or language not in (TTS_LANGUAGES | {"Auto"}):
+                raise InvalidRequest
+            if transcript is not None:
+                transcript=scalar_text(transcript,1500)
+            reference,rate=checked_reference(body["reference"])
+            response={"wav":provider.clone_synthesize(text,language,reference,rate,transcript)}
         else:
             raise InvalidRequest
         return dict(envelope, ok=True, **response)
@@ -235,7 +287,7 @@ def serve(reader, writer, provider):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kind", choices=("asr", "tts"), required=True)
-    parser.add_argument("--profile", choices=("0.6b", "1.7b"), required=True)
+    parser.add_argument("--profile", choices=("0.6b", "1.7b", "1.7b-base"), required=True)
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     args = parser.parse_args()

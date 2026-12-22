@@ -25,9 +25,13 @@ while True:
   if req['language']=='German': ans['generation']-=1
   assert len(base64.b64decode(req['audio']))>=44
   ans['transcript']='ciao-'+str(i)
- elif op=='synthesize':
+ elif op in ('synthesize','clone_synthesize'):
   assert cfg.kind=='tts'
-  assert req['speaker'] in ('Serena','Ryan')
+  if op=='synthesize': assert req['speaker'] in ('Serena','Ryan')
+  else:
+   assert cfg.profile=='1.7b-base'
+   assert len(base64.b64decode(req['reference']))==96044
+   assert req['transcript']=='sample text'
   if req['text']=='bad audio': ans['wav']='RkFLRQ=='
   else:
    buf=io.BytesIO()
@@ -109,6 +113,23 @@ fn tts_returns_only_strict_pcm_and_presets(){
     assert!(wav[44..].iter().any(|&sample|sample!=0));
     assert_eq!(w.synthesize("bad audio","Italian","Serena",None,&c),Err(Error::Transport));
 }
+#[test]
+fn clone_reference_reaches_only_base_worker_and_requires_bounded_mono_sample(){
+    let (_d,cfg)=fixture(Kind::Tts,Profile::Clone);
+    let worker=QwenSpeechWorker::new(cfg).unwrap();
+    let mut reference=sample_wave();
+    reference.resize(96044,0);
+    reference[4..8].copy_from_slice(&96036u32.to_le_bytes());
+    reference[40..44].copy_from_slice(&96000u32.to_le_bytes());
+    let cancel=AtomicBool::new(false);
+    assert_eq!(worker.synthesize("text","Auto","Serena",None,&cancel),Err(Error::InvalidInput));
+    assert_eq!(worker.synthesize_clone("text","Auto",&sample_wave(),Some("sample text"),&cancel),Err(Error::InvalidInput));
+    let out=worker.synthesize_clone("text","Auto",&reference,Some("sample text"),&cancel).unwrap();
+    assert_eq!(validate_wave(&out).unwrap().sample_rate,22050);
+    let (_other,cfg)=fixture(Kind::Tts,Profile::Quality);
+    assert_eq!(QwenSpeechWorker::new(cfg).unwrap().synthesize_clone("text","Auto",&reference,None,&cancel),Err(Error::InvalidInput));
+}
+
 #[test]
 fn missing_package_fails_closed_before_start(){
     let (_d,mut cfg)=fixture(Kind::Tts,Profile::Quality);

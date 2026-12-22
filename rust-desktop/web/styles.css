@@ -507,3 +507,42 @@ html,.transcript-surface,textarea{scrollbar-gutter:stable;}
 .settings-audio-link{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid #40594a;padding-top:15px;margin-top:10px;}
 .settings-audio-link .detail{font-size:.78rem;}
 @media(max-height:470px){.sidebar-content{min-height:0;max-height:none;}#sidebar-character-list{max-height:140px;}}
+
+/* Voice Studio: a local, opt-in workspace for personal reference voices. */
+.studio-hero{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:14px;padding:20px;border:1px solid #496451;border-radius:15px;background:radial-gradient(ellipse at 9% 50%,#315641 0%,#22372a 47%,#17241c 100%);margin-bottom:18px;}
+.studio-emblem{display:grid;place-items:center;width:60px;height:60px;border-radius:19px;background:#3e654d;color:#adf1c6;box-shadow:0 0 24px #5bb17b34;}
+.studio-emblem svg{width:39px;height:39px;}
+.studio-hero h3{margin:2px 0 6px;font-size:1.05rem;}
+.studio-hero .detail{margin:0;}
+.studio-grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:17px;align-items:start;}
+.studio-create,.studio-voices{padding:clamp(13px,2vw,20px);}
+.studio-file-box{display:grid;grid-template-columns:auto minmax(0,1fr);gap:9px;align-items:center;border:1px dashed #54725e;border-radius:10px;background:#202f25;padding:12px;}
+.studio-file-box .detail{font-size:.74rem;line-height:1.5;}
+.studio-file-icon{width:34px;height:38px;display:grid;place-items:center;color:#aad8bc;background:#2f4737;border-radius:6px;}
+.studio-file-icon svg{width:22px;height:22px;}
+.studio-file-box .button,.studio-file-box .device-note{grid-column:2;justify-self:start;}
+.studio-file-box .device-note{overflow-wrap:anywhere;min-width:0;}
+.studio-file-box #studio-reference-clear{font-size:.7rem;min-height:24px;}
+.studio-consent{flex-direction:row;align-items:flex-start;font-size:.78rem;line-height:1.5;font-weight:450;color:#c8d7cd;background:#1a291f;border:1px solid #3e5745;padding:10px;border-radius:8px;}
+.studio-consent input{width:17px;height:17px;flex-shrink:0;margin:2px 4px 0 0;accent-color:var(--accent);}
+.studio-create-submit{justify-self:start;}
+.studio-voice-list{list-style:none;padding:0;margin:13px 0;display:grid;gap:7px;}
+.studio-saved-voice{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;align-items:center;}
+.studio-voice-select{display:flex;align-items:center;gap:8px;text-align:left;padding:7px;border:1px solid #3d5344;border-radius:8px;color:#dcece2;background:#192b20;cursor:pointer;font:inherit;min-width:0;min-height:44px;}
+.studio-voice-select strong{font-size:.8rem;overflow-wrap:anywhere;}
+.studio-voice-select[aria-pressed="true"]{background:#2e4b39;border-color:#83b699;color:#b8f3ce;}
+.studio-voice-select:hover:not(:disabled){border-color:#83b699;}
+.studio-voice-select:disabled{opacity:.55;cursor:default;}
+.studio-voice-small-icon{display:grid;place-items:center;width:28px;height:28px;border-radius:7px;color:#a7e2bb;background:#385642;font-size:1.5rem;flex-shrink:0;}
+.studio-preview-form{display:grid;gap:11px;padding-top:15px;margin-top:15px;border-top:1px solid #3e5447;}
+.studio-preview-form h4{margin:2px 0 0;font-size:.99rem;overflow-wrap:anywhere;}
+.studio-preview-form textarea{width:100%;min-width:0;resize:vertical;font:inherit;color:#e7f0eb;background:#111b15;border:1px solid var(--line);border-radius:8px;padding:8px;}
+#studio-preview-status{min-height:1.2rem;}
+@media(max-width:1000px){.studio-grid{grid-template-columns:minmax(0,1fr);}.studio-hero{grid-template-columns:auto minmax(0,1fr);}.studio-hero>.button{grid-column:2;justify-self:start;}}
+@media(max-width:460px){.studio-hero{padding:12px;gap:9px;}.studio-emblem{width:42px;height:42px;}.studio-emblem svg{width:29px;height:29px;}.studio-saved-voice{grid-template-columns:minmax(0,1fr);}.studio-saved-voice>.button{justify-self:start;}}
+.studio-record{border:1px solid #45604c;border-radius:10px;background:#1d2d23;padding:10px;display:grid;gap:10px;}
+.studio-record summary{font-size:.82rem;font-weight:650;color:#b7e7c7;cursor:pointer;}
+.studio-record[open]>*+*{margin-top:9px;}
+.studio-reading-prompt{border:1px solid #3c5645;background:#16251c;border-radius:7px;padding:10px;}
+.studio-reading-prompt #studio-record-prompt{font-size:.84rem;line-height:1.6;color:#e1eee5;}
+.studio-record-timer{font-variant-numeric:tabular-nums;font-size:.78rem;color:#c9dacd;}

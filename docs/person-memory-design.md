@@ -22,7 +22,8 @@ and the existing reviewed CharacterMemory notes.
   follow the same account and character; exact-location facts remain in the
   original guild and channel. Shared/public chat and voice playback cannot
   retrieve either. Neither portable character exports nor shared profiles may
-  include private person-memory records by default.
+  include private person-memory records by default; an explicit include-Memory
+  export is restricted to the local owner. Discord records are never portable.
 - SQLite primary-key prefixes index the character, account, and scope. Caps
   are per scope: 16 aliases and 64 facts, not a 32-note global limit. Facts
   have category, stable label, bounded summary, provenance, evidence kind
@@ -95,3 +96,20 @@ never allow the app host to impersonate another Discord account for approval.
 The core tests use SQLite in memory and a temporary regular local file. They
 cover aliases across stable identities, source and scope, authorized
 automatic learning, candidate review, revision fences and durable reopen.
+
+## Portable owner Memory (schema v1)
+
+Profile-only export remains the default. An explicit, confirmed include-Memory
+export may add optional `ownerMemory` with bounded `aliases` and `facts`.
+Do not serialize account IDs, platform consent, original confidence/source,
+transcripts, biometrics, or credentials. The existing optional `memory`
+legacy note array remains compatible. A file without the new field is valid.
+
+Import validates both fields and requires a separate explicit include-Memory
+choice; a cancelled choice imports the character only. The new profile gets
+an independent ID and does not change the currently active profile. Imported
+facts are marked `ownerImportedReview` / `importedRecord` with confidence
+zero (unknown, not a verified original claim). An additive SQLite provenance
+marker table preserves existing databases without changing old CHECK
+constraints; a later genuine review replaces imported provenance. Private
+Discord records are never queried for portable export, regardless of checkbox.

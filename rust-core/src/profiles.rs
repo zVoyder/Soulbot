@@ -51,6 +51,41 @@ pub struct ProfileSnapshot { pub active_id:Option<String>, pub items:Vec<Profile
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub struct PortableNote {pub label:String,pub summary:String}
+/// Only the local owner's reviewed aliases and structured facts are portable.
+/// There are deliberately no account IDs, transcripts, source/confidence
+/// assertions, biometric fields, or platform consent in this representation.
+#[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq,Hash)]
+#[serde(rename_all="camelCase")]
+pub enum PortableAliasKind {PreferredName,Nickname,DisplayName}
+#[derive(Clone,Copy,Debug,Deserialize,Serialize,PartialEq,Eq,Hash)]
+#[serde(rename_all="camelCase")]
+pub enum PortableFactKind {Preference,Project,CommunicationStyle,OtherReviewed}
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct PortableOwnerAlias {pub kind:PortableAliasKind,pub value:String}
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct PortableOwnerFact {pub kind:PortableFactKind,pub label:String,pub summary:String}
+#[derive(Clone,Debug,Default,Deserialize,Serialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct PortableOwnerMemory {pub aliases:Vec<PortableOwnerAlias>,pub facts:Vec<PortableOwnerFact>}
+impl PortableOwnerMemory {
+    pub fn is_empty(&self)->bool{self.aliases.is_empty()&&self.facts.is_empty()}
+    pub fn validate(&self)->Result<(),String>{
+        fn text(value:&str,max:usize)->bool{
+            !value.is_empty()&&value.len()<=max&&value.trim()==value&&
+                !value.chars().any(|c|c.is_control()||matches!(c,'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        }
+        let mut aliases=HashSet::new();
+        let mut facts=HashSet::new();
+        if self.aliases.len()>16||self.facts.len()>64||
+            self.aliases.iter().any(|a|!text(&a.value,160)||!aliases.insert((a.kind,&a.value)))||
+            self.facts.iter().any(|f|!text(&f.label,80)||!text(&f.summary,480)||!facts.insert((f.kind,&f.label))){
+            return Err("The character file contains invalid or duplicate owner Memory aliases or facts.".into());
+        }
+        Ok(())
+    }
+}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(rename_all="camelCase",deny_unknown_fields)]
 pub struct PortableCharacter {
@@ -64,30 +99,41 @@ pub struct PortableCharacter {
     pub voice_id:Option<String>,
     pub avatar_data_url:Option<String>,
     pub memory:Option<Vec<PortableNote>>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub owner_memory:Option<PortableOwnerMemory>,
 }
 impl PortableCharacter {
     pub fn from_profile(p:&Profile,memory:Option<Vec<PortableNote>>)->Self{
         Self{schema_version:1,name:p.name.clone(),family_name:p.family_name.clone(),
             display_name:p.display_name.clone(),soul:p.soul.clone(),
-            model_id:p.model_id.clone(),stt_id:p.stt_id.clone(),voice_id:p.voice_id.clone(),
-            avatar_data_url:p.avatar_data_url.clone(),memory}
+            model_id:p.model_id.clone(),stt_id:p.stt_id.clone(),voice_id:p.voice_id.clone().filter(|id|!id.starts_with("clone-")),
+            avatar_data_url:p.avatar_data_url.clone(),memory,owner_memory:None}
     }
+    pub fn with_owner_memory(mut self,memory:Option<PortableOwnerMemory>)->Self{self.owner_memory=memory;self}
     pub fn encode(&self)->Result<String,String>{
-        serde_json::to_string_pretty(self).map_err(|_|"Could not encode the character file.".into())
+        self.validate()?;
+        let json=serde_json::to_string_pretty(self).map_err(|_|"Could not encode the character file.")?;
+        if json.len()>4*1024*1024{return Err("Character files must be under 4 MB.".into())}
+        Ok(json)
     }
     pub fn decode(json:&str)->Result<Self,String>{
         if json.len()>4*1024*1024{return Err("Character files must be under 4 MB.".into())}
         let data:Self=serde_json::from_str(json).map_err(|_|"Invalid Soulbot character file.")?;
-        if data.schema_version!=1{return Err("Unsupported character file version.".into())}
+        data.validate()?;
+        Ok(data)
+    }
+    fn validate(&self)->Result<(),String>{
+        if self.schema_version!=1{return Err("Unsupported character file version.".into())}
         let mut seen=HashSet::new();
-        if data.memory.as_ref().is_some_and(|notes|notes.len()>32||notes.iter().any(|n|{
+        if self.memory.as_ref().is_some_and(|notes|notes.len()>32||notes.iter().any(|n|{
             let l=n.label.as_bytes();
             l.is_empty()||l.len()>80||!l[0].is_ascii_alphanumeric()||
             !l.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))||
             n.summary.trim().is_empty()||n.summary.trim().len()>480||
             n.summary.chars().any(char::is_control)||!seen.insert(n.label.clone())
         })){return Err("The character file contains invalid or duplicate memory notes.".into())}
-        Ok(data)
+        if let Some(owner)=&self.owner_memory {owner.validate()?;}
+        Ok(())
     }
 }
 pub struct ProfileStore { path:PathBuf, snapshot:ProfileSnapshot }
@@ -199,7 +245,8 @@ impl ProfileStore {
     /// avatar, and preserves the current active character. The callback saves
     /// optional owner Memory under the fresh ID before exposing the profile.
     pub fn import_portable(&mut self,data:PortableCharacter,
-        prepare_memory:impl FnOnce(&Profile,Option<&[PortableNote]>)->Result<(),String>)->Result<ProfileSnapshot,String>{
+        prepare_memory:impl FnOnce(&Profile,Option<&[PortableNote]>,Option<&PortableOwnerMemory>)->Result<(),String>)->Result<ProfileSnapshot,String>{
+        data.validate()?;
         let mut next=self.snapshot();
         if next.items.len()>=MAX_PROFILES{return Err("The character library is full.".into())}
         let name=field(&data.name,100,false)?;
@@ -215,7 +262,7 @@ impl ProfileStore {
             family_name:optional(data.family_name,100)?,display_name:optional(data.display_name,100)?,
             soul:field(&data.soul,8_000,true)?,model_id:optional(data.model_id,120)?,
             stt_id:optional(data.stt_id,120)?,voice_id:optional(data.voice_id,120)?,avatar_data_url:avatar};
-        prepare_memory(&profile,data.memory.as_deref())?;
+        prepare_memory(&profile,data.memory.as_deref(),data.owner_memory.as_ref())?;
         if next.items.is_empty(){next.active_id=Some(profile.id.clone());}
         next.items.push(profile);
         self.persist(next)
@@ -247,9 +294,10 @@ mod tests{
         let file=PortableCharacter::from_profile(&original,Some(vec![PortableNote{label:"language".into(),summary:"Italian".into()}])).encode().unwrap();
         assert!(!file.contains(&original.id));
         let parsed=PortableCharacter::decode(&file).unwrap();
-        let next=store.import_portable(parsed,|profile,notes|{
+        let next=store.import_portable(parsed,|profile,notes,owner|{
             assert_ne!(profile.id,original.id);
             assert_eq!(notes.unwrap()[0].summary,"Italian");
+            assert!(owner.is_none());
             Ok(())
         }).unwrap();
         assert_eq!(next.active_id,old.active_id);
@@ -260,8 +308,58 @@ mod tests{
         let duplicate=file.replace("\"memory\": [","\"memory\": [{\"label\":\"language\",\"summary\":\"duplicate\"},");
         assert!(PortableCharacter::decode(&duplicate).is_err());
         let parsed=PortableCharacter::decode(&file).unwrap();
-        assert!(store.import_portable(parsed,|_,_|Err("disk error".into())).is_err());
+        assert!(store.import_portable(parsed,|_,_,_|Err("disk error".into())).is_err());
         assert_eq!(store.snapshot().items.len(),2);
+    }
+    #[test]
+    fn structured_owner_memory_v1_round_trips_and_rejects_private_fields(){
+        let folder=tempfile::tempdir().unwrap();
+        let mut store=ProfileStore::open(folder.path().join("characters.json")).unwrap();
+        let old=store.save(ProfileDraft{name:"Souly".into(),..Default::default()}).unwrap();
+        let owner=PortableOwnerMemory {
+            aliases:vec![PortableOwnerAlias{kind:PortableAliasKind::PreferredName,value:"Denis".into()}],
+            facts:vec![PortableOwnerFact{kind:PortableFactKind::CommunicationStyle,label:"response-detail".into(),summary:"Prefers short replies".into()}],
+        };
+        let original=PortableCharacter::from_profile(&old.items[0],None);
+        assert!(PortableCharacter::decode(&original.encode().unwrap()).unwrap().owner_memory.is_none());
+        let json=original.with_owner_memory(Some(owner)).encode().unwrap();
+        assert!(json.contains("ownerMemory"));
+        assert!(!json.contains(&old.items[0].id));
+        assert!(!json.contains("confidence"));
+        assert!(!json.contains("transcript"));
+        let data=PortableCharacter::decode(&json).unwrap();
+        let next=store.import_portable(data,|fresh,notes,owner|{
+            assert_ne!(fresh.id,old.items[0].id);
+            assert!(notes.is_none());
+            let owner=owner.unwrap();
+            assert_eq!(owner.aliases[0].value,"Denis");
+            assert_eq!(owner.facts[0].label,"response-detail");
+            Ok(())
+        }).unwrap();
+        assert_eq!(next.active_id,old.active_id);
+        assert_eq!(next.items.len(),2);
+        let parsed:serde_json::Value=serde_json::from_str(&json).unwrap();
+        for (key,value) in [("account",serde_json::json!(7)),("confidence",serde_json::json!(100)),("transcripts",serde_json::json!([]))] {
+            let mut invalid=parsed.clone();
+            invalid["ownerMemory"][key]=value;
+            assert!(PortableCharacter::decode(&invalid.to_string()).is_err());
+        }
+        let mut bad=parsed.clone();
+        bad["ownerMemory"]["aliases"][0]["value"]=serde_json::json!(" line ");
+        assert!(PortableCharacter::decode(&bad.to_string()).is_err());
+        let mut bad=parsed.clone();
+        bad["ownerMemory"]["facts"][0]["summary"]=serde_json::json!("x".repeat(481));
+        assert!(PortableCharacter::decode(&bad.to_string()).is_err());
+        let mut bad=parsed.clone();
+        bad["ownerMemory"]["facts"][0]["kind"]=serde_json::json!("credential");
+        assert!(PortableCharacter::decode(&bad.to_string()).is_err());
+        let mut bad=parsed.clone();
+        bad["ownerMemory"]["facts"][0]["source"]=serde_json::json!("directStatement");
+        assert!(PortableCharacter::decode(&bad.to_string()).is_err());
+        let mut bad=parsed.clone();
+        let alias=bad["ownerMemory"]["aliases"][0].clone();
+        bad["ownerMemory"]["aliases"].as_array_mut().unwrap().push(alias);
+        assert!(PortableCharacter::decode(&bad.to_string()).is_err());
     }
     #[test]
     fn keeps_character_identity_and_selection_after_reopen(){

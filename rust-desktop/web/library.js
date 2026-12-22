@@ -63,6 +63,8 @@
     }
     if(which==='characters'){void loadCharacters();void loadModels();}
     if(which==='models')void loadModels();
+    const pageEvent=typeof CustomEvent==='function'?new CustomEvent('soulbot:workspace-page',{detail:{screen:which}}):Object.assign(new Event('soulbot:workspace-page'),{detail:{screen:which}});
+    window.dispatchEvent(pageEvent);
   }
 
   function display(item) {
@@ -181,7 +183,7 @@
   }
   function selectModels(target,kind,selected) {
     const options=[new Option('Automatic','')];
-    const visible=[...models.values()].filter(item=>item.kind===kind);
+    const visible=[...models.values()].filter(item=>item.kind===kind&&item.id!=="qwen3-tts-base-1.7b");
     for(const item of visible) {
       const tag=item.status==='installed'?'':' (not installed)';
       options.push(new Option((item.title||item.id)+tag,item.id));
@@ -276,7 +278,7 @@
   async function exportSelected(includeMemory) {
     const item=find(draftId);
     if(!item||busy||dirty||!isFn('exportCharacter'))return;
-    if(includeMemory&&window.confirm('This export contains the character’s private local Memory notes. Keep the file private and share it only with trusted people. Include these notes?')!==true)return;
+    if(includeMemory&&window.confirm('This export contains your private local Memory, including notes, aliases and facts. Keep the file private and share it only with trusted people. Include Memory?')!==true)return;
     controls['export-menu'].open=false;
     busy=true;editorButtons();feedback('character','Preparing portable character…');
     try {
@@ -306,10 +308,15 @@
     try {
       const json=await file.text();
       if(typeof json!=='string'||new Blob([json]).size>4*1024*1024)throw new Error('The character file exceeded the 4 MiB limit.');
-      // The native validator owns the schema and creates a fresh local identity.
-      // Never interpret imported text as code or HTML.
+      // Only inspect the presence of private fields for an explicit choice.
+      // The native validator still owns the schema and creates a fresh ID.
+      const envelope=JSON.parse(json);
+      const hasMemory=(Array.isArray(envelope?.memory)&&envelope.memory.length>0)||
+        (Array.isArray(envelope?.ownerMemory?.aliases)&&envelope.ownerMemory.aliases.length>0)||
+        (Array.isArray(envelope?.ownerMemory?.facts)&&envelope.ownerMemory.facts.length>0);
+      const includeMemory=hasMemory&&window.confirm('This character file includes private local Memory (notes, aliases or facts). Import that Memory into the new character? Cancel imports the character only.')===true;
       busy=false;
-      await characterAction('importCharacter',{json},'Character imported. Its original identity and settings remain separate.');
+      await characterAction('importCharacter',{json,includeMemory},'Character imported. Its original identity and settings remain separate.');
     } catch(error){feedback('character',cleanError(error),true);}
     finally{busy=false;editorButtons();}
   }
@@ -410,6 +417,17 @@
 
   for(const button of nav)button.addEventListener('click',()=>showPage(button.dataset.screen));
   window.addEventListener('soulbot:open-audio-settings',()=>showPage('talk'));
+  window.addEventListener('soulbot:open-packages',()=>showPage('models'));
+  window.addEventListener('soulbot:voice-studio-updated',event=>{
+    const ids=new Set((event.detail?.voices||[]).map(voice=>voice.id));
+    for(const id of models.keys()){
+      if(/^clone-[a-f0-9]{32}$/.test(id)&&!ids.has(id)){
+        modelCards.get(id)?.row.remove?.();modelCards.delete(id);modelRevisions.delete(id);models.delete(id);
+      }
+    }
+    modelPickers(true);
+    void loadModels(true);
+  });
   for(const id of fieldIds) controls[id].addEventListener('input',()=>{dirty=true;editorButtons();});
   controls['new-character'].addEventListener('click',()=>{
     if(!draftId&&draftReady) {

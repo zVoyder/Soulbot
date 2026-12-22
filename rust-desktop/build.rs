@@ -6,6 +6,7 @@ fn main() {
             "capture_end",
             "talk_interrupt", "talk_output_finished",
             "talk", "caption_preview", "caption_cancel_preview",
+            "voice_studio_capture_begin","voice_studio_capture_end","voice_studio_snapshot","voice_studio_create","voice_studio_preview","voice_studio_remove",
             "characters", "save_character", "activate_character", "pick_avatar", "remove_avatar", "export_character", "import_character", "models", "download_model", "cancel_model",
             "archive_history", "archive_set_consent", "archive_delete", "archive_clear",
             "memory_snapshot", "memory_set_consent", "memory_save_note", "memory_forget_note", "memory_clear",

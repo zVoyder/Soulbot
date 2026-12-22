@@ -13,14 +13,15 @@ mod discord_service;
 
 use archive::{ArchiveTicket, DesktopArchive, DesktopPersona, HistorySnapshot};
 
-use library::{Library, ModelView};
+use library::{Library, ModelView, VoiceStudioSnapshot};
 use desktop_memory::{DesktopMemory, DesktopMemoryIdentity, DesktopMemorySnapshot, DesktopRecall, DesktopPersonRecall, PersonMemorySnapshot};
 use serde::Serialize;
 use soulbot_core::{
     ChatMessage, TalkCoordinator, TalkRuntime,
     catalogue::ModelKind,
     profiles::{Profile, ProfileDraft, ProfileSnapshot, PortableCharacter},
-    qwen_provider::{Kind as SpeechKind, QwenSpeechWorker},
+    qwen_provider::{Kind as SpeechKind, QwenSpeechWorker, Profile as SpeechProfile},
+    voice_clone::{VoiceReference,is_clone_id,validate_reference},
     engines::{LlamaConfig, LlamaRouter, PiperConfig, RoutingCandidate, WhisperConfig},
 };
 use std::{
@@ -48,6 +49,8 @@ struct Desktop {
     next_capture: AtomicU64,
     pending_capture: Mutex<Option<PendingCapture>>,
     preview:Arc<Mutex<Option<CaptionJob>>>,
+    studio_capture:Mutex<Option<StudioCapture>>,
+    studio_preview_audio:AtomicBool,
     runtime: Mutex<Option<ActiveRuntime>>,
     library: Arc<Library>,
     archive: Arc<DesktopArchive>,
@@ -67,6 +70,7 @@ struct ActiveRuntime {
 }
 struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
 struct CaptionJob {capture_id:u64,request_id:String,cancel:Arc<AtomicBool>}
+struct StudioCapture{id:u64,nonce:String,_activity:ActivityLease}
 
 impl Desktop {
     fn new(library: Library, archive: DesktopArchive, memory: DesktopMemory, engine_resources: Option<PathBuf>) -> Self {
@@ -78,6 +82,8 @@ impl Desktop {
             next_capture: AtomicU64::new(1),
             pending_capture: Mutex::new(None),
             preview:Arc::new(Mutex::new(None)),
+            studio_capture:Mutex::new(None),
+            studio_preview_audio:AtomicBool::new(false),
             runtime: Mutex::new(None),
             library: Arc::new(library),
             archive: Arc::new(archive),
@@ -114,6 +120,8 @@ impl Desktop {
         }
         self.active_capture.store(0, Ordering::SeqCst);
         self.cancel_caption(None);
+        self.studio_capture.lock().unwrap_or_else(|e|e.into_inner()).take();
+        self.studio_preview_audio.store(false,Ordering::Release);
         self.coordinator.stop();
         // An in-flight worker may retain an Arc until cancellation unwinds. The local
         // engine runtime and warm process are dropped when the last worker releases it.
@@ -248,6 +256,7 @@ enum Transcriber { Whisper(WhisperConfig), Qwen(QwenSpeechWorker) }
 enum VoiceSynthesis {
     Piper(PiperConfig),
     Qwen { worker: QwenSpeechWorker, speaker: &'static str },
+    Clone {worker:QwenSpeechWorker,reference:VoiceReference},
 }
 
 impl TalkRuntime for DesktopVoiceRuntime {
@@ -269,6 +278,8 @@ impl TalkRuntime for DesktopVoiceRuntime {
             VoiceSynthesis::Piper(config)=>config.synthesize(text,cancel).map_err(|e|e.to_string()),
             VoiceSynthesis::Qwen{worker,speaker}=>worker.synthesize(text,"Auto",speaker,None,cancel)
                 .map_err(|e|e.to_string()),
+            VoiceSynthesis::Clone{worker,reference}=>worker.synthesize_clone(text,"Auto",&reference.wav,reference.transcript.as_deref(),cancel)
+                .map_err(|e|e.to_string()),
         }
     }
 }
@@ -285,7 +296,7 @@ impl DesktopVoiceRuntime {
             worker.warm(cancel).map_err(|e|e.to_string())?;
         }
         self.router.warm(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)?;
-        if let VoiceSynthesis::Qwen{worker,..}=&self.voice {
+        if let VoiceSynthesis::Qwen{worker,..}|VoiceSynthesis::Clone{worker,..}=&self.voice {
             worker.warm(cancel).map_err(|e|e.to_string())?;
         }
         Ok(())
@@ -314,7 +325,9 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
     let stt_id=character.as_ref().and_then(|p|p.stt_id.as_deref());
     let voice_id=character.as_ref().and_then(|p|p.voice_id.as_deref());
     let qwen_stt=stt_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Asr));
-    let qwen_voice=voice_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Tts));
+    let clone_reference=voice_id.filter(|id|is_clone_id(id)).map(|id|library.studio_reference(id)).transpose()?;
+    let qwen_voice=if clone_reference.is_some(){Some(qwen_speech::Choice::clone_base())}
+        else{voice_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Tts))};
     let whisper_model = if qwen_stt.is_some(){None}else{Some(match stt_id {
         Some(id) => library.resolve(id, ModelKind::Stt, cancel)?.primary_model,
         None => match development_file("SOULBOT_WHISPER_MODEL")? {
@@ -382,6 +395,8 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
         _=>return Err("Speech recognition configuration is unavailable.".into()),
     };
     let voice=match (qwen_voice,piper_model){
+        (Some(choice),None) if choice.profile==SpeechProfile::Clone=>VoiceSynthesis::Clone{
+            worker:library.qwen_worker(choice,cancel)?,reference:clone_reference.ok_or("Choose a cloned voice in Voice Studio.")?},
         (Some(choice),None)=>VoiceSynthesis::Qwen{worker:library.qwen_worker(choice,cancel)?,
             speaker:choice.speaker.ok_or("Qwen preset is unavailable.")?},
         (None,Some((model,config)))=>VoiceSynthesis::Piper(PiperConfig{executable:piper_executable,model,config}),
@@ -470,7 +485,7 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     {
         let slot=desktop.runtime_slot();
         let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
-        if slot.is_some() || pending.is_some() {
+        if slot.is_some() || pending.is_some() || desktop.studio_capture.lock().unwrap_or_else(|e|e.into_inner()).is_some() {
             return Err("A desktop microphone session is already starting or active.".into());
         }
         *pending=Some(PendingCapture{id,nonce,cancel:cancel.clone()});
@@ -757,16 +772,13 @@ fn workspace(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .on_permission_request(|webview, permission| {
-            let armed = webview
-                .state::<Desktop>()
-                .active_capture
-                .load(Ordering::SeqCst)
-                != 0;
+            let state=webview.state::<Desktop>();
+            let armed=state.active_capture.load(Ordering::SeqCst)!=0;
+            let studio=state.studio_capture.lock().is_ok_and(|s|s.is_some());
             match permission {
-                PermissionKind::Microphone | PermissionKind::Autoplay if armed => {
-                    PermissionResponse::Allow
-                }
-                _ => PermissionResponse::Deny,
+                PermissionKind::Microphone if armed||studio=>PermissionResponse::Allow,
+                PermissionKind::Autoplay if armed||state.studio_preview_audio.load(Ordering::Acquire)=>PermissionResponse::Allow,
+                _=>PermissionResponse::Deny,
             }
         })
         .build()?;
@@ -795,6 +807,88 @@ fn stop_capture(app: &AppHandle) {
             (),
         );
     }
+}
+
+#[tauri::command]
+fn voice_studio_capture_begin(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String)->Result<u64,String>{
+    require_main(&window)?;
+    if !valid_request_id(&nonce){return Err("Invalid Voice Studio recording request.".into())}
+    if !desktop.library.studio_snapshot()?.available{return Err("Install the verified Voice Studio package first.".into())}
+    let _runtime=desktop.runtime_slot();
+    let pending=desktop.pending_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+    let mut slot=desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+    if pending.is_some()||slot.is_some()||desktop.active_capture.load(Ordering::SeqCst)!=0{
+        return Err("Stop the current microphone session first.".into())
+    }
+    let id=desktop.next_capture.fetch_add(1,Ordering::SeqCst);
+    *slot=Some(StudioCapture{id,nonce,_activity:desktop.protect_activity()?});
+    Ok(id)
+}
+#[tauri::command]
+fn voice_studio_capture_end(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:Option<u64>,nonce:Option<String>)->Result<(),String>{
+    require_main(&window)?;
+    let mut slot=desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+    if slot.as_ref().is_some_and(|s|capture_id==Some(s.id)||nonce.as_deref()==Some(s.nonce.as_str())){slot.take();}
+    Ok(())
+}
+#[tauri::command]
+async fn voice_studio_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<VoiceStudioSnapshot,String>{
+    require_main(&window)?;
+    let library=Arc::clone(&desktop.library);
+    tauri::async_runtime::spawn_blocking(move||library.studio_snapshot()).await.map_err(|_|"Voice Studio is unavailable.".to_owned())?
+}
+fn studio_idle(desktop:&Desktop)->Result<(),String>{
+    if desktop.active_capture.load(Ordering::SeqCst)!=0||
+        desktop.pending_capture.lock().map_err(|_|"Microphone state unavailable.")?.is_some()||
+        desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?.is_some(){
+        return Err("Stop Talk or the recording before generating a cloned voice.".into())
+    }
+    Ok(())
+}
+#[tauri::command]
+async fn voice_studio_create(window:WebviewWindow,desktop:State<'_,Desktop>,name:String,wav:Vec<u8>,transcript:Option<String>,consent:bool)->Result<VoiceStudioSnapshot,String>{
+    require_main(&window)?;
+    studio_idle(&desktop)?;
+    let transcript=validate_reference(&wav,transcript.as_deref(),consent)?;
+    if name.trim().is_empty()||name.trim().len()>80||name.chars().any(char::is_control){return Err("Enter a short voice name.".into())}
+    let library=Arc::clone(&desktop.library);
+    let activity=desktop.protect_activity()?;
+    // Verify that the actual Base model accepts this reference before adding it.
+    // No sample is persisted when inference fails. It never leaves this process.
+    tauri::async_runtime::spawn_blocking(move||{
+        let _activity=activity;
+        let cancel=AtomicBool::new(false);
+        let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
+        worker.synthesize_clone("Hello, this is a voice preview.","Auto",&wav,transcript.as_deref(),&cancel)
+            .map_err(|e|e.to_string())?;
+        library.studio_create(&name,&wav,transcript.as_deref(),consent)
+    }).await.map_err(|_|"Voice Studio could not create the voice.".to_owned())?
+}
+#[derive(Serialize)]
+struct StudioVoicePreview{wav:Vec<u8>}
+#[tauri::command]
+async fn voice_studio_preview(window:WebviewWindow,desktop:State<'_,Desktop>,id:String,text:String)->Result<StudioVoicePreview,String>{
+    require_main(&window)?;
+    studio_idle(&desktop)?;
+    if text.trim().is_empty()||text.chars().count()>300||text.contains('\0'){return Err("Enter up to 300 characters to preview.".into())}
+    let library=Arc::clone(&desktop.library);
+    let activity=desktop.protect_activity()?;
+    let wav=tauri::async_runtime::spawn_blocking(move||{
+        let _activity=activity;
+        let reference=library.studio_reference(&id)?;
+        let cancel=AtomicBool::new(false);
+        let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
+        worker.synthesize_clone(&text,"Auto",&reference.wav,reference.transcript.as_deref(),&cancel).map_err(|e|e.to_string())
+    }).await.map_err(|_|"Voice preview worker stopped.".to_owned())??;
+    desktop.studio_preview_audio.store(true,Ordering::Release);
+    Ok(StudioVoicePreview{wav})
+}
+#[tauri::command]
+fn voice_studio_remove(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<VoiceStudioSnapshot,String>{
+    require_main(&window)?;
+    studio_idle(&desktop)?;
+    let _activity=desktop.protect_activity()?;
+    desktop.library.studio_remove(&id)
 }
 
 #[tauri::command]
@@ -868,22 +962,22 @@ fn export_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String,inc
     require_main(&window)?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Character state is unavailable.".to_owned())?;
     let profile=desktop.library.profile(&id)?;
-    let notes=if include_memory {Some(desktop.memory.export_notes(&DesktopMemoryIdentity::from_profile(Some(&profile)))?)}else{None};
-    PortableCharacter::from_profile(&profile,notes).encode()
+    let (notes,owner)=if include_memory {desktop.memory.export_owner_bundle(&DesktopMemoryIdentity::from_profile(Some(&profile)))?}else{(None,None)};
+    PortableCharacter::from_profile(&profile,notes).with_owner_memory(owner).encode()
 }
 #[tauri::command]
-fn import_character(window:WebviewWindow,desktop:State<'_,Desktop>,json:String)->Result<ProfileSnapshot,String>{
+fn import_character(window:WebviewWindow,desktop:State<'_,Desktop>,json:String,include_memory:Option<bool>)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Character state is unavailable.".to_owned())?;
-    let data=PortableCharacter::decode(&json)?;
+    let mut data=PortableCharacter::decode(&json)?;
+    // Older renderer calls and character-only imports never import private
+    // Memory by default. The caller must affirmatively choose it.
+    if include_memory!=Some(true){data.memory=None;data.owner_memory=None;}
     let mut imported_identity=None;
-    let result=desktop.library.import_character(data,|profile,notes|{
-        if let Some(notes)=notes.filter(|n|!n.is_empty()){
-            let identity=DesktopMemoryIdentity::from_profile(Some(profile));
-            desktop.memory.import_notes(&identity,notes)?;
-            imported_identity=Some(identity);
-        }
+    let result=desktop.library.import_character(data,|profile,notes,owner|{
+        let identity=DesktopMemoryIdentity::from_profile(Some(profile));
+        if desktop.memory.import_owner_bundle(&identity,notes,owner)?{imported_identity=Some(identity);}
         Ok(())
     });
     if result.is_err(){
@@ -1163,7 +1257,8 @@ fn main() {
             capture_cancel_pending,
             capture_end,
             talk_interrupt, talk_output_finished,
-            talk, caption_preview, caption_cancel_preview, characters, save_character, activate_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
+            talk, caption_preview, caption_cancel_preview,
+            voice_studio_capture_begin,voice_studio_capture_end,voice_studio_snapshot,voice_studio_create,voice_studio_preview,voice_studio_remove,characters, save_character, activate_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
             person_memory_snapshot, person_alias_save, person_alias_forget, person_fact_forget,

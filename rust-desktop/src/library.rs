@@ -3,8 +3,9 @@ use crate::qwen_speech::{Choice, ManagedSpeech};
 use serde::Serialize;
 use soulbot_core::{
     catalogue::{InstallStatus, InstalledModel, ModelCatalogue, ModelKind, ModelPackage},
-    profiles::{Profile, ProfileDraft, ProfileSnapshot, ProfileStore, PortableCharacter, PortableNote},
+    profiles::{Profile, ProfileDraft, ProfileSnapshot, ProfileStore, PortableCharacter, PortableNote, PortableOwnerMemory},
     qwen_provider::{Kind as SpeechKind, QwenSpeechWorker},
+    voice_clone::{VoiceStore,VoiceInfo,VoiceReference,is_clone_id},
 };
 use std::{
     collections::HashMap,
@@ -35,11 +36,14 @@ struct Download {
     cancel: Arc<AtomicBool>,
     received: u64,
 }
+#[derive(Serialize)]
+pub struct VoiceStudioSnapshot{pub available:bool,voices:Vec<VoiceInfo>,message:String}
 pub struct Library {
     profiles: Mutex<ProfileStore>,
     catalogue: ModelCatalogue,
     models_dir: PathBuf,
     speech: ManagedSpeech,
+    voices:Mutex<VoiceStore>,
     downloads: Mutex<HashMap<String, Download>>,
     failures: Mutex<HashMap<String, String>>,
 }
@@ -62,6 +66,7 @@ impl Library {
             catalogue: ModelCatalogue::bundled().map_err(|e| e.to_string())?,
             models_dir: root.join("models"),
             speech: ManagedSpeech::new(root.join("speech-providers"),resources),
+            voices:Mutex::new(VoiceStore::new(root.join("voice-studio"))),
             downloads: Mutex::default(),
             failures: Mutex::default(),
         })
@@ -73,7 +78,7 @@ impl Library {
         locked(&self.profiles).snapshot().items.into_iter().find(|p|p.id==id).ok_or_else(||"Character not found.".into())
     }
     pub fn import_character(&self,data:PortableCharacter,
-        prepare_memory:impl FnOnce(&Profile,Option<&[PortableNote]>)->Result<(),String>)->Result<ProfileSnapshot,String>{
+        prepare_memory:impl FnOnce(&Profile,Option<&[PortableNote]>,Option<&PortableOwnerMemory>)->Result<(),String>)->Result<ProfileSnapshot,String>{
         // Known portable choices can be restored before their packages are installed.
         for (requested,kind) in [(&data.model_id,ModelKind::Llm),(&data.stt_id,ModelKind::Stt),(&data.voice_id,ModelKind::Tts)]{
             if let Some(id)=requested.as_ref().filter(|v|!v.is_empty()){
@@ -95,6 +100,13 @@ impl Library {
     pub fn save(&self, draft: ProfileDraft) -> Result<ProfileSnapshot, String> {
         for (requested, kind) in [(&draft.model_id, ModelKind::Llm), (&draft.stt_id, ModelKind::Stt), (&draft.voice_id, ModelKind::Tts)] {
             if let Some(id) = requested.as_ref().filter(|v| !v.is_empty()) {
+                if kind==ModelKind::Tts&&is_clone_id(id){
+                    if !self.speech.ready(Choice::clone_base())||!locked(&self.voices).list()?.iter().any(|v|v.id==*id){
+                        return Err("Choose an existing Voice Studio voice and install its Base package.".into())
+                    }
+                    continue;
+                }
+                if id==Choice::clone_base().id(){return Err("Create or choose an actual cloned voice in Voice Studio.".into())}
                 let qwen = match kind {
                     ModelKind::Stt => Choice::lookup(id, SpeechKind::Asr),
                     ModelKind::Tts => Choice::lookup(id, SpeechKind::Tts),
@@ -118,7 +130,30 @@ impl Library {
         let mut items = self.catalogue.packages().iter().map(|package| self.view(package)).collect::<Vec<_>>();
         self.speech.refresh(&AtomicBool::new(false));
         items.extend(self.speech.catalogue().into_iter().map(|choice|self.qwen_view(choice)));
+        if self.speech.ready(Choice::clone_base()){
+            if let Ok(voices)=locked(&self.voices).list(){
+                items.extend(voices.into_iter().map(|v|ModelView{id:v.id,kind:"tts",title:format!("{} · Local cloned voice",v.name),
+                    license:"Private local voice".into(),bytes:0,status:"installed",received_bytes:None,message:None,routing_preset:None,languages:Vec::new()}));
+            }
+        }
         items
+    }
+    pub fn studio_snapshot(&self)->Result<VoiceStudioSnapshot,String>{
+        let available=self.speech.ready(Choice::clone_base())||self.speech.refresh_clone(&AtomicBool::new(false));
+        Ok(VoiceStudioSnapshot{available,voices:locked(&self.voices).list()?,
+            message:if available{"Voice cloning runs locally.".into()}else{"Install the verified Qwen3-TTS 1.7B Base package in Packages.".into()}})
+    }
+    pub fn studio_reference(&self,id:&str)->Result<VoiceReference,String>{locked(&self.voices).get(id)}
+    pub fn studio_create(&self,name:&str,wav:&[u8],transcript:Option<&str>,consent:bool)->Result<VoiceStudioSnapshot,String>{
+        locked(&self.voices).create(name,wav,transcript,consent)?;
+        self.studio_snapshot()
+    }
+    pub fn studio_remove(&self,id:&str)->Result<VoiceStudioSnapshot,String>{
+        if self.characters().items.iter().any(|p|p.voice_id.as_deref()==Some(id)){
+            return Err("Choose a different voice for every character using this voice before removing it.".into());
+        }
+        locked(&self.voices).remove(id)?;
+        self.studio_snapshot()
     }
     fn qwen_choice(id:&str)->Option<Choice>{Choice::lookup(id,SpeechKind::Asr).or_else(||Choice::lookup(id,SpeechKind::Tts))}
     fn qwen_view(&self,choice:Choice)->ModelView{

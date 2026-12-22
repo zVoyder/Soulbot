@@ -10,7 +10,7 @@ fn unsupported_application_build_does_not_expose_or_start_qwen(){
     let provider=ManagedSpeech::new(root.path().to_owned(),None);
     let cancel=AtomicBool::new(false);
     let voice=Choice::lookup("qwen3-tts-quality-it-serena",Kind::Tts).unwrap();
-    assert_eq!(voice.title(),"Qwen3-TTS 1.7B · Serena (Italian)");
+    assert_eq!(voice.title(),"Qwen3-TTS 1.7B · Serena (multilingual)");
     assert_eq!(voice.bytes(),4_520_217_432);
     assert!(provider.refresh(&cancel).is_empty());
     assert!(!provider.ready(voice));

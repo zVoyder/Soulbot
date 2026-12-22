@@ -3,6 +3,8 @@ pub mod engines;
 pub mod qwen_provider;
 #[cfg(all(feature = "catalogue", feature = "profiles"))]
 pub mod qwen_install;
+#[cfg(all(feature = "catalogue", feature = "profiles"))]
+pub mod voice_clone;
 pub mod routing;
 mod talk;
 mod wave;

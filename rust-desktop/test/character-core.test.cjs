@@ -34,7 +34,7 @@ async function build(){
     },
     memoryClear:async({personaId})=>{calls.push(['clear',personaId]);notes[personaId]=[];return window.soulbot.memorySnapshot({personaId});},
     exportCharacter:async({id,includeMemory})=>{calls.push(['export',id,includeMemory]);return JSON.stringify({name:profiles.find(x=>x.id===id).name,...(includeMemory?{notes:notes[id]}:{})});},
-    importCharacter:async({json})=>{calls.push(['import',json]);const data=JSON.parse(json);profiles.push({id:'imported',name:data.name,soul:'Imported core.'});return snapshot();},
+    importCharacter:async({json,includeMemory})=>{calls.push(['import',json,includeMemory]);const data=JSON.parse(json);profiles.push({id:'imported',name:data.name,soul:'Imported core.'});return snapshot();},
     saveCharacter:async()=>snapshot(),activateCharacter:async()=>snapshot(),
   };
   const document={
@@ -94,4 +94,22 @@ test('portable export excludes Memory by default and requires explicit approval 
   assert.equal(el('character-soul').value,'Imported core.');
   assert.equal(el('talk-character').textContent,'Souly');
   assert.equal(el('open-soul').attrs['aria-pressed'],'true');
+});
+
+test('structured or legacy Memory import requires explicit confirmation; denial still imports profile only',async()=>{
+  for(const approve of [true,false]){
+    for(const owner of [{ownerMemory:{aliases:[{kind:'preferredName',value:'Denis'}],facts:[]}},{memory:[{label:'style',summary:'Short replies'}]}]){
+      const shell=await build(),el=shell.byId;
+      const prompts=[];
+      shell.window.confirm=message=>{prompts.push(message);return approve;};
+      const json=JSON.stringify({name:'Imported',...owner});
+      el('import-character-file').files=[{name:'owner.soulbot.json',size:new Blob([json]).size,text:async()=>json}];
+      el('import-character-file').dispatchEvent(new Event('change'));await ticks();await ticks();
+      assert.equal(prompts.length,1);
+      assert.match(prompts[0],/private local Memory/);
+      assert.deepEqual(shell.calls.find(([cmd])=>cmd==='import'),['import',json,approve]);
+      assert.equal(el('core-character-name').textContent,'Imported');
+      assert.equal(el('talk-character').textContent,'Souly');
+    }
+  }
 });

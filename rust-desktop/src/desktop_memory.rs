@@ -4,8 +4,8 @@
 use serde::Serialize;
 use soulbot_core::ChatMessage;
 use soulbot_core::character_memory::{ApprovedSummary, CharacterMemory, Delivery, MemoryError, Recall, Scope};
-use soulbot_core::profiles::{Profile,PortableNote};
-use soulbot_core::person_memory::{PersonMemory,PersonRecall,AliasKind,FactKind,FactSource,EvidenceKind};
+use soulbot_core::profiles::{Profile,PortableNote,PortableOwnerMemory,PortableOwnerAlias,PortableOwnerFact,PortableAliasKind,PortableFactKind};
+use soulbot_core::person_memory::{PersonMemory,PersonRecall,Alias,ApprovedFact,AliasKind,FactKind,FactSource,EvidenceKind};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -77,10 +77,21 @@ fn fact_name(kind:FactKind)->&'static str{match kind{
     FactKind::Preference=>"preference",FactKind::Project=>"project",FactKind::CommunicationStyle=>"communicationStyle",FactKind::OtherReviewed=>"otherReviewed",
 }}
 fn fact_source(source:FactSource)->&'static str{match source{FactSource::SubjectReviewed=>"subjectReviewed",
-    FactSource::OwnerReviewedModelSuggestion=>"ownerReviewedModelSuggestion",FactSource::OwnerAuthorizedDirectLearning=>"ownerAuthorizedDirectLearning"}}
+    FactSource::OwnerReviewedModelSuggestion=>"ownerReviewedModelSuggestion",FactSource::OwnerAuthorizedDirectLearning=>"ownerAuthorizedDirectLearning",FactSource::OwnerImportedReview=>"ownerImportedReview"}}
 fn evidence_name(kind:EvidenceKind)->&'static str{match kind{
-    EvidenceKind::SubjectReviewed=>"subjectReviewed",EvidenceKind::DirectStatement=>"directStatement",EvidenceKind::Inference=>"inference",
+    EvidenceKind::SubjectReviewed=>"subjectReviewed",EvidenceKind::DirectStatement=>"directStatement",EvidenceKind::Inference=>"inference",EvidenceKind::ImportedRecord=>"importedRecord",
 }}
+
+fn portable_alias(kind:AliasKind)->PortableAliasKind{match kind{
+    AliasKind::PreferredName=>PortableAliasKind::PreferredName,AliasKind::Nickname=>PortableAliasKind::Nickname,AliasKind::DisplayName=>PortableAliasKind::DisplayName}}
+fn native_alias(kind:PortableAliasKind)->AliasKind{match kind{
+    PortableAliasKind::PreferredName=>AliasKind::PreferredName,PortableAliasKind::Nickname=>AliasKind::Nickname,PortableAliasKind::DisplayName=>AliasKind::DisplayName}}
+fn portable_fact(kind:FactKind)->PortableFactKind{match kind{
+    FactKind::Preference=>PortableFactKind::Preference,FactKind::Project=>PortableFactKind::Project,
+    FactKind::CommunicationStyle=>PortableFactKind::CommunicationStyle,FactKind::OtherReviewed=>PortableFactKind::OtherReviewed}}
+fn native_fact(kind:PortableFactKind)->FactKind{match kind{
+    PortableFactKind::Preference=>FactKind::Preference,PortableFactKind::Project=>FactKind::Project,
+    PortableFactKind::CommunicationStyle=>FactKind::CommunicationStyle,PortableFactKind::OtherReviewed=>FactKind::OtherReviewed}}
 
 pub(crate) struct DesktopRecall {
     identity:DesktopMemoryIdentity,
@@ -234,6 +245,54 @@ impl DesktopMemory {
 
     pub fn export_notes(&self,identity:&DesktopMemoryIdentity)->Result<Vec<PortableNote>,String>{
         Ok(self.snapshot(identity)?.notes.into_iter().map(|n|PortableNote{label:n.label,summary:n.summary}).collect())
+    }
+    /// Explicit include-Memory export of the authenticated local owner only.
+    /// Never initialize data, alter consent, or enumerate Discord principals.
+    pub fn export_owner_bundle(&self,identity:&DesktopMemoryIdentity)->Result<(Option<Vec<PortableNote>>,Option<PortableOwnerMemory>),String>{
+        let _gate=self.person_gate.lock().map_err(|_|"Person Memory state is unavailable.")?;
+        if !self.legacy_enabled(identity).map_err(|e|e.to_string())? {return Ok((None,None));}
+        let notes=self.export_notes(identity)?;
+        let structured=self.with_person(false,|db|{
+            if db.preference(&identity.id,DELIVERY,SCOPE)?!=Some(true){return Ok(None);}
+            let recall=db.recall(&identity.id,DELIVERY,SCOPE)?;
+            let bundle=PortableOwnerMemory{
+                aliases:recall.aliases().iter().map(|a|PortableOwnerAlias{kind:portable_alias(a.kind),value:a.value.clone()}).collect(),
+                // Do not serialize original confidence or provenance claims.
+                facts:recall.facts().iter().map(|f|PortableOwnerFact{kind:portable_fact(f.kind),label:f.label.clone(),summary:f.summary.clone()}).collect(),
+            };
+            Ok((!bundle.is_empty()).then_some(bundle))
+        }).map_err(|e|e.to_string())?.flatten();
+        if let Some(owner)=structured.as_ref(){owner.validate()?;}
+        Ok((Some(notes),structured))
+    }
+    /// The caller has already requested an independent profile and received
+    /// explicit approval for importing its optional private Memory. Check
+    /// fresh IDs in both stores before writing; rollback the fresh notes on
+    /// any structured insertion failure.
+    pub fn import_owner_bundle(&self,identity:&DesktopMemoryIdentity,notes:Option<&[PortableNote]>,
+        owner:Option<&PortableOwnerMemory>)->Result<bool,String>{
+        let notes=notes.unwrap_or(&[]);
+        let owner=owner.filter(|data|!data.is_empty());
+        if notes.is_empty()&&owner.is_none(){return Ok(false);}
+        if let Some(data)=owner{data.validate()?;}
+        let _gate=self.person_gate.lock().map_err(|_|"Person Memory state is unavailable.")?;
+        if self.with(false,|db|db.desktop_preference(&identity.id)).map_err(|e|e.to_string())?.flatten().is_some()||
+            self.with_person(false,|db|db.preference(&identity.id,DELIVERY,SCOPE)).map_err(|e|e.to_string())?.flatten().is_some() {
+            return Err("Memory already exists for this character; import must create a fresh identity.".into());
+        }
+        let approved=notes.iter().map(|n|ApprovedSummary{label:&n.label,summary:&n.summary}).collect::<Vec<_>>();
+        self.with(true,|db|db.import_desktop(&identity.id,&approved)).map_err(|e|e.to_string())?;
+        if let Some(data)=owner{
+            let aliases=data.aliases.iter().map(|a|Alias{kind:native_alias(a.kind),value:a.value.clone()}).collect::<Vec<_>>();
+            let facts=data.facts.iter().map(|f|ApprovedFact{kind:native_fact(f.kind),label:&f.label,summary:&f.summary}).collect::<Vec<_>>();
+            if let Err(error)=self.with_person(true,|db|db.import_local_owner(&identity.id,&aliases,&facts)){
+                // This ID was just created and was checked fresh in both stores.
+                // The structured transaction rolled back; remove the staged notes.
+                let _=self.with(false,|db|db.clear_desktop(&identity.id));
+                return Err(error.to_string());
+            }
+        }
+        Ok(true)
     }
     pub fn import_notes(&self,identity:&DesktopMemoryIdentity,notes:&[PortableNote])->Result<(),String>{
         if notes.is_empty(){return Ok(())}
@@ -476,6 +535,52 @@ mod tests{
         store.set_consent(&owner,true).unwrap();
         assert!(store.person_snapshot(&owner).unwrap().persons[0].aliases.is_empty());
         drop((legacy,store));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn portable_owner_bundle_roundtrip_excludes_discord_and_keeps_original_opt_out(){
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("soulbot-owner-export-{}-{stamp}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("memory.db");
+        let store=DesktopMemory::new(path.clone());
+        let original=DesktopMemoryIdentity{id:"original".into(),name:"Original".into()};
+        let copy=DesktopMemoryIdentity{id:"copy".into(),name:"Copy".into()};
+        let blocked=DesktopMemoryIdentity{id:"blocked".into(),name:"Blocked".into()};
+        store.save(&original,"manual","Manual note").unwrap();
+        store.person_alias_save(&original,"preferredName","Denis").unwrap();
+        let record=store.person_recall(original.clone()).unwrap().unwrap();
+        store.learn_final_person(&record,"I prefer concise answers",||true).unwrap();
+        let mut remote=PersonMemory::open(&path).unwrap();
+        let delivery=Delivery::DiscordEphemeral{account:7,guild:8,channel:9};
+        remote.set_enabled(&original.id,delivery,Scope::PortablePersonal,true).unwrap();
+        remote.add_alias(&original.id,delivery,Scope::PortablePersonal,AliasKind::Nickname,"Private remote alias").unwrap();
+        remote.save_approved_fact(&original.id,delivery,Scope::PortablePersonal,ApprovedFact{kind:FactKind::Preference,label:"private",summary:"Private remote fact"}).unwrap();
+        let (manual,owner)=store.export_owner_bundle(&original).unwrap();
+        assert_eq!(manual.as_ref().unwrap()[0].summary,"Manual note");
+        let owner=owner.as_ref().unwrap();
+        assert_eq!(owner.aliases.len(),1);assert_eq!(owner.aliases[0].value,"Denis");
+        assert_eq!(owner.facts.len(),1);assert_eq!(owner.facts[0].summary,"Prefers concise answers.");
+        assert!(store.import_owner_bundle(&copy,manual.as_deref(),Some(owner)).unwrap());
+        let view=store.person_snapshot(&copy).unwrap();
+        assert_eq!(view.persons[0].display_name,"Denis");
+        assert_eq!(view.persons[0].facts[0].source,"ownerImportedReview");
+        assert_eq!(view.persons[0].facts[0].evidence,"importedRecord");
+        assert_eq!(view.persons[0].facts[0].confidence,0);
+        assert_eq!(store.snapshot(&copy).unwrap().notes[0].summary,"Manual note");
+        assert!(remote.recall(&copy.id,delivery,Scope::PortablePersonal).is_err());
+        assert!(store.import_owner_bundle(&original,manual.as_deref(),Some(owner)).is_err());
+        assert_eq!(store.person_snapshot(&original).unwrap().persons[0].facts[0].source,"ownerAuthorizedDirectLearning");
+        store.set_consent(&blocked,false).unwrap();
+        assert!(store.import_owner_bundle(&blocked,manual.as_deref(),Some(owner)).is_err());
+        assert!(store.person_snapshot(&blocked).unwrap().persons.is_empty());
+        let disabled=store.export_owner_bundle(&blocked).unwrap();
+        assert!(disabled.0.is_none()&&disabled.1.is_none());
+        store.clear(&copy).unwrap();
+        assert!(store.person_snapshot(&copy).unwrap().persons[0].facts.is_empty());
+        assert!(store.snapshot(&copy).unwrap().notes.is_empty());
+        drop((store,remote));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

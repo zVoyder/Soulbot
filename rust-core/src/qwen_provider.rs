@@ -13,7 +13,7 @@ pub const SPEAKERS: &[&str] = &["Vivian","Serena","Uncle_Fu","Dylan","Eric","Rya
 pub const TTS_LANGUAGES: &[&str] = &["Chinese","English","Japanese","Korean","German","French","Russian","Portuguese","Spanish","Italian"];
 pub const EXTRA_ASR_LANGUAGES: &[&str] = &["Cantonese","Arabic","Indonesian","Thai","Vietnamese","Turkish","Hindi","Malay",
     "Dutch","Swedish","Danish","Finnish","Polish","Czech","Filipino","Persian","Greek","Hungarian","Macedonian","Romanian"];
-const REQUEST_MAX: usize = 1_400_000;
+const REQUEST_MAX: usize = 2_100_000;
 const RESPONSE_MAX: usize = 7_000_000;
 const WAV_MAX: usize = 4_000_044;
 const POLL: Duration = Duration::from_millis(12);
@@ -21,7 +21,7 @@ const POLL: Duration = Duration::from_millis(12);
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Kind { Asr, Tts }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Profile { Compact, Quality }
+pub enum Profile { Compact, Quality, Clone }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Device { Cpu, Cuda }
 #[derive(Clone,Debug)]
@@ -83,7 +83,7 @@ impl Pipes {
         let mut cmd=Command::new(&c.python);
         cmd.args(["-I","-u","-B"]).arg(&c.script)
             .args(["--kind",if c.kind==Kind::Asr{"asr"}else{"tts"}])
-            .args(["--profile",if c.profile==Profile::Quality{"1.7b"}else{"0.6b"}])
+            .args(["--profile",match c.profile{Profile::Quality=>"1.7b",Profile::Compact=>"0.6b",Profile::Clone=>"1.7b-base"}])
             .args(["--device",if c.device==Device::Cuda{"cuda"}else{"cpu"}])
             .arg("--model-dir").arg(&c.model).current_dir(&c.cache).env_clear()
             .env("HF_HUB_OFFLINE","1").env("TRANSFORMERS_OFFLINE","1").env("HF_HUB_DISABLE_TELEMETRY","1")
@@ -142,9 +142,29 @@ impl QwenSpeechWorker {
         })
     }
     pub fn synthesize(&self,text:&str,lang:&str,speaker:&str,style:Option<&str>,cancel:&AtomicBool)->Result<Vec<u8>,Error>{
-        if self.config.kind!=Kind::Tts || (lang!="Auto"&&!TTS_LANGUAGES.contains(&lang)) || !SPEAKERS.contains(&speaker) || !sized_text(text,800)
+        if self.config.kind!=Kind::Tts || self.config.profile==Profile::Clone || (lang!="Auto"&&!TTS_LANGUAGES.contains(&lang)) || !SPEAKERS.contains(&speaker) || !sized_text(text,800)
             || style.is_some_and(|s|self.config.profile!=Profile::Quality || !sized_text(s,160)){return Err(Error::InvalidInput)}
         self.call(json!({"op":"synthesize","text":text,"language":lang,"speaker":speaker,"instruct":style}),cancel,|v|{
+            let wav=v.get("wav").and_then(Value::as_str).ok_or(Error::Transport)?;
+            if wav.len()>WAV_MAX.div_ceil(3)*4{return Err(Error::Transport)}
+            let bytes=STANDARD.decode(wav).map_err(|_|Error::Transport)?;
+            if bytes.len()>WAV_MAX||validate_wave(&bytes).map_err(|_|Error::Transport)?.channels!=1{return Err(Error::Transport)}
+            Ok(bytes)
+        })
+    }
+    /// Consented local reference; caller owns enrollment, storage, and consent.
+    /// No path, URL, remote service, or arbitrary speaker identity reaches the worker.
+    pub fn synthesize_clone(&self,text:&str,lang:&str,reference:&[u8],transcript:Option<&str>,cancel:&AtomicBool)->Result<Vec<u8>,Error>{
+        let format=validate_wave(reference).map_err(|_|Error::InvalidInput)?;
+        if self.config.kind!=Kind::Tts||self.config.profile!=Profile::Clone||
+            (lang!="Auto"&&!TTS_LANGUAGES.contains(&lang))||!sized_text(text,800)||
+            !matches!(format.sample_rate,16000|24000)||format.channels!=1||
+            !(3*format.sample_rate as usize..=30*format.sample_rate as usize).contains(&format.frames)||
+            reference.len()>1_500_000||transcript.is_some_and(|s|!sized_text(s,1500)){
+                return Err(Error::InvalidInput)
+        }
+        self.call(json!({"op":"clone_synthesize","text":text,"language":lang,
+            "reference":STANDARD.encode(reference),"transcript":transcript}),cancel,|v|{
             let wav=v.get("wav").and_then(Value::as_str).ok_or(Error::Transport)?;
             if wav.len()>WAV_MAX.div_ceil(3)*4{return Err(Error::Transport)}
             let bytes=STANDARD.decode(wav).map_err(|_|Error::Transport)?;

@@ -14,15 +14,18 @@ pub struct Choice {
 }
 const ASR_LOCK:Option<&str>=option_env!("SOULBOT_QWEN_ASR_RUNTIME_LOCK_SHA256");
 const TTS_LOCK:Option<&str>=option_env!("SOULBOT_QWEN_TTS_RUNTIME_LOCK_SHA256");
+const CLONE_TESTED:Option<&str>=option_env!("SOULBOT_QWEN_CLONE_TESTED");
 
 fn runtime_lock(kind:Kind)->Option<&'static str>{
     if !cfg!(all(windows,target_arch="x86_64")){return None}
     match kind {Kind::Asr=>ASR_LOCK,Kind::Tts=>TTS_LOCK}
 }
-fn tier(profile:Profile)->&'static str{if profile==Profile::Quality{"quality"}else{"compact"}}
-fn tier_name(profile:Profile)->&'static str{if profile==Profile::Quality{"1.7B"}else{"0.6B"}}
+fn tier(profile:Profile)->&'static str{match profile{Profile::Quality=>"quality",Profile::Compact=>"compact",Profile::Clone=>"clone"}}
+fn tier_name(profile:Profile)->&'static str{if profile==Profile::Compact{"0.6B"}else{"1.7B"}}
 impl Choice {
+    pub fn clone_base()->Self{Self{kind:Kind::Tts,profile:Profile::Clone,speaker:None}}
     pub fn lookup(value:&str,kind:Kind)->Option<Self>{
+        if kind==Kind::Tts&&value==Self::clone_base().id(){return Some(Self::clone_base())}
         for profile in [Profile::Quality,Profile::Compact]{
             if kind==Kind::Asr{
                 let choice=Self{kind,profile,speaker:None};
@@ -37,12 +40,14 @@ impl Choice {
         None
     }
     pub fn id(self)->String {
+        if self.profile==Profile::Clone{return "qwen3-tts-base-1.7b".into()}
         match self.speaker {
             Some(speaker)=>format!("qwen3-tts-{}-it-{}",tier(self.profile),speaker.to_ascii_lowercase()),
             None=>format!("qwen3-asr-{}",tier(self.profile)),
         }
     }
     pub fn title(self)->String {
+        if self.profile==Profile::Clone{return "Qwen3-TTS 1.7B Base · Voice Studio".into()}
         match self.speaker{
             Some(speaker)=>format!("Qwen3-TTS {} · {} (multilingual)",tier_name(self.profile),speaker),
             None=>format!("Qwen3-ASR {} (multilingual)",tier_name(self.profile)),
@@ -54,13 +59,15 @@ impl Choice {
             (Kind::Asr,Profile::Compact)=>1_880_618_159,
             (Kind::Tts,Profile::Quality)=>4_520_217_432,
             (Kind::Tts,Profile::Compact)=>2_498_386_873,
+            (Kind::Tts,Profile::Clone)=>4_544_228_181,
+            (Kind::Asr,Profile::Clone)=>0,
         }
     }
     fn selection(self)->Selection {Selection{kind:self.kind,profile:self.profile,device:Device::Cpu}}
     pub fn bytes(self)->u64 {self.model_bytes()}
     pub fn download_key(self)->String {format!("qwen-{}-{}",if self.kind==Kind::Asr{"asr"}else{"tts"},tier(self.profile))}
     pub fn catalogue_title(self,installed:bool)->String{
-        if !installed&&self.kind==Kind::Tts{format!("Qwen3-TTS {} · 9 preset voices",tier_name(self.profile))}else{self.title()}
+        if !installed&&self.kind==Kind::Tts&&self.profile!=Profile::Clone{format!("Qwen3-TTS {} · 9 preset voices",tier_name(self.profile))}else{self.title()}
     }
     fn provider(self)->&'static str{if self.kind==Kind::Asr{"qwen-asr"}else{"qwen-tts"}}
 }
@@ -73,6 +80,7 @@ pub struct ManagedSpeech {
 impl ManagedSpeech {
     pub fn new(root:PathBuf,resources:Option<PathBuf>)->Self{Self{root,resources,verified:Mutex::default()}}
     fn bundled(&self,choice:Choice)->Option<PathBuf>{
+        if choice.profile==Profile::Clone&&CLONE_TESTED!=Some("1"){return None}
         let _=runtime_lock(choice.kind)?;
         let dir=self.resources.as_ref()?.join("qwen").join(choice.provider()).join("cpu");
         if dir.join("runtime-manifest.json").is_file(){Some(dir)}else{None}
@@ -82,7 +90,7 @@ impl ManagedSpeech {
         let dir=self.bundled(choice).ok_or("This release has no verified bundled Qwen runtime.")?;
         install_managed(&self.root,&dir,choice.selection(),runtime_lock(choice.kind),cancel,progress)?;
         if let Ok(mut set)=self.verified.lock(){
-            if choice.kind==Kind::Asr{set.insert(choice.id());}
+            if choice.kind==Kind::Asr||choice.profile==Profile::Clone{set.insert(choice.id());}
             else{for &speaker in SPEAKERS{set.insert(Choice{speaker:Some(speaker),..choice}.id());}}
         }
         Ok(())
@@ -97,12 +105,20 @@ impl ManagedSpeech {
                 else if available||self.can_download(first){out.push(first);}
             }
         }
+        let clone=Choice::clone_base();if self.can_download(clone)||self.ready(clone){out.push(clone);}
         out
     }
     pub fn worker(&self,choice:Choice,cancel:&AtomicBool)->Result<QwenSpeechWorker,String>{
+        if choice.profile==Profile::Clone&&CLONE_TESTED!=Some("1"){return Err("Voice cloning is not verified for this release.".into())}
         let dir=verify_installed(&self.root,choice.selection(),runtime_lock(choice.kind),cancel)
             .map_err(|e|e.to_string())?;
         QwenSpeechWorker::new(dir).map_err(|e|e.to_string())
+    }
+    pub fn refresh_clone(&self,cancel:&AtomicBool)->bool{
+        let clone=Choice::clone_base();
+        if CLONE_TESTED!=Some("1")||verify_installed(&self.root,clone.selection(),runtime_lock(clone.kind),cancel).is_err(){return false}
+        if let Ok(mut set)=self.verified.lock(){set.insert(clone.id());}
+        true
     }
     pub fn ready(&self,choice:Choice)->bool {
         self.verified.lock().map(|set|set.contains(&choice.id())).unwrap_or(false)
@@ -122,6 +138,10 @@ impl ManagedSpeech {
                     Err(_)=>{}
                 }
             }
+        }
+        let clone=Choice::clone_base();
+        if CLONE_TESTED==Some("1")&&verify_installed(&self.root,clone.selection(),runtime_lock(clone.kind),cancel).is_ok(){
+            choices.push(clone);
         }
         if let Ok(mut set)=self.verified.lock(){*set=choices.iter().map(|choice|choice.id()).collect();}
         choices

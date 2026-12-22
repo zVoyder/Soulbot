@@ -58,8 +58,10 @@ impl Selection {
         (Kind::Asr,Profile::Compact)=>"Qwen/Qwen3-ASR-0.6B",
         (Kind::Tts,Profile::Quality)=>"Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
         (Kind::Tts,Profile::Compact)=>"Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+        (Kind::Tts,Profile::Clone)=>"Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        (Kind::Asr,Profile::Clone)=>"",
     }}
-    fn model_dir(self)->&'static str {match self.profile{Profile::Quality=>"quality",Profile::Compact=>"compact"}}
+    fn model_dir(self)->&'static str {match self.profile{Profile::Quality=>"quality",Profile::Compact=>"compact",Profile::Clone=>"clone"}}
 }
 
 fn digest_hex(bytes:&[u8])->String {
@@ -180,6 +182,7 @@ fn load_lock(dir:&Path,pin:&str)->Result<RuntimeLock,PackageError>{
 }
 
 fn model_pin(s:Selection,models:&str)->Result<ModelPin,PackageError>{
+    if s.kind==Kind::Asr&&s.profile==Profile::Clone{return Err(PackageError::UntrustedLock)}
     let doc:ModelLock=serde_json::from_str(models).map_err(|_|PackageError::UntrustedLock)?;
     if doc.schema_version!=1{return Err(PackageError::UntrustedLock)}
     let mut pins=doc.models.into_iter().filter(|m|m.repository==s.model());

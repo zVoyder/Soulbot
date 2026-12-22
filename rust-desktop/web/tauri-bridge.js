@@ -3,6 +3,7 @@
   const app = window.__TAURI__;
   if (!app?.core?.invoke || !app.event?.listen) return;
   let captureId = 0, version = 0, pendingNonce = null;
+  let studioId=0,studioVersion=0,studioNonce=null;
   function listen(name, callback) {
     let disposed = false, detach;
     void app.event.listen(name, ({payload}) => { if (!disposed) callback(payload); })
@@ -38,6 +39,29 @@
       const result = await app.core.invoke('talk',{captureId,requestId,wav:Array.from(new Uint8Array(wav))});
       return {...result, wav:Array.isArray(result.wav)?Uint8Array.from(result.wav):undefined};
     },
+    async armVoiceStudioCapture(){
+      const current=++studioVersion,nonce='studio-'+current;studioNonce=nonce;
+      let id;
+      try{id=await app.core.invoke('voice_studio_capture_begin',{nonce});}
+      finally{if(studioNonce===nonce)studioNonce=null;}
+      if(current!==studioVersion){await app.core.invoke('voice_studio_capture_end',{captureId:id});throw new Error('Voice recording cancelled.');}
+      studioId=id;
+    },
+    async disarmVoiceStudioCapture(){
+      studioVersion++;
+      const id=studioId,nonce=studioNonce;studioId=0;studioNonce=null;
+      if(id||nonce)await app.core.invoke('voice_studio_capture_end',{captureId:id||null,nonce});
+    },
+    voiceStudioSnapshot(){return app.core.invoke('voice_studio_snapshot');},
+    voiceStudioCreate({name,wav,transcript,consent}){
+      if(!(wav instanceof Uint8Array)||wav.byteLength>1500000||consent!==true)throw new Error('Invalid or unapproved voice reference.');
+      return app.core.invoke('voice_studio_create',{name,wav:Array.from(wav),transcript,consent});
+    },
+    async voiceStudioPreview({id,text}){
+      const result=await app.core.invoke('voice_studio_preview',{id,text});
+      return {...result,wav:Array.isArray(result.wav)?Uint8Array.from(result.wav):undefined};
+    },
+    voiceStudioRemove({id}){return app.core.invoke('voice_studio_remove',{id});},
     async captionPreview({requestId,wav}) {
       if(!captureId) throw new Error('Talk is not active.');
       const data=wav instanceof Uint8Array?wav:wav instanceof ArrayBuffer?new Uint8Array(wav):null;

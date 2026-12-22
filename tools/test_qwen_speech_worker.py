@@ -27,6 +27,9 @@ class FakeProvider:
     def synthesize(self, text, language, speaker, instruct):
         self.calls.append(("synthesize", text, language, speaker, instruct))
         return "fixture"
+    def clone_synthesize(self,text,language,reference,rate,transcript):
+        self.calls.append(("clone",text,language,len(reference),rate,transcript))
+        return "fixture"
 
 
 def fixture(rate=16000, frames=800):
@@ -40,6 +43,16 @@ def fixture(rate=16000, frames=800):
 
 
 class SpeechWorkerTests(unittest.TestCase):
+    def test_base_voice_clone_is_explicit_and_bounded(self):
+        base=FakeProvider("tts","1.7b-base")
+        normal=FakeProvider("tts","1.7b")
+        request=self.request("clone_synthesize",text="Ciao",language="Auto",reference=fixture(frames=48000),transcript="Testo letto.")
+        self.assertTrue(worker.dispatch(request,base)["ok"])
+        self.assertEqual(base.calls,[("clone","Ciao","Auto",96000,16000,"Testo letto.")])
+        self.assertFalse(worker.dispatch(request,normal)["ok"])
+        self.assertFalse(worker.dispatch({**request,"reference":fixture(frames=12000)},base)["ok"])
+        self.assertFalse(worker.dispatch({**request,"reference":fixture(rate=48000,frames=144000)},base)["ok"])
+        self.assertTrue(worker.dispatch({**request,"transcript":None},base)["ok"])
     def request(self, op, **options):
         return dict(version=1, request_id="turn-1", generation=3, op=op, **options)
 

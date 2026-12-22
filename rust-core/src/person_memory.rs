@@ -77,9 +77,9 @@ impl FactKind {
     }}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FactSource { SubjectReviewed, OwnerReviewedModelSuggestion, OwnerAuthorizedDirectLearning }
+pub enum FactSource { SubjectReviewed, OwnerReviewedModelSuggestion, OwnerAuthorizedDirectLearning, OwnerImportedReview }
 impl FactSource {
-    fn db(self)->&'static str{match self{Self::SubjectReviewed=>"subject-reviewed",Self::OwnerReviewedModelSuggestion=>"owner-reviewed-model",Self::OwnerAuthorizedDirectLearning=>"owner-direct-learning"}}
+    fn db(self)->&'static str{match self{Self::SubjectReviewed=>"subject-reviewed",Self::OwnerReviewedModelSuggestion=>"owner-reviewed-model",Self::OwnerAuthorizedDirectLearning=>"owner-direct-learning",Self::OwnerImportedReview=>"subject-reviewed"}}
     fn parse(value:&str)->Result<Self,MemoryError>{match value{
         "subject-reviewed"=>Ok(Self::SubjectReviewed),"owner-reviewed-model"=>Ok(Self::OwnerReviewedModelSuggestion),
         "owner-direct-learning"=>Ok(Self::OwnerAuthorizedDirectLearning),
@@ -87,9 +87,9 @@ impl FactSource {
     }}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EvidenceKind { SubjectReviewed, DirectStatement, Inference }
+pub enum EvidenceKind { SubjectReviewed, DirectStatement, Inference, ImportedRecord }
 impl EvidenceKind {
-    fn db(self)->&'static str{match self{Self::SubjectReviewed=>"reviewed",Self::DirectStatement=>"direct",Self::Inference=>"inference"}}
+    fn db(self)->&'static str{match self{Self::SubjectReviewed=>"reviewed",Self::DirectStatement=>"direct",Self::Inference=>"inference",Self::ImportedRecord=>"reviewed"}}
     fn parse(value:&str)->Result<Self,MemoryError>{match value{
         "reviewed"=>Ok(Self::SubjectReviewed),"direct"=>Ok(Self::DirectStatement),"inference"=>Ok(Self::Inference),
         _=>Err(MemoryError::InvalidInput),
@@ -195,6 +195,13 @@ impl PersonMemory {
                 confidence INTEGER NOT NULL CHECK(confidence BETWEEN 0 AND 100),
                 PRIMARY KEY(character,principal,scope,kind,label),
                 FOREIGN KEY(character,principal,scope) REFERENCES person_memory_profiles(character,principal,scope) ON DELETE CASCADE
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS person_memory_import_origins(
+                character TEXT NOT NULL, principal TEXT NOT NULL, scope TEXT NOT NULL,
+                kind TEXT NOT NULL, label TEXT NOT NULL,
+                PRIMARY KEY(character,principal,scope,kind,label),
+                FOREIGN KEY(character,principal,scope,kind,label)
+                  REFERENCES person_memory_facts(character,principal,scope,kind,label) ON DELETE CASCADE
              ) WITHOUT ROWID;"
         )?;
         Ok(Self{db})
@@ -258,6 +265,34 @@ impl PersonMemory {
             params![k.character,k.principal,k.scope,kind.db(),value])?;
         Self::bump(&tx,&k)?;tx.commit()?;Ok(())
     }
+    /// A user-approved portable file is not trustworthy evidence. Import only
+    /// the local owner scope under a fresh profile, in one transaction, and
+    /// mark each imported fact with unknown confidence and imported provenance.
+    /// The separate marker table keeps older SQLite CHECK constraints intact.
+    pub fn import_local_owner(&mut self,character:&str,aliases:&[Alias],facts:&[ApprovedFact<'_>])->Result<(),MemoryError>{
+        let k=key(character,Delivery::DesktopPrivate,Scope::DesktopOnly)?;
+        let mut alias_keys=std::collections::HashSet::new();
+        let mut fact_keys=std::collections::HashSet::new();
+        if aliases.len()>MAX_ALIASES as usize||facts.len()>MAX_FACTS as usize||
+            aliases.iter().any(|a|!valid_text(&a.value,MAX_ALIAS_BYTES)||!alias_keys.insert((a.kind.db(),&a.value)))||
+            facts.iter().any(|f|!valid_text(f.label,MAX_LABEL_BYTES)||!valid_text(f.summary,MAX_FACT_BYTES)||!fact_keys.insert((f.kind.db(),f.label))){
+            return Err(MemoryError::InvalidInput);
+        }
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.execute("INSERT INTO person_memory_profiles(character,principal,scope,enabled,auto_learning,revision) VALUES(?1,?2,?3,1,1,1) ON CONFLICT DO NOTHING",
+            params![k.character,k.principal,k.scope])?!=1{return Err(MemoryError::InvalidInput);}
+        for alias in aliases{
+            tx.execute("INSERT INTO person_memory_aliases(character,principal,scope,kind,alias) VALUES(?1,?2,?3,?4,?5)",
+                params![k.character,k.principal,k.scope,alias.kind.db(),alias.value])?;
+        }
+        for fact in facts{
+            tx.execute("INSERT INTO person_memory_facts(character,principal,scope,kind,label,summary,source,evidence,confidence) VALUES(?1,?2,?3,?4,?5,?6,'subject-reviewed','reviewed',0)",
+                params![k.character,k.principal,k.scope,fact.kind.db(),fact.label,fact.summary])?;
+            tx.execute("INSERT INTO person_memory_import_origins(character,principal,scope,kind,label) VALUES(?1,?2,?3,?4,?5)",
+                params![k.character,k.principal,k.scope,fact.kind.db(),fact.label])?;
+        }
+        tx.commit()?;Ok(())
+    }
     pub fn save_approved_fact(&mut self,character:&str,delivery:Delivery,scope:Scope,fact:ApprovedFact<'_>)->Result<(),MemoryError>{
         let k=key(character,delivery,scope)?;
         self.save_fact(k,None,fact,FactSource::SubjectReviewed,EvidenceKind::SubjectReviewed,100)
@@ -278,6 +313,8 @@ impl PersonMemory {
         tx.execute("INSERT INTO person_memory_facts(character,principal,scope,kind,label,summary,source,evidence,confidence) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
             ON CONFLICT(character,principal,scope,kind,label) DO UPDATE SET summary=excluded.summary,source=excluded.source,evidence=excluded.evidence,confidence=excluded.confidence",
             params![k.character,k.principal,k.scope,fact.kind.db(),fact.label,fact.summary,source.db(),evidence.db(),confidence])?;
+        tx.execute("DELETE FROM person_memory_import_origins WHERE character=?1 AND principal=?2 AND scope=?3 AND kind=?4 AND label=?5",
+            params![k.character,k.principal,k.scope,fact.kind.db(),fact.label])?;
         Self::bump(&tx,&k)?;tx.commit()?;Ok(())
     }
     /// A separate durable authorization for automatic owner-only learning.
@@ -357,11 +394,15 @@ impl PersonMemory {
         for row in stmt.query_map(params![k.character,k.principal,k.scope],|r|Ok((r.get::<_,String>(0)?,r.get(1)?)))? {
             let (kind,value)=row?;aliases.push(Alias{kind:AliasKind::parse(&kind)?,value});
         }
-        let mut stmt=self.db.prepare("SELECT kind,label,summary,source,evidence,confidence FROM person_memory_facts WHERE character=?1 AND principal=?2 AND scope=?3 ORDER BY kind,label LIMIT 64")?;
+        let mut stmt=self.db.prepare("SELECT f.kind,f.label,f.summary,f.source,f.evidence,f.confidence,
+            EXISTS(SELECT 1 FROM person_memory_import_origins o WHERE o.character=f.character AND o.principal=f.principal AND o.scope=f.scope AND o.kind=f.kind AND o.label=f.label)
+            FROM person_memory_facts f WHERE f.character=?1 AND f.principal=?2 AND f.scope=?3 ORDER BY f.kind,f.label LIMIT 64")?;
         let mut facts=Vec::new();
-        for row in stmt.query_map(params![k.character,k.principal,k.scope],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,u8>(5)?)))? {
-            let (kind,label,summary,source,evidence,confidence)=row?;
-            facts.push(Fact{kind:FactKind::parse(&kind)?,label,summary,source:FactSource::parse(&source)?,evidence:EvidenceKind::parse(&evidence)?,confidence});
+        for row in stmt.query_map(params![k.character,k.principal,k.scope],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,u8>(5)?,r.get::<_,bool>(6)?)))? {
+            let (kind,label,summary,source,evidence,confidence,imported)=row?;
+            facts.push(Fact{kind:FactKind::parse(&kind)?,label,summary,
+                source:if imported{FactSource::OwnerImportedReview}else{FactSource::parse(&source)?},
+                evidence:if imported{EvidenceKind::ImportedRecord}else{EvidenceKind::parse(&evidence)?},confidence});
         }
         Ok(PersonRecall{key:k,revision,aliases,facts})
     }
@@ -486,6 +527,26 @@ mod tests {
             assert!(db.recall("other",owner,Scope::DesktopOnly).is_err());
         }
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn imports_fresh_owner_only_and_never_claims_untrusted_provenance(){
+        let mut db=store();let owner=Delivery::DesktopPrivate;
+        let aliases=[Alias{kind:AliasKind::Nickname,value:"Local alias".into()}];
+        let facts=[preference("tea","Likes tea")];
+        db.import_local_owner("fresh",&aliases,&facts).unwrap();
+        let r=db.recall("fresh",owner,Scope::DesktopOnly).unwrap();
+        assert_eq!(r.facts()[0].source,FactSource::OwnerImportedReview);
+        assert_eq!(r.facts()[0].evidence,EvidenceKind::ImportedRecord);
+        assert_eq!(r.facts()[0].confidence,0);
+        assert!(db.import_local_owner("fresh",&[],&[preference("tea","Overwrite")]).is_err());
+        assert_eq!(db.recall("fresh",owner,Scope::DesktopOnly).unwrap().facts()[0].summary,"Likes tea");
+        db.save_approved_fact("fresh",owner,Scope::DesktopOnly,preference("tea","Prefers coffee")).unwrap();
+        assert_eq!(db.recall("fresh",owner,Scope::DesktopOnly).unwrap().facts()[0].source,FactSource::SubjectReviewed);
+        assert!(db.import_local_owner("invalid",&[],&[preference("tea","Two
+lines")]).is_err());
+        assert!(db.preference("invalid",owner,Scope::DesktopOnly).unwrap().is_none());
+        db.clear("fresh",owner,Scope::DesktopOnly).unwrap();
+        assert!(db.recall("fresh",owner,Scope::DesktopOnly).unwrap().facts().is_empty());
     }
     #[test]
     fn explicit_revocation_and_alias_validation(){
