@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "provisioned/engines/": "engines/",
+      "provisioned/qwen/": "qwen/"
+    }
+  }
+}

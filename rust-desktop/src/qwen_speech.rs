@@ -16,6 +16,21 @@ const ASR_LOCK:Option<&str>=option_env!("SOULBOT_QWEN_ASR_RUNTIME_LOCK_SHA256");
 const TTS_LOCK:Option<&str>=option_env!("SOULBOT_QWEN_TTS_RUNTIME_LOCK_SHA256");
 const CLONE_TESTED:Option<&str>=option_env!("SOULBOT_QWEN_CLONE_TESTED");
 
+const ASR_COMPACT_TESTED:Option<&str>=option_env!("SOULBOT_QWEN_ASR_COMPACT_TESTED");
+const ASR_QUALITY_TESTED:Option<&str>=option_env!("SOULBOT_QWEN_ASR_QUALITY_TESTED");
+const TTS_COMPACT_TESTED:Option<&str>=option_env!("SOULBOT_QWEN_TTS_COMPACT_TESTED");
+const TTS_QUALITY_TESTED:Option<&str>=option_env!("SOULBOT_QWEN_TTS_QUALITY_TESTED");
+fn qualified(choice:Choice)->bool{
+    match (choice.kind,choice.profile){
+        (Kind::Asr,Profile::Compact)=>ASR_COMPACT_TESTED==Some("1"),
+        (Kind::Asr,Profile::Quality)=>ASR_QUALITY_TESTED==Some("1"),
+        (Kind::Tts,Profile::Compact)=>TTS_COMPACT_TESTED==Some("1"),
+        (Kind::Tts,Profile::Quality)=>TTS_QUALITY_TESTED==Some("1"),
+        (Kind::Tts,Profile::Clone)=>CLONE_TESTED==Some("1"),
+        (Kind::Asr,Profile::Clone)=>false,
+    }
+}
+
 fn runtime_lock(kind:Kind)->Option<&'static str>{
     if !cfg!(all(windows,target_arch="x86_64")){return None}
     match kind {Kind::Asr=>ASR_LOCK,Kind::Tts=>TTS_LOCK}
@@ -80,7 +95,7 @@ pub struct ManagedSpeech {
 impl ManagedSpeech {
     pub fn new(root:PathBuf,resources:Option<PathBuf>)->Self{Self{root,resources,verified:Mutex::default()}}
     fn bundled(&self,choice:Choice)->Option<PathBuf>{
-        if choice.profile==Profile::Clone&&CLONE_TESTED!=Some("1"){return None}
+        if !qualified(choice){return None}
         let _=runtime_lock(choice.kind)?;
         let dir=self.resources.as_ref()?.join("qwen").join(choice.provider()).join("cpu");
         if dir.join("runtime-manifest.json").is_file(){Some(dir)}else{None}
@@ -109,19 +124,19 @@ impl ManagedSpeech {
         out
     }
     pub fn worker(&self,choice:Choice,cancel:&AtomicBool)->Result<QwenSpeechWorker,String>{
-        if choice.profile==Profile::Clone&&CLONE_TESTED!=Some("1"){return Err("Voice cloning is not verified for this release.".into())}
+        if !qualified(choice){return Err("This Qwen profile is not verified for this release.".into())}
         let dir=verify_installed(&self.root,choice.selection(),runtime_lock(choice.kind),cancel)
             .map_err(|e|e.to_string())?;
         QwenSpeechWorker::new(dir).map_err(|e|e.to_string())
     }
     pub fn refresh_clone(&self,cancel:&AtomicBool)->bool{
         let clone=Choice::clone_base();
-        if CLONE_TESTED!=Some("1")||verify_installed(&self.root,clone.selection(),runtime_lock(clone.kind),cancel).is_err(){return false}
+        if !qualified(clone)||verify_installed(&self.root,clone.selection(),runtime_lock(clone.kind),cancel).is_err(){return false}
         if let Ok(mut set)=self.verified.lock(){set.insert(clone.id());}
         true
     }
     pub fn ready(&self,choice:Choice)->bool {
-        self.verified.lock().map(|set|set.contains(&choice.id())).unwrap_or(false)
+        qualified(choice)&&self.verified.lock().map(|set|set.contains(&choice.id())).unwrap_or(false)
     }
     /// This is intentionally blocking and is only called on a background thread
     /// when the native Packages UI requests a fresh snapshot.
@@ -130,6 +145,7 @@ impl ManagedSpeech {
         for kind in [Kind::Asr,Kind::Tts] {
             let Some(pin)=runtime_lock(kind) else{continue;};
             for profile in [Profile::Quality,Profile::Compact]{
+                if !qualified(Choice{kind,profile,speaker:None}){continue;}
                 let selection=Selection{kind,profile,device:Device::Cpu};
                 match verify_installed(&self.root,selection,Some(pin),cancel) {
                     Ok(_) if kind==Kind::Asr=>choices.push(Choice{kind,profile,speaker:None}),
@@ -140,7 +156,7 @@ impl ManagedSpeech {
             }
         }
         let clone=Choice::clone_base();
-        if CLONE_TESTED==Some("1")&&verify_installed(&self.root,clone.selection(),runtime_lock(clone.kind),cancel).is_ok(){
+        if qualified(clone)&&verify_installed(&self.root,clone.selection(),runtime_lock(clone.kind),cancel).is_ok(){
             choices.push(clone);
         }
         if let Ok(mut set)=self.verified.lock(){*set=choices.iter().map(|choice|choice.id()).collect();}

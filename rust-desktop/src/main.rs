@@ -373,11 +373,13 @@ impl DesktopVoiceRuntime {
         if let Transcriber::Qwen(worker)=&self.transcriber {
             worker.warm(cancel).map_err(|e|e.to_string())?;
         }
-        self.router.warm(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)?;
+        // Warm the voice before GPU-fit LLM allocation so its actual persistent
+        // VRAM reservation remains visible to llama-server's device fitter.
+        if let VoiceSynthesis::Native(voice)=&self.voice{voice.warm(cancel)?;}
         if let VoiceSynthesis::Qwen{worker,..}|VoiceSynthesis::Clone{worker,..}=&self.voice {
             worker.warm(cancel).map_err(|e|e.to_string())?;
         }
-        if let VoiceSynthesis::Native(voice)=&self.voice{voice.warm(cancel)?;}
+        self.router.warm(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)?;
         Ok(())
     }
     fn stream_for_request(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{

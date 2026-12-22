@@ -48,3 +48,14 @@ then CPU. Only expose accelerators after real Windows GPU inference and
 cancellation tests; do not assume `Vulkan0` is a discrete card. A failed
 accelerated request may retry on CPU only before any PCM has been delivered.
 The separately gated Native Base package uses the same isolated structure.
+
+When the CPU ASR runtime has passed offline inference on native Windows, stage
+its audited manifest and complete isolated runtime under
+`provisioned/qwen/qwen-asr/cpu/` and use `tauri.qualified-speech.conf.json`
+instead of the engine-only overlay. Record the exact runtime manifest SHA-256
+in `SOULBOT_QWEN_ASR_RUNTIME_LOCK_SHA256`. Also set explicit tested-profile
+compile gates, such as `SOULBOT_QWEN_ASR_COMPACT_TESTED=1` **only** after a real
+0.6B native Windows model test. The 1.7B ASR and Python CustomVoice variants
+remain hidden unless independently qualified using their profile-specific gates.
+Voice is warmed before the GPU-fit LLM so llama-server's memory fitting sees
+the persistent voice reservation; CPU models remain the fallback.
