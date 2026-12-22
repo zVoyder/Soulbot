@@ -24,3 +24,12 @@ Do not publish or install until the exact candidate has been built and checked.
   verified. Cloudflare R2/Worker and actual signed update transition remain
   pending account access and release acceptance. Do not label unsigned local
   QA as a signed/public stable release.
+
+Additional audio QA: 60 renderer fixtures pass, including dedicated microphone
+test lease and cancel on navigation, no transcription/storage/LLM during
+metering, adjustable automatic/manual level, confirmed local device noise
+suppression when reported, and explicit local Italian recognition language
+mapped to both Whisper and Qwen. Discord stays automatic per speaker. Automatic
+prefers verified Qwen Compact over Whisper Base, with independent Whisper
+fallback; installed Turbo keeps precedence. Real microphone and noisy-room
+performance remain acceptance tests, not claims of Krisp-equivalent quality.

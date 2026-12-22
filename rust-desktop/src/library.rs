@@ -379,6 +379,14 @@ impl Library {
         }else{Ok(None)}
     }
 
+    pub fn automatic_qwen_asr(&self)->Option<Choice> {
+        // Keep a qualified installed Turbo as the fast quality route. Compact
+        // Qwen wins over Whisper Base when the full local provider is verified.
+        if matches!(self.catalogue.status(&self.models_dir,"whisper-large-v3-turbo-q5"),Ok(InstallStatus::Installed)){return None;}
+        let choice=Choice::lookup("qwen3-asr-compact",SpeechKind::Asr)?;
+        self.speech.ready(choice).then_some(choice)
+    }
+
     pub fn transcription_default(&self, cancel:&AtomicBool) -> Result<Option<InstalledModel>, String> {
         // Quality is deliberately not an automatic fallback: it can be much slower
         // on CPU, and must be chosen in Characters after its explicit download.

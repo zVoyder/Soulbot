@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
-  'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','status-pill','status-label',
+  'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','speech-language','status-pill','status-label',
   'status-message','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
@@ -17,6 +17,14 @@ let automaticSensitivity=getSelection('mic-auto-sensitivity')!=='disabled';
 let sensitivity=Number(getSelection('mic-sensitivity'));
 if(!Number.isFinite(sensitivity)||sensitivity<0||sensitivity>100)sensitivity=65;
 let noiseSuppression=getSelection('noise-suppression')!=='disabled';
+const speechLanguages=new Set(['auto','it','en','de','fr','es','pt','ru','ja','zh','ko','ar','hi','nl','pl','tr','sv','ro','cs','el']);
+let speechLanguage=speechLanguages.has(getSelection('speech-language'))?getSelection('speech-language'):'auto';
+ui['speech-language'].value=speechLanguage;
+ui['speech-language'].addEventListener('change',()=>{
+  const selected=ui['speech-language'].value;
+  speechLanguage=speechLanguages.has(selected)?selected:'auto';
+  saveSelection('speech-language',speechLanguage);
+});
 ui['mic-auto-sensitivity'].checked=automaticSensitivity;
 ui['mic-sensitivity'].value=String(sensitivity);
 ui['noise-suppression'].checked=noiseSuppression;
@@ -867,7 +875,7 @@ async function start() {
     const resumed = context.resume();
     void resumed.catch(() => undefined);
     const audio=selectedAudioConstraints();
-    await api.armCapture?.();
+    await api.armCapture?.(speechLanguage==='auto'?null:speechLanguage);
     if (token !== generation) { void context.close().catch(() => undefined); return; }
     stream = await media.getUserMedia({ audio, video:false });
     if (token !== generation) { dispose({context,stream}); return; }

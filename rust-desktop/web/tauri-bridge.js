@@ -12,12 +12,12 @@
     return () => { disposed = true; if (detach) detach(); };
   }
   window.soulbot = Object.freeze({
-    async armCapture() {
+    async armCapture(speechLanguage=null) {
       const current = ++version;
       const nonce = 'capture-' + current;
       pendingNonce = nonce;
       let id;
-      try { id = await app.core.invoke('capture_begin',{nonce}); }
+      try { id = await app.core.invoke('capture_begin',typeof speechLanguage==='string'&&/^[a-z]{2,3}$/.test(speechLanguage)?{nonce,speechLanguage}:{nonce}); }
       finally { if (pendingNonce === nonce) pendingNonce=null; }
       if (current !== version) {
         await app.core.invoke('capture_end',{captureId:id});

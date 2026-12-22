@@ -596,3 +596,14 @@ test('denied microphone test lease never requests the browser microphone',async(
   assert.equal(shell.calls.mic,0);
   assert.match(el.get('mic-test-status').textContent,/Mic in use/);
 });
+
+
+test('Italian speech recognition language is explicitly passed to the local native capture lease',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:undefined),el=shell.elements;
+  el.get('speech-language').value='it';
+  el.get('speech-language').dispatchEvent(new Event('change'));
+  assert.equal(shell.stored.get('soulbot:speech-language'),'it');
+  assert.equal(shell.calls.mic,0);
+  await shell.start();await ticks();
+  assert.equal(shell.commands.find(([cmd])=>cmd==='capture_begin')[1].speechLanguage,'it');
+});
