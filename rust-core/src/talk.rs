@@ -69,7 +69,59 @@ fn add_prompt_message(prompt:&mut Vec<ChatMessage>,message:ChatMessage) {
 /// Generated chat retains emoji and formatting in captions. TTS receives
 /// printable words and punctuation instead of emoji names or control codes.
 /// These are natural interjections, not a promise of non-verbal voice control.
+fn strip_speech_markup(text:&str)->String{
+    let chars:Vec<char>=text.chars().collect();
+    let mut result=String::with_capacity(text.len());
+    let mut i=0;
+    let mut line_start=true;
+    while i<chars.len(){
+        let c=chars[i];
+        if c=='\n'||c=='\r'{result.push(c);line_start=true;i+=1;continue;}
+        if line_start&&c.is_whitespace(){result.push(c);i+=1;continue;}
+        // Markdown list/heading/quote markers. Preserve minus signs in
+        // numbers, ordinary punctuation and apostrophes.
+        if line_start&&matches!(c,'#'|'>'|'-'|'+'|'*'){
+            let start=i;
+            while i<chars.len()&&chars[i]==c{i+=1;}
+            if chars.get(i).is_some_and(|c|c.is_whitespace()){continue;}
+            i=start;
+        }
+        line_start=false;
+        if matches!(c,'*'|'_'|'~'|'`'){
+            let start=i;
+            while i<chars.len()&&chars[i]==c{i+=1;}
+            let n=i-start;
+            let left=start.checked_sub(1).and_then(|j|chars.get(j)).copied();
+            let right=chars.get(i).copied();
+            // Preserve a meaningful multiplication, identifier underscore
+            // or approximation between characters. Formatting fences and
+            // emphasis wrappers are never sent to the synthesizer.
+            let semantic=n==1&&match c{
+                '*'=>left.is_some_and(|ch|ch.is_ascii_digit())&&right.is_some_and(|ch|ch.is_ascii_digit()),
+                '_'=>left.is_some_and(char::is_alphanumeric)&&right.is_some_and(char::is_alphanumeric),
+                '~'=>right.is_some_and(|ch|ch.is_ascii_digit()),
+                _=>false,
+            };
+            if semantic{result.push(c);}
+            continue;
+        }
+        // Speak a Markdown link's visible label, not its URL or brackets.
+        if c=='['{
+            if let Some(close)=chars[i+1..].iter().position(|&x|x==']').map(|j|i+1+j){
+                if chars.get(close+1)==Some(&'('){
+                    if let Some(end)=chars[close+2..].iter().position(|&x|x==')').map(|j|close+2+j){
+                        result.extend(chars[i+1..close].iter());i=end+1;continue;
+                    }
+                }
+            }
+        }
+        result.push(c);i+=1;
+    }
+    result
+}
 pub(crate) fn normalize_spoken_text(text:&str)->String{
+    let plain=strip_speech_markup(text);
+    let text=plain.as_str();
     fn emoji_base(c:char)->bool{
         matches!(c,'\u{1f000}'..='\u{1faff}'|'\u{2600}'..='\u{27bf}'|'\u{2b50}'|'\u{2b55}')
     }
@@ -389,6 +441,11 @@ mod early_clause_tests{
         assert_eq!(normalize_spoken_text("Oh! 😲"),"Oh!");
         assert_eq!(normalize_spoken_text("Non è giusto 😡"),"Non è giusto!");
         assert_eq!(normalize_spoken_text("🙂❤️👨‍👩‍👧‍👦"),"");
+    }
+    #[test]fn markdown_markers_are_not_spoken_but_content_is_retained(){
+        assert_eq!(normalize_spoken_text("**Ciao**, *Denis*!\n# Titolo\n- Una cosa.\n> Una domanda?"),"Ciao, Denis! Titolo Una cosa. Una domanda?");
+        assert_eq!(normalize_spoken_text("Leggi [la guida](https://example.test/a) e `questo`."),"Leggi la guida e questo.");
+        assert_eq!(normalize_spoken_text("2*3, user_id e ~5"),"2*3, user_id e ~5");
     }
     #[test]fn unfinished_decimal_is_not_a_clause(){
         let text="Il valore esatto della misurazione di prova è 3,";

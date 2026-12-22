@@ -415,7 +415,8 @@ fn add_suffix(path: &Path, suffix: &OsStr) -> PathBuf {
 impl PiperConfig {
     pub fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, EngineError> {
         check_cancel(cancel)?;
-        let text=text.trim();
+        let spoken=crate::talk::normalize_spoken_text(text);
+        let text=spoken.as_str();
         if text.is_empty() || text.chars().count()>MAX_TTS_TEXT || text.contains('\0') {
             return Err(EngineError::InvalidInput("Piper requires 1–8,000 characters of text."));
         }
