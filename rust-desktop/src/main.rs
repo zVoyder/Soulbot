@@ -233,7 +233,7 @@ fn configured_engines(resources: Option<&Path>) -> Result<EnginePaths, String> {
     let llama = development_file("SOULBOT_LLAMA_BIN")?;
     let piper = development_file("SOULBOT_PIPER_BIN")?;
     if let (Some(whisper), Some(llama), Some(piper)) = (&whisper, &llama, &piper) {
-        return Ok(EnginePaths { whisper: whisper.clone(), llama: llama.clone(), llama_accelerated:None,native_tts:None,native_tts_accelerated:None,linnet:None,piper: piper.clone() });
+        return Ok(EnginePaths { whisper: whisper.clone(), llama: llama.clone(), llama_accelerated:None,native_tts:None,native_tts_accelerated:None,linnet:None,pocket:None,piper: piper.clone() });
     }
     let packaged = EnginePaths::from_resources(resources.ok_or(
         "The Soulbot engine resources could not be located. Repair the installation."
@@ -245,6 +245,7 @@ fn configured_engines(resources: Option<&Path>) -> Result<EnginePaths, String> {
         native_tts:packaged.native_tts,
         native_tts_accelerated:packaged.native_tts_accelerated,
         linnet:packaged.linnet,
+        pocket:packaged.pocket,
         piper: piper.unwrap_or(packaged.piper),
     })
 }
@@ -378,6 +379,7 @@ enum VoiceSynthesis {
     Clone {worker:QwenSpeechWorker,reference:VoiceReference},
     Native(NativeVoice),
     Linnet{worker:NativeTtsWorker,speaker:&'static str},
+    Pocket(soulbot_core::pocket_tts::PocketTts),
     LlamaClone(LlamaCloneVoice),
 }
 
@@ -549,10 +551,12 @@ impl TalkRuntime for DesktopVoiceRuntime {
                 .map_err(|e|e.to_string()),
             VoiceSynthesis::Native(voice)=>voice.speak(text,cancel),
             VoiceSynthesis::Linnet{worker,speaker}=>worker.synthesize(text,"english",speaker,cancel),
+            VoiceSynthesis::Pocket(voice)=>voice.synthesize(text,cancel),
             VoiceSynthesis::LlamaClone(voice)=>voice.speak(text,cancel),
         }
     }
     fn synthesize_stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
+        if let VoiceSynthesis::Pocket(voice)=&self.voice{return voice.synthesize_stream(text,cancel,|part|emit(&part))}
         if let VoiceSynthesis::Linnet{worker,speaker}=&self.voice{return worker.synthesize_stream(text,"english",speaker,cancel,|part|emit(&part))}
         if let VoiceSynthesis::Native(voice)=&self.voice{return voice.stream(text,cancel,emit)}
         // This server currently buffers a complete phrase before returning PCM.
@@ -582,6 +586,7 @@ impl DesktopVoiceRuntime {
             VoiceSynthesis::Clone{..}=>"Qwen Base clone · local",
             VoiceSynthesis::Piper(_)=>"Piper · local CPU",
             VoiceSynthesis::Linnet{..}=>"Linnet · local CPU (streaming)",
+            VoiceSynthesis::Pocket(_)=>"Pocket TTS · local CPU (streaming)",
         }
     }
     fn config_for_model(&self,id:&str,cancel:&AtomicBool)->Result<LlamaConfig,String>{
@@ -676,13 +681,15 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         },
         None=>None
     };
+    let pocket_choice=voice_id==Some(library::POCKET_PACK)||(voice_id.is_none()&&preferred_language.is_some_and(|l|l.native=="it")&&library.pocket_ready());
+    if pocket_choice&&preferred_language.is_some_and(|l|l.native!="it"){return Err("This Pocket TTS preset supports Italian only; select Italian or another voice.".into())}
     let linnet_choice=voice_id.and_then(library::linnet_speaker).or_else(||if voice_id.is_none()&&preferred_language.is_some_and(|l|l.native=="en")&&library.linnet_ready(){Some("f1")}else{None});
     if linnet_choice.is_some()&&preferred_language.is_some_and(|l|l.native!="en"){return Err("Linnet supports English only; select English or another voice.".into())}
-    let native_choice=voice_id.and_then(native_speaker).or_else(||if voice_id.is_none()&&linnet_choice.is_none()&&voice_language.is_some()&&library.native_ready(){Some(recommended)}else{None});
+    let native_choice=voice_id.and_then(native_speaker).or_else(||if voice_id.is_none()&&!pocket_choice&&linnet_choice.is_none()&&voice_language.is_some()&&library.native_ready(){Some(recommended)}else{None});
     let clone_reference=voice_id.filter(|id|is_clone_id(id)).map(|id|library.studio_reference(id)).transpose()?;
     let qwen_voice=if clone_reference.is_some(){Some(qwen_speech::Choice::clone_base())}
         else{voice_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Tts))
-            .or_else(||if voice_id.is_none()&&linnet_choice.is_none()&&native_choice.is_none()&&voice_language.is_some(){library.automatic_qwen_voice(recommended)}else{None})};
+            .or_else(||if voice_id.is_none()&&!pocket_choice&&linnet_choice.is_none()&&native_choice.is_none()&&voice_language.is_some(){library.automatic_qwen_voice(recommended)}else{None})};
     let mut speech_model_label=if native_asr.is_some(){"Qwen3-ASR Native Q8".to_owned()}else{
         qwen_stt.filter(|_|qwen_worker.is_some()).map(|choice|choice.title()).unwrap_or_default()
     };
@@ -735,7 +742,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     if !candidates.iter().any(|candidate| candidate.minimum_available_bytes <= memory) {
         return Err("Install a local model that fits the currently available RAM in Models before starting Talk.".into());
     }
-    let piper_model = if qwen_voice.is_some()||native_choice.is_some()||linnet_choice.is_some(){None}else{Some(match voice_id {
+    let piper_model = if qwen_voice.is_some()||native_choice.is_some()||linnet_choice.is_some()||pocket_choice{None}else{Some(match voice_id {
         Some(id) => {
             let voice=library.resolve(id, ModelKind::Tts, cancel)?;
             (voice.primary_model, voice.config_file)
@@ -749,7 +756,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
             }
         },
     })};
-    let EnginePaths { whisper: whisper_executable, llama: llama_executable, llama_accelerated,native_tts:_,native_tts_accelerated:_,linnet:_,piper: piper_executable } =
+    let EnginePaths { whisper: whisper_executable, llama: llama_executable, llama_accelerated,native_tts:_,native_tts_accelerated:_,linnet:_,pocket:_,piper: piper_executable } =
         configured_engines(engine_resources.as_deref())?;
     // Interim captions use an independent process, never cancel or unload the
     // selected Qwen ASR worker when the final utterance arrives. A previously
@@ -775,7 +782,11 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     if clone_reference.is_some()&&prefer_reference_detail&&!library.reference_clone_ready(){
         return Err("Install the reference-conditioned Qwen Base package to use this clone preference.".into());
     }
-    let voice=if let Some(speaker)=linnet_choice{
+    let voice=if pocket_choice{
+        let (executable,pack,cache)=library.pocket_engine(cancel)?;
+        let model_dir=pack.primary_model.parent().ok_or("Pocket TTS model directory missing.")?.to_owned();
+        VoiceSynthesis::Pocket(soulbot_core::pocket_tts::PocketTts::new(soulbot_core::pocket_tts::PocketTtsConfig{executable,model_dir,cache})?)
+    }else if let Some(speaker)=linnet_choice{
         let (executable,talker,codec,cache)=library.linnet_engine(cancel)?;
         VoiceSynthesis::Linnet{worker:NativeTtsWorker::new(NativeTtsConfig{executable,talker,codec,cache,device:NativeDevice::Cpu})?,speaker}
     }else if let Some(speaker)=native_choice { VoiceSynthesis::Native(NativeVoice::new(&library,speaker,cancel)?.with_language(native_language)) }
@@ -1169,7 +1180,7 @@ async fn talk(
                         let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:voice-engine",label);
                     }
                     window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:audio-chunk",
-                        AudioChunk{request_id:&request_id,sequence,wav,streaming:matches!(&runtime.voice,VoiceSynthesis::Native(_)|VoiceSynthesis::Linnet{..})})
+                        AudioChunk{request_id:&request_id,sequence,wav,streaming:matches!(&runtime.voice,VoiceSynthesis::Native(_)|VoiceSynthesis::Linnet{..}|VoiceSynthesis::Pocket(_))})
                         .map_err(|e|e.to_string())?;
                     chunks=sequence+1;
                     Ok(())

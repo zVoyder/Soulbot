@@ -32,3 +32,6 @@ pub mod person_memory;
 
 #[cfg(feature = "profiles")]
 pub mod native_tts;
+
+#[cfg(feature = "catalogue")]
+pub mod pocket_tts;

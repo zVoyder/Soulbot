@@ -141,6 +141,14 @@ fn allowed_asset(name:&str,kind:ModelKind)->bool {
     }
 }
 fn model_layout(package:&ModelPackage)->Result<(&str,Option<String>),CatalogueError>{
+    if package.kind==ModelKind::Tts&&package.engine=="Pocket TTS"{
+        let required=["languages/italian/model.safetensors","languages/italian/tokenizer.json","languages/italian/embeddings/giovanni.safetensors","README.md"];
+        if package.id!="pocket-tts-it-giovanni"||package.files.len()!=required.len()||!required.iter().all(|p|package.files.iter().any(|f|f.path==*p)){
+            return Err(CatalogueError::InvalidCatalogue("invalid Pocket TTS model package"));
+        }
+        let model=package.files.iter().find(|f|f.path==required[0]).unwrap();
+        return Ok((&model.path,Some(required[1].into())))
+    }
     if package.kind==ModelKind::Tts&&package.engine=="Linnet"{
         let required=["linnet-en-35m.fp16.safetensors","tokenizer.model","voices/linnet-en-f1.npy","voices/linnet-en-m1.npy","LICENSE","NOTICE"];
         if package.id!="linnet-en-35m"||package.files.len()!=required.len()||!required.iter().all(|p|package.files.iter().any(|f|f.path==*p)){
@@ -196,7 +204,7 @@ fn model_layout(package:&ModelPackage)->Result<(&str,Option<String>),CatalogueEr
     }else{Ok((main,None))}
 }
 fn validate_package(package:&ModelPackage)->Result<(),CatalogueError>{
-    let engine=match package.kind{ModelKind::Llm=>"llama.cpp",ModelKind::Stt if package.engine=="llama.cpp"=>"llama.cpp",ModelKind::Stt=>"whisper.cpp",ModelKind::Tts if package.engine=="llama.cpp"=>"llama.cpp",ModelKind::Tts if package.engine=="qwentts.cpp"=>"qwentts.cpp",ModelKind::Tts if package.engine=="Linnet"=>"Linnet",ModelKind::Tts=>"Piper"};
+    let engine=match package.kind{ModelKind::Llm=>"llama.cpp",ModelKind::Stt if package.engine=="llama.cpp"=>"llama.cpp",ModelKind::Stt=>"whisper.cpp",ModelKind::Tts if package.engine=="llama.cpp"=>"llama.cpp",ModelKind::Tts if package.engine=="qwentts.cpp"=>"qwentts.cpp",ModelKind::Tts if package.engine=="Linnet"=>"Linnet",ModelKind::Tts if package.engine=="Pocket TTS"=>"Pocket TTS",ModelKind::Tts=>"Piper"};
     let source=package.source.split('/').collect::<Vec<_>>();
     if !clean_id(&package.id)||!path_segment(&package.id)||package.title.trim().is_empty()||package.engine!=engine||
         package.license.trim().is_empty()||source.len()!=2||!source.iter().all(|s|path_segment(s))||
@@ -207,7 +215,7 @@ fn validate_package(package:&ModelPackage)->Result<(),CatalogueError>{
     for file in &package.files {
         let segments:Vec<_>=file.path.split('/').collect();
         if file.path.len()>512||segments.len()>9||!segments.iter().all(|s|path_segment(s))||
-            !segments.last().is_some_and(|name|allowed_asset(name,package.kind)||(engine=="Linnet"&&matches!(*name,"linnet-en-35m.fp16.safetensors"|"tokenizer.model"|"linnet-en-f1.npy"|"linnet-en-m1.npy"|"NOTICE"))||((package.kind==ModelKind::Tts&&matches!(engine,"qwentts.cpp"|"llama.cpp")||package.kind==ModelKind::Stt&&engine=="llama.cpp")&&name.ends_with(".gguf")))||
+            !segments.last().is_some_and(|name|allowed_asset(name,package.kind)||(engine=="Pocket TTS"&&matches!(*name,"model.safetensors"|"tokenizer.json"|"giovanni.safetensors"))||(engine=="Linnet"&&matches!(*name,"linnet-en-35m.fp16.safetensors"|"tokenizer.model"|"linnet-en-f1.npy"|"linnet-en-m1.npy"|"NOTICE"))||((package.kind==ModelKind::Tts&&matches!(engine,"qwentts.cpp"|"llama.cpp")||package.kind==ModelKind::Stt&&engine=="llama.cpp")&&name.ends_with(".gguf")))||
             file.bytes==0||file.bytes>MAX_FILE_BYTES||!hex(&file.sha256,64) {
             return Err(CatalogueError::InvalidCatalogue("invalid or unsafe model file"));
         }
@@ -607,6 +615,16 @@ mod tests{
         assert_eq!(deep.routing_preset.as_deref(),Some("deep"));
         assert_eq!(deep.total_bytes(),5627044256);
         assert!(catalogue().package(ID).unwrap().extra["futureMetadata"].as_bool().unwrap());
+    }
+    #[test]
+    fn pocket_italian_presets_only_package_is_optional(){
+        let c=ModelCatalogue::bundled().unwrap();let root=Fixture::new();
+        let package=c.package("pocket-tts-it-giovanni").unwrap();
+        assert_eq!(package.engine,"Pocket TTS");assert_eq!(package.languages,vec!["it".to_string()]);
+        assert_eq!(package.files.len(),4);assert!(package.source.ends_with("without-voice-cloning"));
+        assert!(package.total_bytes()<224_000_000);
+        assert_eq!(c.status(root.path(),&package.id).unwrap(),InstallStatus::NotInstalled);
+        assert!(root.empty());
     }
     #[test]
     fn linnet_package_is_optional_and_has_two_exact_named_voices(){

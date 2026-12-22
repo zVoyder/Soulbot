@@ -46,6 +46,7 @@ pub struct Library {
     speech: ManagedSpeech,
     native_bin:Option<PathBuf>,
     linnet_bin:Option<PathBuf>,
+    pocket_bin:Option<PathBuf>,
     native_accelerated:Option<PathBuf>,
     native_cache:PathBuf,
     voices:Mutex<VoiceStore>,
@@ -55,6 +56,7 @@ pub struct Library {
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
+pub const POCKET_PACK:&str="pocket-tts-it-giovanni";
 pub const LINNET_PACK:&str="linnet-en-35m";
 pub fn linnet_speaker(id:&str)->Option<&'static str>{match id{"linnet-en-f1"=>Some("f1"),"linnet-en-m1"=>Some("m1"),_=>None}}
 pub const NATIVE_TTS_PACK:&str="qwen-native-tts-0.6b-q4";
@@ -81,13 +83,14 @@ impl Library {
             engines.as_ref().and_then(|paths|paths.native_tts.clone())
         }else{None};
         let linnet_bin=if option_env!("SOULBOT_LINNET_TESTED")==Some("1"){engines.as_ref().and_then(|paths|paths.linnet.clone())}else{None};
+        let pocket_bin=if option_env!("SOULBOT_POCKET_TTS_TESTED")==Some("1"){engines.as_ref().and_then(|paths|paths.pocket.clone())}else{None};
         let native_accelerated=engines.and_then(|paths|paths.native_tts_accelerated);
         Ok(Self {
             profiles: Mutex::new(profiles),
             catalogue: ModelCatalogue::bundled().map_err(|e| e.to_string())?,
             models_dir: root.join("models"),
             speech: ManagedSpeech::new(root.join("speech-providers"),resources),
-            native_bin,linnet_bin,native_accelerated,native_cache:root.join("native-speech-cache"),
+            native_bin,linnet_bin,pocket_bin,native_accelerated,native_cache:root.join("native-speech-cache"),
             voices:Mutex::new(VoiceStore::new(root.join("voice-studio"))),
             downloads: Mutex::default(),
             failures: Mutex::default(),
@@ -127,6 +130,7 @@ impl Library {
             if let Some(id) = requested.as_ref().filter(|v| !v.is_empty()) {
                 if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
         if id==LLAMA_CLONE_PACK&&!self.llama_clone_enabled(){return Err("This release has no qualified llama.cpp cloning engine.".into())}
+                if id==POCKET_PACK&&self.pocket_bin.is_none(){return Err("This release has no verified Pocket TTS engine.".into())}
                 if kind==ModelKind::Tts&&linnet_speaker(id).is_some(){
                     if !self.linnet_ready(){return Err("Install the verified Linnet English voice package first.".into())}continue;
                 }
@@ -165,7 +169,7 @@ impl Library {
         locked(&self.profiles).avatar(id, data)
     }
     pub fn models(&self) -> Vec<ModelView> {
-        let mut items = self.catalogue.packages().iter().filter(|package|match package.id.as_str(){NATIVE_TTS_PACK=>self.native_bin.is_some(),NATIVE_BASE_PACK=>self.native_base_enabled(),NATIVE_ASR_PACK=>self.native_asr_enabled(),LLAMA_CLONE_PACK=>self.llama_clone_enabled(),LINNET_PACK=>self.linnet_bin.is_some(),_=>true}).map(|package| self.view(package)).collect::<Vec<_>>();
+        let mut items = self.catalogue.packages().iter().filter(|package|match package.id.as_str(){NATIVE_TTS_PACK=>self.native_bin.is_some(),NATIVE_BASE_PACK=>self.native_base_enabled(),NATIVE_ASR_PACK=>self.native_asr_enabled(),LLAMA_CLONE_PACK=>self.llama_clone_enabled(),LINNET_PACK=>self.linnet_bin.is_some(),POCKET_PACK=>self.pocket_bin.is_some(),_=>true}).map(|package| self.view(package)).collect::<Vec<_>>();
         if self.linnet_ready(){items.extend(["f1","m1"].iter().map(|speaker|self.linnet_view(speaker)));}
         if self.native_ready(){
             items.extend(SPEAKERS.iter().map(|&speaker|self.native_view(speaker)));
@@ -179,6 +183,13 @@ impl Library {
             }
         }
         items
+    }
+    pub fn pocket_ready(&self)->bool{self.pocket_bin.is_some()&&matches!(self.catalogue.status(&self.models_dir,POCKET_PACK),Ok(InstallStatus::Installed))}
+    pub fn pocket_engine(&self,cancel:&AtomicBool)->Result<(PathBuf,InstalledModel,PathBuf),String>{
+        let exe=self.pocket_bin.clone().ok_or("This release has no verified Pocket TTS engine.")?;
+        let pack=self.resolve(POCKET_PACK,ModelKind::Tts,cancel)?;
+        std::fs::create_dir_all(&self.native_cache).map_err(|_|"Could not prepare local voice cache.")?;
+        Ok((exe,pack,self.native_cache.clone()))
     }
     pub fn linnet_ready(&self)->bool{self.linnet_bin.is_some()&&matches!(self.catalogue.status(&self.models_dir,LINNET_PACK),Ok(InstallStatus::Installed))}
     fn linnet_view(&self,speaker:&str)->ModelView{
@@ -341,6 +352,7 @@ impl Library {
     }
     pub fn start(self: &Arc<Self>, window: WebviewWindow, id: String, activity: ActivityLease) -> Result<(), String> {
         if let Some(choice)=Self::qwen_choice(&id){return self.start_qwen(window,choice,activity);}
+        if id==POCKET_PACK&&self.pocket_bin.is_none(){return Err("This release has no verified Pocket TTS engine.".into())}
         if id==LINNET_PACK&&self.linnet_bin.is_none(){return Err("This release has no verified Linnet voice engine.".into())}
         if (id==NATIVE_TTS_PACK&&self.native_bin.is_none())||(id==NATIVE_BASE_PACK&&!self.native_base_enabled()){return Err("This release has no verified native Qwen engine.".into())}
         if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
@@ -401,6 +413,7 @@ impl Library {
         }
     }
     pub fn resolve(&self,id:&str,kind:ModelKind,cancel:&AtomicBool)->Result<InstalledModel,String>{
+        if id==POCKET_PACK&&self.pocket_bin.is_none(){return Err("This release has no verified Pocket TTS engine.".into())}
         if id==LINNET_PACK&&self.linnet_bin.is_none(){return Err("This release has no verified Linnet voice engine.".into())}
         if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
         if id==LLAMA_CLONE_PACK&&!self.llama_clone_enabled(){return Err("This release has no qualified llama.cpp cloning engine.".into())}
@@ -416,7 +429,7 @@ impl Library {
     }
 
     pub fn installed_default(&self,kind:ModelKind,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
-        if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==kind&&!matches!(p.id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK|LLAMA_CLONE_PACK|LINNET_PACK)
+        if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==kind&&!matches!(p.id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK|LLAMA_CLONE_PACK|LINNET_PACK|POCKET_PACK)
             &&matches!(self.catalogue.status(&self.models_dir,&p.id),Ok(InstallStatus::Installed))){
             self.resolve(&pkg.id,kind,cancel).map(Some)
         }else{Ok(None)}
@@ -424,7 +437,7 @@ impl Library {
 
     pub fn automatic_piper_voice(&self, language:Option<&str>,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
         for package in self.catalogue.packages().iter().filter(|p|p.kind==ModelKind::Tts &&
-            !matches!(p.id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK|LLAMA_CLONE_PACK|LINNET_PACK) &&
+            !matches!(p.id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK|LLAMA_CLONE_PACK|LINNET_PACK|POCKET_PACK) &&
             language.is_none_or(|lang|p.languages.iter().any(|tag|tag.split('-').next()==Some(lang)))) {
             if matches!(self.catalogue.status(&self.models_dir,&package.id),Ok(InstallStatus::Installed)){
                 match self.resolve(&package.id,ModelKind::Tts,cancel){

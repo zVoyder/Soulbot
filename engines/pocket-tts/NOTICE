@@ -1,0 +1,10 @@
+Soulbot optional Pocket TTS adapter
+Official Kyutai Pocket TTS runtime v4.0.1 (MIT).
+Source: https://github.com/kyutai-labs/pocket-tts/tree/v4.0.1
+The runtime archive includes the upstream MIT LICENSE, redistributed unchanged.
+Italian named-voice model from Kyutai, CC-BY-4.0:
+https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/tree/0fc18535ef60b43603130f82832a2b6dbbe6b04b
+The optional download contains the upstream model card with attribution.
+The Soulbot adapter generates a local-only configuration based on upstream
+Italian configuration (weights/tokenizer paths changed to local verified files).
+No voice cloning, remote file input, or HTTP server is enabled by this adapter.

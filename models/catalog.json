@@ -773,6 +773,41 @@
           "sha256": "0bdb3ef3742a259c610da171c0912b428daa5840e449f8ad0919fdb05b2e55cf"
         }
       ]
+    },
+    {
+      "id": "pocket-tts-it-giovanni",
+      "kind": "tts",
+      "engine": "Pocket TTS",
+      "title": "Pocket TTS · Giovanni (Italian, streaming)",
+      "languages": [
+        "it"
+      ],
+      "source": "kyutai/pocket-tts-without-voice-cloning",
+      "revision": "0fc18535ef60b43603130f82832a2b6dbbe6b04b",
+      "license": "CC-BY-4.0 (Kyutai; model card included)",
+      "routingPreset": "fast",
+      "files": [
+        {
+          "path": "languages/italian/model.safetensors",
+          "bytes": 219029196,
+          "sha256": "16365c43eaabee9b222cd414d6a48f0976b4800a21fe5d55253f645eff7eeb1f"
+        },
+        {
+          "path": "languages/italian/tokenizer.json",
+          "bytes": 246586,
+          "sha256": "4bc1c0d4d54f9480183e94c94cfabf74fd89b0912537d4ef607d1982c4a381ec"
+        },
+        {
+          "path": "languages/italian/embeddings/giovanni.safetensors",
+          "bytes": 4130608,
+          "sha256": "5cede7852c7076f611750e4a8d3c95d19c6386852abc55940b3279f775fc5f9b"
+        },
+        {
+          "path": "README.md",
+          "bytes": 26699,
+          "sha256": "c01f4a60dca73aa844473181096618fe9b3bf6a148986c8c368190ba03627054"
+        }
+      ]
     }
   ]
 }

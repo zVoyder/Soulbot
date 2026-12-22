@@ -89,6 +89,19 @@
       ],
       "stage": "Optional independently qualified private stdio source build; stage only the exact tested executable and notices; no model weights.",
       "license": "Apache-2.0"
+    },
+    {
+      "id": "pocket-tts",
+      "source": "https://github.com/kyutai-labs/pocket-tts/tree/v4.0.1",
+      "upstreamArchive": "https://github.com/kyutai-labs/pocket-tts/releases/download/v4.0.1/pocket-tts-3.3.0-x86_64-pc-windows-msvc.zip",
+      "archiveSha256": "98753041f2e65744b989776f87bccb93f1f574a08afe1890c5427ec94cd6309c",
+      "resourceExecutable": "engines/pocket-tts/pocket-tts.exe",
+      "requiredSiblings": [
+        "LICENSE",
+        "NOTICE"
+      ],
+      "stage": "Stage exact pinned tested official CPU runtime via tools/stage-pocket-runtime.py. Fixed local Italian preset adapter; no weights and no HTTP service.",
+      "license": "MIT (model independently CC-BY-4.0)"
     }
   ],
   "models": "No weights, voices, downloads, credentials or user data in this resource tree."

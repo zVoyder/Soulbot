@@ -21,6 +21,7 @@ pub struct EnginePaths {
     pub native_tts_accelerated:Option<PathBuf>,
     pub piper: PathBuf,
     pub linnet: Option<PathBuf>,
+    pub pocket: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -85,7 +86,8 @@ impl EnginePaths {
         // loader must not make the CPU-only DLL tree unloadable.
         let native_tts_accelerated=engine(&engines,"qwentts-vulkan","soulbot-qwentts-sidecar.exe","Native Qwen speech Vulkan").ok();
         let linnet=standalone_engine(&engines,"linnet","soulbot-linnet.exe","Linnet speech").ok();
-        Ok(Self { whisper, llama, llama_accelerated, native_tts,native_tts_accelerated,piper,linnet })
+        let pocket=standalone_engine(&engines,"pocket-tts","pocket-tts.exe","Pocket TTS").ok();
+        Ok(Self { whisper, llama, llama_accelerated, native_tts,native_tts_accelerated,piper,linnet,pocket })
     }
 }
 
