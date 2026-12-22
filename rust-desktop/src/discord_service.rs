@@ -6,7 +6,8 @@ use discord_memory::DiscordMemory;
 use serde::{Deserialize, Serialize};
 use soulbot_core::{ChatMessage, TalkRuntime, discord::{Ask, Channel}};
 use soulbot_discord::{
-    gateway::{GatewayConfig, ReplyEngine, build_client_with_voice_and_memory_token},
+    gateway::{GatewayConfig, ReplyEngine, build_client_with_voice_and_memory_token, build_discovered_client},
+    invite::{InviteApplication, InviteError, verify_application, DEVELOPER_PORTAL},
     turn_bridge::{self, VoiceTurnConfig, VoiceTurnEvents},
     voice::VoiceConfig,
 };
@@ -35,6 +36,7 @@ pub(crate) struct DiscordSettings {
 pub(crate) struct DiscordRoom { pub guild: String, pub channel: String }
 
 struct Approved { gateway: GatewayConfig, voice: VoiceConfig }
+enum HostScope { Fixed(Approved), Discovered(InviteApplication) }
 
 fn snowflake(id: &str) -> Option<u64> {
     if id.is_empty() || id.len() > 20 || id.starts_with('0') || !id.bytes().all(|b| b.is_ascii_digit()) {
@@ -63,6 +65,7 @@ pub(crate) enum DiscordPhase { #[default] Off, Starting, GatewayTaskRunning, Sto
 pub(crate) enum DiscordFailure {
     InvalidSettings, AlreadyRunning, WindowsCredentialManagerUnavailable, MissingToken,
     RejectedCredential, CredentialOperationFailed, GatewayUnavailable, GatewayStopped, Internal,
+    PersonalApplicationRequired, AuthorizationCodeRequired, BrowserUnavailable, SetupCanceled,
 }
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +76,7 @@ struct State {
     status: DiscordStatus,
     stop: Option<watch::Sender<bool>>,
     credential_busy: bool,
+    retry_credential: bool,
     memory_live: Option<Arc<AtomicBool>>,
 }
 pub(crate) struct MemoryConfig {pub path:PathBuf,pub persona:String}
@@ -99,10 +103,64 @@ impl DiscordService {
         let _reservation=self.reserve_credentials()?;
         native::remove()
     }
+    /// Explicit click opens only Discord's official Developer Portal / Bot
+    /// authorization endpoint. Native credential prompts and HTTP secrets
+    /// never cross the renderer IPC boundary.
+    pub async fn prepare_invite(&self) -> Result<InviteApplication, DiscordFailure> {
+        let (retry, running) = {
+            let state = self.state.lock().map_err(|_|DiscordFailure::Internal)?;
+            (state.retry_credential, state.stop.is_some())
+        };
+        let token = tokio::task::spawn_blocking(native::read).await.map_err(|_|DiscordFailure::Internal)?;
+        let token = match token {
+            Ok(token) if !retry || running => token,
+            Ok(_) | Err(DiscordFailure::MissingToken | DiscordFailure::RejectedCredential) => {
+                let _reservation = self.reserve_credentials()?;
+                let token = tokio::task::spawn_blocking(|| {
+                    native::open_browser(DEVELOPER_PORTAL)?;
+                    if !native::prompt_and_save()? { return Err(DiscordFailure::SetupCanceled); }
+                    native::read()
+                }).await.map_err(|_|DiscordFailure::Internal)??;
+                token
+            }
+            Err(error) => return Err(error),
+        };
+        let application = tokio::time::timeout(STARTUP_LIMIT, verify_application(token.as_str()))
+            .await.map_err(|_|DiscordFailure::GatewayUnavailable)?
+            .map_err(|error| {
+                if let Ok(mut state)=self.state.lock() { state.retry_credential = true; }
+                match error {
+                    InviteError::Connection => DiscordFailure::RejectedCredential,
+                    InviteError::PersonalApplicationRequired => DiscordFailure::PersonalApplicationRequired,
+                    InviteError::UnsupportedInstall => DiscordFailure::AuthorizationCodeRequired,
+                }
+            })?;
+        if let Ok(mut state)=self.state.lock() {state.retry_credential = false;}
+        let url=application.url();
+        tokio::task::spawn_blocking(move||native::open_browser(&url))
+            .await.map_err(|_|DiscordFailure::Internal)??;
+        Ok(application)
+    }
+
+    pub fn is_hosting(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.stop.is_some())
+    }
+
+    pub fn start_discovered(&self, application: InviteApplication, runtime: Arc<dyn TalkRuntime>,
+        character: VoiceTurnConfig, events: Arc<dyn VoiceTurnEvents>, activity: Arc<ActivityLease>, memory:MemoryConfig) -> Result<(),DiscordFailure>
+    {
+        self.start_scope(HostScope::Discovered(application), runtime, character, events, activity, memory)
+    }
+
     pub fn start(&self, settings: DiscordSettings, runtime: Arc<dyn TalkRuntime>,
         character: VoiceTurnConfig, events: Arc<dyn VoiceTurnEvents>, activity: Arc<ActivityLease>, memory:MemoryConfig) -> Result<(),DiscordFailure>
     {
         let approved=settings.validated().ok_or(DiscordFailure::InvalidSettings)?;
+        self.start_scope(HostScope::Fixed(approved),runtime,character,events,activity,memory)
+    }
+
+    fn start_scope(&self, approved:HostScope,runtime:Arc<dyn TalkRuntime>,character:VoiceTurnConfig,
+        events:Arc<dyn VoiceTurnEvents>,activity:Arc<ActivityLease>,memory:MemoryConfig)->Result<(),DiscordFailure> {
         if character.character_name.trim().is_empty() { return Err(DiscordFailure::InvalidSettings); }
         let executor=tokio::runtime::Handle::try_current().map_err(|_|DiscordFailure::Internal)?;
         let (stop, listen)=watch::channel(false);
@@ -164,7 +222,7 @@ impl ReplyEngine for LocalText {
         ],&signal)).await.ok()?.ok()
     }
 }
-async fn run(approved:Approved,runtime:Arc<dyn TalkRuntime>,character:VoiceTurnConfig,
+async fn run(approved:HostScope,runtime:Arc<dyn TalkRuntime>,character:VoiceTurnConfig,
     events:Arc<dyn VoiceTurnEvents>,mut stop:watch::Receiver<bool>,status:&Mutex<State>,
     adapter:Arc<DiscordMemory>) -> Result<(),DiscordFailure>
 {
@@ -177,8 +235,19 @@ async fn run(approved:Approved,runtime:Arc<dyn TalkRuntime>,character:VoiceTurnC
     let (mut client,endpoint,frames)=tokio::select!{
         biased;
         _=stop.changed()=>return Ok(()),
-        result=tokio::time::timeout(STARTUP_LIMIT,build_client_with_voice_and_memory_token(
-            approved.gateway,approved.voice,engine,token.as_str(),Some(adapter)))=>{
+        result=tokio::time::timeout(STARTUP_LIMIT,async {
+            match approved {
+                HostScope::Fixed(approved) => build_client_with_voice_and_memory_token(
+                    approved.gateway,approved.voice,engine,token.as_str(),Some(adapter)).await,
+                HostScope::Discovered(expected) => {
+                    // Credential changes between installation and start cannot bind a different bot.
+                    if verify_application(token.as_str()).await.ok() != Some(expected) {
+                        return Err(soulbot_discord::gateway::StartupError::ClientInitializationFailed);
+                    }
+                    build_discovered_client(expected.owner,engine,token.as_str(),Some(adapter)).await
+                }
+            }
+        })=>{
             result.map_err(|_|DiscordFailure::GatewayUnavailable)?.map_err(|_|DiscordFailure::GatewayUnavailable)?
         }
     };
@@ -221,9 +290,17 @@ mod native {
         },
     };
     use zeroize::{Zeroize,Zeroizing};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     const TARGET:&str="Soulbot/DiscordBot";
     const USER:&str="Soulbot Discord bot";
     fn wide(text:&str)->Vec<u16>{text.encode_utf16().chain([0]).collect()}
+    pub(super) fn open_browser(url:&str)->Result<(),DiscordFailure> {
+        let verb=wide("open");
+        let target=wide(url);
+        // SAFETY: fixed official HTTPS URLs, valid NUL-terminated strings.
+        let result=unsafe{ShellExecuteW(ptr::null_mut(),verb.as_ptr(),target.as_ptr(),ptr::null(),ptr::null(),1)};
+        if result as isize <= 32 {Err(DiscordFailure::BrowserUnavailable)} else {Ok(())}
+    }
     struct NativeCredential(*mut CREDENTIALW);
     impl Drop for NativeCredential {
         fn drop(&mut self){
@@ -257,7 +334,7 @@ mod native {
     pub(super) fn prompt_and_save()->Result<bool,DiscordFailure>{
         let target=wide(TARGET);
         let caption=wide("Soulbot | Connect your Discord bot");
-        let text=wide("Enter only your Discord application bot token. Do not enter your Discord account password. Windows stores the token for your local account.");
+        let text=wide("In the Discord Developer Portal, create your own application and open its Bot tab. Copy the bot token here. Never enter your Discord account password. Windows stores the token locally.");
         let mut user=wide(USER);user.resize(257,0);
         let mut password=Zeroizing::new(vec![0_u16;257]);
         let mut save=0;
@@ -296,6 +373,7 @@ mod native {
 mod native {
     use super::DiscordFailure;
     use zeroize::Zeroizing;
+    pub(super) fn open_browser(_: &str)->Result<(),DiscordFailure>{Err(DiscordFailure::WindowsCredentialManagerUnavailable)}
     pub(super) fn read()->Result<Zeroizing<String>,DiscordFailure>{Err(DiscordFailure::WindowsCredentialManagerUnavailable)}
     pub(super) fn prompt_and_save()->Result<bool,DiscordFailure>{Err(DiscordFailure::WindowsCredentialManagerUnavailable)}
     pub(super) fn remove()->Result<(),DiscordFailure>{Err(DiscordFailure::WindowsCredentialManagerUnavailable)}

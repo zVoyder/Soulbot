@@ -32,9 +32,6 @@
     "allow-memory-forget-note",
     "allow-memory-clear",
     "allow-discord-status",
-    "allow-discord-configure",
-    "allow-discord-forget",
-    "allow-discord-start",
-    "allow-discord-stop"
+    "allow-discord-invite"
   ]
 }

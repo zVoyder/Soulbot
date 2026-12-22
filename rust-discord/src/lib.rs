@@ -10,3 +10,6 @@ pub mod turn_bridge;
 
 #[cfg(feature = "gateway")]
 pub mod memory;
+
+#[cfg(feature = "gateway")]
+pub mod invite;

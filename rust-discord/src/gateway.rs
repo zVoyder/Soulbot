@@ -41,6 +41,7 @@ pub enum StartupError {
 
 struct Handler {
     config: GatewayConfig,
+    discovered: bool,
     engine: Arc<dyn ReplyEngine>,
     capacity: Semaphore,
     bot_id: AtomicU64,
@@ -124,6 +125,28 @@ pub async fn build_client_with_voice_and_memory_token(
     Ok((client, endpoint, frames))
 }
 
+/// A desktop host discovers its actual guild memberships from the official
+/// Gateway, and checks current Discord permissions rather than manual IDs.
+#[cfg(feature = "voice")]
+pub async fn build_discovered_client(
+    owner: Snowflake, engine: Arc<dyn ReplyEngine>, token: &str,
+    memory: Option<Arc<dyn crate::memory::MemoryGateway>>,
+) -> Result<(Client, VoiceEndpoint, tokio::sync::mpsc::Receiver<VoiceFrame>), StartupError> {
+    if owner == 0 { return Err(StartupError::EmptyConfiguration); }
+    if token.trim().is_empty() { return Err(StartupError::MissingToken); }
+    let (voice, endpoint, frames) = VoiceRuntime::discovered(owner);
+    let manager = voice.manager();
+    let mut handler = Handler::new(GatewayConfig { owner, guilds: BTreeSet::new() }, engine);
+    handler.discovered = true;
+    handler.voice = Some(voice);
+    handler.memory = memory;
+    let client = Client::builder(token, GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES |
+        GatewayIntents::GUILD_VOICE_STATES)
+        .register_songbird_with(manager).event_handler(handler).await
+        .map_err(|_| StartupError::ClientInitializationFailed)?;
+    Ok((client, endpoint, frames))
+}
+
 fn validate_config(config: &GatewayConfig) -> Result<(), StartupError> {
     if config.owner == 0 || config.guilds.is_empty() || config.guilds.contains(&0) {
         return Err(StartupError::EmptyConfiguration);
@@ -180,6 +203,7 @@ impl Handler {
     fn new(config: GatewayConfig, engine: Arc<dyn ReplyEngine>) -> Self {
         Self {
             config,
+            discovered: false,
             engine,
             capacity: Semaphore::new(4),
             bot_id: AtomicU64::new(0),
@@ -202,13 +226,44 @@ impl Handler {
         }
     }
 
-    fn policy(&self, bot: Snowflake) -> DiscordPolicy {
-        DiscordPolicy::new(
-            bot,
-            self.config.owner,
-            self.config.guilds.iter().copied(),
-            [],
-        )
+    fn guild_allowed(&self, ctx: &Context, guild: GuildId) -> bool {
+        if !self.discovered { return self.config.guilds.contains(&guild.get()); }
+        #[cfg(feature = "voice")]
+        {
+            use serenity::all::UserId;
+            let bot = ctx.cache.current_user().id.get();
+            return bot != 0 && ctx.cache.guild(guild).is_some_and(|row| row.members.contains_key(&UserId::new(bot)));
+        }
+        #[cfg(not(feature = "voice"))]
+        { let _=ctx; false }
+    }
+
+    fn can_reply(&self, ctx: &Context, guild: GuildId, channel: serenity::all::ChannelId) -> bool {
+        if !self.discovered { return true; }
+        #[cfg(feature = "voice")]
+        {
+            use serenity::all::{UserId, Permissions};
+            let Some(row) = ctx.cache.guild(guild) else { return false; };
+            let bot = self.bot_id.load(Ordering::Acquire);
+            if bot == 0 { return false; }
+            let Some(member) = row.members.get(&UserId::new(bot)) else { return false; };
+            if let Some(target)=row.channels.get(&channel) {
+                return row.user_permissions_in(target, member).contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::READ_MESSAGE_HISTORY);
+            }
+            if let Some(thread)=row.threads.iter().find(|thread| thread.id == channel) {
+                let Some(parent)=thread.parent_id.and_then(|id| row.channels.get(&id)) else { return false; };
+                // Discord checks current thread membership / archived status at delivery.
+                return row.user_permissions_in(parent, member).contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES_IN_THREADS | Permissions::READ_MESSAGE_HISTORY);
+            }
+            false
+        }
+        #[cfg(not(feature = "voice"))]
+        { let _=(ctx,guild,channel); false }
+    }
+
+    fn policy(&self, bot: Snowflake, guild: GuildId) -> DiscordPolicy {
+        // Only called once the transport has verified this guild's actual membership.
+        DiscordPolicy::new(bot,self.config.owner,[guild.get()],[])
     }
 
     async fn response(&self, ask: Ask) -> String {
@@ -229,7 +284,7 @@ impl EventHandler for Handler {
         // Create/update only Soulbot's own command, never replace the guild's
         // full command set. Do not register commands in unapproved guilds.
         for installed in ready.guilds {
-            if self.config.guilds.contains(&installed.id.get()) {
+            if !self.discovered && self.config.guilds.contains(&installed.id.get()) {
                 self.register(&ctx, installed.id).await;
             }
         }
@@ -240,11 +295,11 @@ impl EventHandler for Handler {
             return;
         };
         let bot_id = self.bot_id.load(Ordering::Acquire);
-        if bot_id == 0 || !self.config.guilds.contains(&guild.get()) {
+        if bot_id == 0 || !self.guild_allowed(&ctx, guild) || !self.can_reply(&ctx, guild, message.channel_id) {
             return;
         }
         let mentions: Vec<_> = message.mentions.iter().map(|user| user.id.get()).collect();
-        let Some(ask) = self.policy(bot_id).on_mention(TextEvent {
+        let Some(ask) = self.policy(bot_id, guild).on_mention(TextEvent {
             source: Channel {
                 guild: guild.get(),
                 channel: message.channel_id.get(),
@@ -262,6 +317,7 @@ impl EventHandler for Handler {
             return;
         };
         let output = self.response(ask).await;
+        if !self.guild_allowed(&ctx, guild) || !self.can_reply(&ctx, guild, message.channel_id) { return; }
         let _ = message
             .channel_id
             .send_message(
@@ -281,7 +337,7 @@ impl EventHandler for Handler {
         let Some(guild) = command.guild_id else {
             return;
         };
-        if !self.config.guilds.contains(&guild.get()) {
+        if !self.guild_allowed(&ctx, guild) {
             return;
         }
         if command.data.name == crate::memory::COMMAND_NAME {
@@ -313,14 +369,14 @@ impl EventHandler for Handler {
         else {
             return;
         };
-        let Ok(ask) = self.policy(0).ask(
+        let Ok(ask) = self.policy(0, guild).ask(
             Channel {
                 guild: guild.get(),
                 channel: command.channel_id.get(),
             },
             command.user.id.get(),
             question,
-            true,
+            !self.discovered || command.app_permissions.is_some_and(|p| p.contains(serenity::all::Permissions::VIEW_CHANNEL)),
         ) else {
             return;
         };
@@ -361,8 +417,13 @@ impl EventHandler for Handler {
         }
     }
 
+    #[cfg(feature = "voice")]
+    async fn guild_delete(&self, _ctx: Context, guild: serenity::all::UnavailableGuild, _full: Option<serenity::all::Guild>) {
+        if let Some(voice) = &self.voice { voice.guild_removed(guild.id).await; }
+    }
+
     async fn guild_create(&self, ctx: Context, guild: serenity::all::Guild, is_new: Option<bool>) {
-        if is_new != Some(false) && self.config.guilds.contains(&guild.id.get()) {
+        if (self.discovered || is_new != Some(false)) && self.guild_allowed(&ctx, guild.id) {
             self.register(&ctx, guild.id).await;
         }
     }

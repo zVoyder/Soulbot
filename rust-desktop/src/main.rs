@@ -795,14 +795,18 @@ fn discord_status(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Discor
 fn discord_error(error:discord_service::DiscordFailure)->&'static str{
     use discord_service::DiscordFailure::*;
     match error{
-        InvalidSettings=>"Enter an owner ID and exact approved server and voice channel IDs.",
+        InvalidSettings=>"Discord hosting settings are unavailable.",
         AlreadyRunning=>"Stop the Discord host before starting again or changing credentials.",
         MissingToken=>"Configure your Discord bot token through Windows Security first.",
-        RejectedCredential=>"The saved credential does not look like a Discord bot token.",
+        RejectedCredential=>"Discord could not verify your bot token. Click Invite to Server to retry setup.",
         WindowsCredentialManagerUnavailable|CredentialOperationFailed=>"Windows Security could not access the local Discord credential.",
         GatewayUnavailable=>"Could not initialize the Discord gateway. Check the bot token and your connection.",
         GatewayStopped=>"The Discord gateway stopped. Check the connection and restart when ready.",
         Internal=>"Discord hosting could not start.",
+        PersonalApplicationRequired=>"Use a personally owned Discord application bot, not a user account or team-owned application.",
+        AuthorizationCodeRequired=>"Turn off Requires OAuth2 Code Grant on the application's Bot page, then try again.",
+        BrowserUnavailable=>"Discord could not open in the default browser.",
+        SetupCanceled=>"Discord setup canceled. Click Invite to Server whenever you are ready.",
     }
 }
 #[tauri::command]
@@ -847,11 +851,15 @@ impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
     }
 }
 #[tauri::command]
-async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desktop>,
-    owner:String,guilds:Vec<String>,rooms:Vec<(String,String)>)->Result<(),String>{
+async fn discord_invite(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desktop>)->Result<String,String>{
     require_main(&window)?;
     #[cfg(all(feature="discord",windows))]
     {
+        // Open the official invite independently of local voice/model setup.
+        let application = desktop.discord.prepare_invite().await.map_err(|err|discord_error(err).to_owned())?;
+        if desktop.discord.is_hosting() {
+            return Ok("Invite opened. Choose your server in Discord.".into());
+        }
         let (profile,expected_epoch)={
             let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
             (desktop.library.active(),*epoch)
@@ -866,20 +874,22 @@ async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Deskt
         let runtime_activity = Arc::clone(&activity);
         let engine_resources = desktop.engine_resources.clone();
         let engine=tauri::async_runtime::spawn_blocking(move||configured_runtime(library,profile,&AtomicBool::new(false),runtime_activity,engine_resources)).await
-            .map_err(|_|"Could not prepare the local voice engines.".to_owned())??;
+            .map_err(|_|"Invite opened, but local voice engines could not start.".to_owned())?
+            .map_err(|error|format!("Invite opened. Install your character's Packages and try again to start hosting. {error}"))?;
         let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-        if *epoch!=expected_epoch {return Err("The active character changed. Start Discord again for the current character.".into());}
-        service.start(
-            discord_service::DiscordSettings{owner,guilds,rooms:rooms.into_iter().map(|(guild,channel)|discord_service::DiscordRoom{guild,channel}).collect()},
+        if *epoch!=expected_epoch {return Err("The active character changed. Choose Invite to Server again for the current character.".into());}
+        service.start_discovered(
+            application,
             engine.engine,
             soulbot_discord::turn_bridge::VoiceTurnConfig{character_name,soul:engine.soul.to_string()},
             Arc::new(DiscordEvents(app)),
             activity,
             discord_service::MemoryConfig {path:memory_path,persona},
-        ).map_err(|err|discord_error(err).to_owned())
+        ).map_err(|err|discord_error(err).to_owned())?;
+        Ok("Invite opened. Choose your server in Discord to finish; the local host is connecting.".into())
     }
     #[cfg(not(all(feature="discord",windows)))]
-    {let _=(app,desktop,owner,guilds,rooms);Err("Discord hosting is not included in this build.".into())}
+    {let _=(app,desktop);Err("Discord hosting is not included in this build.".into())}
 }
 #[tauri::command]
 fn discord_stop(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<(),String>{
@@ -916,7 +926,7 @@ fn main() {
             talk, characters, save_character, activate_character, pick_avatar, remove_avatar, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
-            discord_status, discord_configure, discord_forget, discord_start, discord_stop
+            discord_status, discord_invite
         ])
         .setup(|app| {
             // An unsigned preview has no updater plugin config or verification key.
@@ -934,6 +944,8 @@ fn main() {
             let hide = MenuItem::with_id(app, "hide", "Close workspace", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop", "Stop listening", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit Soulbot", true, None::<&str>)?;
+            #[cfg(all(feature="discord",windows))]
+            let discord_reset = MenuItem::with_id(app, "discord-reset", "Change Discord bot…", true, None::<&str>)?;
             #[cfg(all(windows, feature = "release-updater"))]
             let menu = {
                 if update_service::configured(app.handle()) {
@@ -945,6 +957,8 @@ fn main() {
             };
             #[cfg(not(all(windows, feature = "release-updater")))]
             let menu = Menu::with_items(app, &[&open, &hide, &stop, &quit])?;
+            #[cfg(all(feature="discord",windows))]
+            menu.append(&discord_reset)?;
             let mut tray = TrayIconBuilder::with_id("soulbot")
                 .tooltip("Soulbot")
                 .show_menu_on_left_click(false)
@@ -963,6 +977,11 @@ fn main() {
                         stop_capture(app);
                         #[cfg(feature = "discord")]
                         app.state::<Desktop>().discord.stop();
+                    }
+                    #[cfg(all(feature="discord",windows))]
+                    "discord-reset" => {
+                        let service=Arc::clone(&app.state::<Desktop>().discord);
+                        tauri::async_runtime::spawn_blocking(move || { let _=service.configure_native(); });
                     }
                     #[cfg(all(windows, feature = "release-updater"))]
                     "updates" => { tauri::async_runtime::spawn(update_from_native(app.clone())); }

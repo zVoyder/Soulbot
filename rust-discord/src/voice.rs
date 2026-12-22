@@ -283,6 +283,7 @@ struct Control {
 pub(crate) struct VoiceRuntime {
     owner: Snowflake,
     channels: BTreeSet<Channel>,
+    discovered: bool,
     ctrl: Arc<AsyncMutex<Control>>,
     sessions: Arc<Mutex<Session>>,
     manager: Arc<Songbird>,
@@ -294,6 +295,16 @@ impl VoiceRuntime {
         owner: Snowflake,
         guilds: &BTreeSet<Snowflake>,
         config: VoiceConfig,
+    ) -> (Self, VoiceEndpoint, mpsc::Receiver<VoiceFrame>) {
+        Self::new_scoped(owner, guilds, config, false)
+    }
+
+    pub(crate) fn discovered(owner: Snowflake) -> (Self, VoiceEndpoint, mpsc::Receiver<VoiceFrame>) {
+        Self::new_scoped(owner, &BTreeSet::new(), VoiceConfig { channels: BTreeSet::new() }, true)
+    }
+
+    fn new_scoped(
+        owner: Snowflake, guilds: &BTreeSet<Snowflake>, config: VoiceConfig, discovered: bool,
     ) -> (Self, VoiceEndpoint, mpsc::Receiver<VoiceFrame>) {
         let (frames, receive) = mpsc::channel(FRAME_QUEUE);
         let manager = Songbird::serenity_from_config(
@@ -321,6 +332,7 @@ impl VoiceRuntime {
             Self {
                 owner,
                 channels: config.channels,
+                discovered,
                 sessions,
                 frames,
                 manager,
@@ -337,10 +349,10 @@ impl VoiceRuntime {
 
     pub(crate) fn commands() -> Vec<CreateCommand> {
         vec![
-            CreateCommand::new("join").description("Join the host's approved voice channel"),
+            CreateCommand::new("join").description("Join the host's available voice channel"),
             CreateCommand::new("leave").description("Stop voice and stop following the host"),
             CreateCommand::new("follow")
-                .description("Follow the host across approved channels in this server"),
+                .description("Follow the host across permitted channels in this server"),
             CreateCommand::new("voice-consent")
                 .description("Choose how Soulbot may use your speech in this call")
                 .add_option(
@@ -412,12 +424,12 @@ impl VoiceRuntime {
                     if self.join(ctx, guild, bot_id, &mut ctrl).await {
                         ctrl.follow_guild = (name == "follow").then_some(guild.get());
                         if name == "follow" {
-                            "Following the host in approved channels in this server. Each speaker must opt in with /voice-consent after a move."
+                            "Following the host in permitted channels in this server. Each speaker must opt in with /voice-consent after a move."
                         } else {
-                            "Joined the approved channel. Each speaker can opt in with /voice-consent."
+                            "Joined the voice channel. Each speaker can opt in with /voice-consent."
                         }
                     } else {
-                        "Couldn't join. Be in an approved voice channel and check the bot's View, Connect, Speak and Send Messages permissions."
+                        "Couldn't join. Be in an available voice channel and check the bot's View, Connect, Speak and Send Messages permissions."
                     }
                 }
                 _ => return,
@@ -470,7 +482,7 @@ impl VoiceRuntime {
             guild: guild.id.get(),
             channel: channel_id.get(),
         };
-        if !self.channels.contains(&channel) {
+        if !self.discovered && !self.channels.contains(&channel) {
             return None;
         }
         drop(guild);
@@ -515,6 +527,9 @@ impl VoiceRuntime {
             let Ok(mut session) = self.sessions.lock() else {
                 return false;
             };
+            if self.discovered && session.policy.set_discovered_voice_target(channel).is_err() {
+                return false;
+            }
             let Ok(route) = session.policy.join_voice(channel, self.owner, true, true) else {
                 return false;
             };
@@ -574,6 +589,19 @@ impl VoiceRuntime {
         }
         ctrl.connected = None;
         true
+    }
+
+    pub(crate) async fn guild_removed(&self, guild: GuildId) {
+        if let Ok(mut session) = self.sessions.lock() {
+            if let Some(route) = session.route.filter(|r| r.channel.guild == guild.get()) {
+                session.disconnect(route);
+            }
+        }
+        let mut ctrl = self.ctrl.lock().await;
+        if ctrl.follow_guild == Some(guild.get()) { ctrl.follow_guild = None; }
+        if ctrl.connected.is_some_and(|r| r.channel.guild == guild.get()) {
+            self.leave(&mut ctrl).await;
+        }
     }
 
     pub(crate) async fn on_voice_state(

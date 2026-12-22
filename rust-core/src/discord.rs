@@ -186,6 +186,21 @@ impl DiscordPolicy {
 
     /// Text remains live across guilds. Voice has at most one active route.
     /// A follow/move requires an explicit leave of the old route before join.
+    /// Called by the authenticated Discord adapter only after discovering a
+    /// live, permitted voice channel and successfully notifying its members.
+    /// Preserve route generations and never replace a connection in place.
+    pub fn set_discovered_voice_target(&mut self, channel: Channel) -> Result<(), Denial> {
+        if self.voice_route.is_some() {
+            return Err(Denial::VoiceRouteBusy);
+        }
+        if self.owner == 0 || channel.guild == 0 || channel.channel == 0 {
+            return Err(Denial::MissingPermission);
+        }
+        self.guilds = [channel.guild].into_iter().collect();
+        self.voice_channels = [channel].into_iter().collect();
+        Ok(())
+    }
+
     pub fn join_voice(
         &mut self,
         channel: Channel,
@@ -433,6 +448,24 @@ mod tests {
             ),
             Err(Denial::DestinationAmbiguous)
         );
+    }
+    #[test]
+    fn discovered_routes_require_owner_live_permission_and_fresh_consent() {
+        let mut p = DiscordPolicy::new(BOT, OWNER, [], []);
+        assert_eq!(p.join_voice(A, OWNER, true, true), Err(Denial::DisabledGuild));
+        p.set_discovered_voice_target(A).unwrap();
+        assert_eq!(p.join_voice(A, GUEST, true, true), Err(Denial::NotOwner));
+        assert_eq!(p.join_voice(A, OWNER, true, false), Err(Denial::MissingPermission));
+        let old = p.join_voice(A, OWNER, true, true).unwrap();
+        p.set_consent(old, GUEST, VoiceConsent::LiveAndArchive).unwrap();
+        assert_eq!(p.set_discovered_voice_target(B), Err(Denial::VoiceRouteBusy));
+        p.gateway_disconnected(old).unwrap();
+        p.set_discovered_voice_target(B).unwrap();
+        let new = p.join_voice(B, OWNER, true, true).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(p.voice_consent(old, GUEST), VoiceConsent::None);
+        assert_eq!(p.voice_consent(new, GUEST), VoiceConsent::None);
+        assert_eq!(p.set_discovered_voice_target(A), Err(Denial::VoiceRouteBusy));
     }
     #[test]
     fn voice_uses_a_single_consented_route_but_text_stays_active() {
