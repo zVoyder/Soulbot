@@ -882,3 +882,7 @@ body { min-width:0; }
   #screen-talk .talk-stage:is([data-stage="transcribing"],[data-stage="thinking"],[data-stage="synthesizing"]) .aura-ring-outer{animation:none;}
   #screen-talk .voice-glow,#screen-talk .aura-ring{transform:none;}
 }
+
+/* Destructive character action stays visibly distinct from ordinary edits. */
+.button.button-danger{color:#f3a5a9;border-color:#824c51;}
+.button.button-danger:not(:disabled):hover{background:#41262a;border-color:#f3a5a9;}

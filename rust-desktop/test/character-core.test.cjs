@@ -24,9 +24,18 @@ async function build(){
   const notes={souly:[{label:'style',summary:'Prefer concise replies.'}],nova:[{label:'language',summary:'Italian conversation.'}]};
   const body=new Element();
   const window=Object.assign(new EventTarget(),{confirm:()=>true});
-  const snapshot=()=>({activeId:'souly',items:profiles.slice()});
+  let activeId='souly';
+  const snapshot=()=>({activeId,items:profiles.slice()});
   window.soulbot={
     characters:async()=>snapshot(),
+    deleteCharacter:async({id})=>{
+      calls.push(['delete',id]);
+      const index=profiles.findIndex(p=>p.id===id);
+      if(index<0||profiles.length<2)throw new Error('Cannot delete');
+      profiles.splice(index,1);
+      if(activeId===id)activeId=profiles[Math.min(index,profiles.length-1)].id;
+      return snapshot();
+    },
     models:async()=>[],
     memorySnapshot:async({personaId}={})=>{
       calls.push(['memorySnapshot',personaId]);const id=personaId||'souly';
@@ -166,4 +175,25 @@ test('character language persists independently with optional advanced overrides
   assert.equal(saved.sttId,'whisper-large-v3-turbo-q5');
   assert.equal(saved.voiceId,'piper-it-paola-medium');
   assert.equal(el('character-advanced').open,true);
+});
+
+test('Delete requires confirmation and only removes the selected profile, with correct next active companion',async()=>{
+  const shell=await build(),el=shell.byId;
+  shell.nav[1].click();shell.choose(1);
+  shell.window.confirm=()=>false;
+  el('delete-character').click();await ticks();
+  assert.equal(shell.calls.some(([cmd])=>cmd==='delete'),false);
+  shell.window.confirm=()=>true;
+  el('delete-character').click();await ticks();await ticks();
+  assert.deepEqual(shell.calls.find(([cmd])=>cmd==='delete'),['delete','nova']);
+  assert.equal(el('core-character-name').textContent,'Souly');
+  assert.equal(el('sidebar-character-list').children[0].children.length,1);
+  el('delete-character').click();await ticks();
+  assert.equal(shell.calls.filter(([cmd])=>cmd==='delete').length,1);
+  assert.match(el('character-feedback').textContent,/last one/);
+  const second=await build(),e=second.byId;
+  second.nav[1].click();
+  e('delete-character').click();await ticks();await ticks();
+  assert.equal(e('talk-character').textContent,'Nova');
+  assert.equal(e('core-character-name').textContent,'Nova');
 });

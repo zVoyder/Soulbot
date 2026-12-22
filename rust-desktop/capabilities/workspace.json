@@ -29,6 +29,7 @@
     "allow-characters",
     "allow-save-character",
     "allow-activate-character",
+    "allow-delete-character",
     "allow-pick-avatar",
     "allow-remove-avatar",
     "allow-export-character",

@@ -103,6 +103,7 @@
     onDiscordCaption(callback) { return listen('soulbot:discord-caption', callback); },
     characters() { return app.core.invoke('characters'); },
     saveCharacter(draft) { return app.core.invoke('save_character',{draft}); },
+    deleteCharacter({id}) { return app.core.invoke('delete_character',{id}); },
     activateCharacter({id}) { return app.core.invoke('activate_character',{id}); },
     pickAvatar({id,bytes}) {
       const data = bytes instanceof Uint8Array ? bytes : null;

@@ -8,7 +8,7 @@
     'talk-character','talk-avatar','sidebar-character-list','sidebar-characters-empty','sidebar-character-feedback','character-form','character-fields','character-editor-title','character-profile-panel','character-soul-panel','character-pillars','character-feedback','new-character',
     'character-list','characters-empty','character-name','character-family','character-display','character-soul',
     'character-language','character-advanced','character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
-    'save-character','activate-character','open-profile','open-soul','open-memory','core-character-name','core-character-status','export-menu','export-character','export-profile','export-with-memory','import-character','import-character-file','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
+    'save-character','activate-character','delete-character','open-profile','open-soul','open-memory','core-character-name','core-character-status','export-menu','export-character','export-profile','export-with-memory','import-character','import-character-file','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
   ].map(id=>[id,byId(id)]));
   const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice','character-pillars','character-language'];
   const downloadStates={available:'Available',downloading:'Downloading',installed:'Installed',error:'Download error'};
@@ -180,6 +180,7 @@
     controls['new-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['save-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['activate-character'].disabled=busy||!saved||dirty||item?.id===snapshot.activeId||!isFn('activateCharacter');
+    controls['delete-character'].disabled=busy||!saved||!isFn('deleteCharacter');
     controls['activate-character'].textContent=saved&&item.id===snapshot.activeId?'Active character':'Set active';
     controls['pick-avatar'].disabled=busy||!saved||!isFn('pickAvatar');
     controls['remove-avatar'].disabled=busy||!item?.avatarDataUrl||!isFn('removeAvatar');
@@ -280,6 +281,10 @@
         if(!saved)throw new Error('The saved character was not returned by the host.');
         if(method==='importCharacter')coreView='profile';
         fillEditor(saved);
+      } else if(method==='deleteCharacter'){
+        if(find(input.id))throw new Error('The character was not deleted.');
+        coreView='profile';
+        fillEditor(find(snapshot.activeId)||snapshot.items[0]);
       } else {
         paintCharacters();
       }
@@ -482,6 +487,15 @@
     if(!draftId||dirty)return;
     pauseTalk();
     void characterAction('activateCharacter',{id:draftId},'Active character updated. Choose Talk when ready.');
+  });
+  controls['delete-character'].addEventListener('click',()=>{
+    const item=find(draftId);
+    if(!item||busy||!isFn('deleteCharacter'))return;
+    if(snapshot.items.length<2){feedback('character','Create another character before deleting the last one.',true);return;}
+    const name=display(item);
+    if(!window.confirm('Delete '+name+' permanently? This removes the character profile and Soul. Export it first if you want to keep a copy. Existing Memory and History are not erased; clear them separately before deleting if desired. Shared voices and model packages are kept.'))return;
+    if(item.id===snapshot.activeId)pauseTalk();
+    void characterAction('deleteCharacter',{id:item.id},name+' was deleted.');
   });
   controls['pick-avatar'].addEventListener('click',()=>{
     if(!draftId||busy||!isFn('pickAvatar'))return;

@@ -49,7 +49,7 @@ impl Profile {
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all="camelCase", default)]
-pub struct ProfileSnapshot { pub active_id:Option<String>, pub items:Vec<Profile> }
+pub struct ProfileSnapshot { pub active_id:Option<String>, pub items:Vec<Profile>, pub starter_seeded:bool }
 /// Portable data only. The file never includes internal IDs, credentials,
 /// platform account identities, transcripts, model weights or third-party notes.
 #[derive(Clone,Debug,Deserialize,Serialize)]
@@ -222,9 +222,13 @@ impl ProfileStore {
     /// Keep a single starter across upgrades without overwriting user-authored
     /// characters, their selection, or the legacy default's private memory.
     pub fn seed_souly(&mut self, mascot: &[u8])->Result<(),String>{
-        if self.snapshot.items.len()>=MAX_PROFILES || self.snapshot.items.iter().any(|p|
-            matches!(p.id.as_str(),"desktop-default"|"desktop-starter-souly")
-            || p.name.eq_ignore_ascii_case("Souly")) {return Ok(());}
+        // Once seeded, deleting Souly is intentional and must survive a restart.
+        if self.snapshot.starter_seeded || self.snapshot.items.len()>=MAX_PROFILES{return Ok(());}
+        if self.snapshot.items.iter().any(|p|matches!(p.id.as_str(),"desktop-default"|"desktop-starter-souly")
+            || p.name.eq_ignore_ascii_case("Souly")) {
+            let mut next=self.snapshot();next.starter_seeded=true;self.persist(next)?;
+            return Ok(());
+        }
         let id=if self.snapshot.items.is_empty(){"desktop-default"}else{"desktop-starter-souly"}.to_owned();
         let starter=Profile{
             id:id.clone(),name:"Souly".into(),family_name:None,display_name:None,
@@ -241,6 +245,7 @@ Core pillars:
         let mut next=self.snapshot();
         if next.active_id.is_none(){next.active_id=Some(id);}
         next.items.insert(0,starter);
+        next.starter_seeded=true;
         self.persist(next)?;
         Ok(())
     }
@@ -300,6 +305,19 @@ Core pillars:
         next.active_id=Some(id.to_owned());
         self.persist(next)
     }
+    /// Delete only the selected profile, never shared model/voice files or
+    /// conversation records. A remaining character always stays available.
+    pub fn delete(&mut self,id:&str)->Result<ProfileSnapshot,String>{
+        let mut next=self.snapshot();
+        let index=next.items.iter().position(|p|p.id==id).ok_or("Character not found.")?;
+        if next.items.len()==1{return Err("Create another character before deleting the last one.".into());}
+        next.items.remove(index);
+        if next.active_id.as_deref()==Some(id){
+            next.active_id=next.items.get(index.min(next.items.len()-1)).map(|p|p.id.clone());
+        }
+        next.starter_seeded=true;
+        self.persist(next)
+    }
     pub fn avatar(&mut self,id:&str,input:Option<&[u8]>)->Result<ProfileSnapshot,String>{
         let mut next=self.snapshot();
         let profile=next.items.iter_mut().find(|p|p.id==id).ok_or("Character not found.")?;
@@ -311,6 +329,26 @@ Core pillars:
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn deleting_characters_persists_selection_and_does_not_restore_starter(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("profiles.json");
+        let mut store=ProfileStore::open(&path).unwrap();
+        let mut png=Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(2,2).write_to(&mut png,ImageFormat::Png).unwrap();
+        store.seed_souly(png.get_ref()).unwrap();
+        let starter=store.active().unwrap().id.clone();
+        let a=store.save(ProfileDraft{name:"Nova".into(),soul:"Curious".into(),..Default::default()}).unwrap().items[1].id.clone();
+        let b=store.save(ProfileDraft{name:"Orion".into(),soul:"Friendly".into(),..Default::default()}).unwrap().items[2].id.clone();
+        assert_eq!(store.delete(&b).unwrap().active_id.as_deref(),Some(starter.as_str()));
+        assert!(store.delete("missing").is_err());
+        assert_eq!(store.delete(&starter).unwrap().active_id.as_deref(),Some(a.as_str()));
+        assert!(store.delete(&a).is_err());
+        let mut reopened=ProfileStore::open(path).unwrap();
+        reopened.seed_souly(b"must not recreate starter").unwrap();
+        assert_eq!(reopened.snapshot().items.len(),1);
+        assert_eq!(reopened.active().unwrap().id,a);
+    }
     #[test]
     fn portable_profile_copies_identity_without_overwriting_or_activating(){
         let folder=tempfile::tempdir().unwrap();

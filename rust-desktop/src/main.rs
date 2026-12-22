@@ -1343,6 +1343,21 @@ fn activate_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)-
     Ok(snapshot)
 }
 #[tauri::command]
+fn delete_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<ProfileSnapshot,String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let mut epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let current=desktop.library.active().map(|p|p.id);
+    let snapshot=desktop.library.delete(&id)?;
+    if current.as_deref()==Some(id.as_str()){
+        stop_capture(window.app_handle());
+        *epoch=epoch.wrapping_add(1);
+        #[cfg(feature="discord")]
+        desktop.discord.stop();
+    }
+    Ok(snapshot)
+}
+#[tauri::command]
 fn pick_avatar(window:WebviewWindow,desktop:State<'_,Desktop>,id:String,bytes:Vec<u8>)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity = desktop.protect_activity()?;
@@ -1686,7 +1701,7 @@ fn main() {
             capture_end,
             talk_interrupt, talk_output_finished,
             talk, asr_prepare, caption_preview, caption_cancel_preview,
-            mic_test_begin,mic_test_end,voice_studio_capture_begin,voice_studio_capture_end,voice_studio_snapshot,voice_studio_create,voice_studio_preview,voice_studio_remove,characters, save_character, activate_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
+            mic_test_begin,mic_test_end,voice_studio_capture_begin,voice_studio_capture_end,voice_studio_snapshot,voice_studio_create,voice_studio_preview,voice_studio_remove,characters, save_character, activate_character, delete_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
             person_memory_snapshot, person_alias_save, person_alias_forget, person_fact_forget,

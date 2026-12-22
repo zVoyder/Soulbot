@@ -151,6 +151,9 @@ impl Library {
     pub fn activate(&self, id: &str) -> Result<ProfileSnapshot, String> {
         locked(&self.profiles).activate(id)
     }
+    pub fn delete(&self,id:&str)->Result<ProfileSnapshot,String>{
+        locked(&self.profiles).delete(id)
+    }
     pub fn avatar(&self, id: &str, data: Option<&[u8]>) -> Result<ProfileSnapshot, String> {
         locked(&self.profiles).avatar(id, data)
     }
