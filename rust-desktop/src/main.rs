@@ -277,9 +277,14 @@ impl DesktopVoiceRuntime {
 }
 
 fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:&AtomicBool, activity:Arc<ActivityLease>, engine_resources: Option<PathBuf>) -> Result<ActiveRuntime, String> {
-    let whisper_model = match development_file("SOULBOT_WHISPER_MODEL")? {
-        Some(path) => path,
-        None => library.installed_default(ModelKind::Stt,cancel)?.ok_or("Download a transcription model in Models before starting Talk.")?.primary_model,
+    let whisper_model = match character.as_ref().and_then(|p| p.stt_id.as_deref()) {
+        Some(id) => library.resolve(id, ModelKind::Stt, cancel)?.primary_model,
+        None => match development_file("SOULBOT_WHISPER_MODEL")? {
+            Some(path) => path,
+            None => library.transcription_default(cancel)?.ok_or(
+                "Download Whisper Turbo or Base in Packages, or select an installed transcription model in Characters."
+            )?.primary_model,
+        },
     };
     let preferred = character.as_ref().and_then(|p| p.model_id.as_deref());
     let mut packs = library.installed_llms().collect::<Vec<_>>();

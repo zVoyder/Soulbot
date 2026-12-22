@@ -77,8 +77,11 @@ test('character edits, local avatar bytes, activation stops Talk and leaves the 
   shell.el.get('character-name').value='Mira';
   shell.el.get('character-family').value='Dawn';
   shell.el.get('character-soul').value='Be concise.';
+  shell.el.get('character-stt').value='whisper-large-v3-quality';
   shell.el.get('character-form').dispatchEvent(new Event('submit',{cancelable:true}));
   await tick();
+  assert.equal(shell.calls.find(([kind])=>kind==='save')[1].sttId,'whisper-large-v3-quality');
+  assert.equal(shell.el.get('character-stt').value,'whisper-large-v3-quality');
   assert.equal(shell.el.get('character-name').value,'Mira');
   assert.equal(shell.el.get('talk-character').textContent,'Aurel');
   const input=shell.el.get('avatar-file');

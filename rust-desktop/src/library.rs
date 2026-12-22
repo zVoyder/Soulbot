@@ -69,10 +69,10 @@ impl Library {
         locked(&self.profiles).active().cloned()
     }
     pub fn save(&self, draft: ProfileDraft) -> Result<ProfileSnapshot, String> {
-        for (requested, kind) in [(&draft.model_id, ModelKind::Llm), (&draft.voice_id, ModelKind::Tts)] {
+        for (requested, kind) in [(&draft.model_id, ModelKind::Llm), (&draft.stt_id, ModelKind::Stt), (&draft.voice_id, ModelKind::Tts)] {
             if let Some(id) = requested.as_ref().filter(|v| !v.is_empty()) {
                 if !self.catalogue.package(id).is_some_and(|p| p.kind == kind) {
-                    return Err("Choose a model and a voice from the appropriate catalogue.".into());
+                    return Err("Choose models and a voice from the appropriate catalogue section.".into());
                 }
             }
         }
@@ -201,5 +201,20 @@ impl Library {
             &&matches!(self.catalogue.status(&self.models_dir,&p.id),Ok(InstallStatus::Installed))){
             self.resolve(&pkg.id,kind,cancel).map(Some)
         }else{Ok(None)}
+    }
+
+    pub fn transcription_default(&self, cancel:&AtomicBool) -> Result<Option<InstalledModel>, String> {
+        // Quality is deliberately not an automatic fallback: it can be much slower
+        // on CPU, and must be chosen in Characters after its explicit download.
+        for id in ["whisper-large-v3-turbo-q5", "whisper-base-multilingual"] {
+            if matches!(self.catalogue.status(&self.models_dir, id), Ok(InstallStatus::Installed)) {
+                match self.resolve(id, ModelKind::Stt, cancel) {
+                    Ok(installed) => return Ok(Some(installed)),
+                    Err(error) if cancel.load(Ordering::Acquire) => return Err(error),
+                    Err(_) => continue,
+                }
+            }
+        }
+        Ok(None)
     }
 }

@@ -18,6 +18,7 @@ pub struct ProfileDraft {
     pub display_name:Option<String>,
     pub soul:String,
     pub model_id:Option<String>,
+    pub stt_id:Option<String>,
     pub voice_id:Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -29,6 +30,8 @@ pub struct Profile {
     pub display_name:Option<String>,
     pub soul:String,
     pub model_id:Option<String>,
+    #[serde(default)]
+    pub stt_id:Option<String>,
     pub voice_id:Option<String>,
     pub avatar_data_url:Option<String>,
 }
@@ -119,7 +122,7 @@ impl ProfileStore {
         let starter=Profile{
             id:id.clone(),name:"Souly".into(),family_name:None,display_name:None,
             soul:"You are Souly, a friendly, neutral and practical voice assistant. Reply naturally in the speaker's language. Be concise, honest about uncertainty, and helpful without making up facts.".into(),
-            model_id:None,voice_id:None,avatar_data_url:Some(avatar_data_url(mascot)?),
+            model_id:None,stt_id:None,voice_id:None,avatar_data_url:Some(avatar_data_url(mascot)?),
         };
         self.persist(ProfileSnapshot{active_id:Some(id),items:vec![starter]})?;
         Ok(())
@@ -137,7 +140,8 @@ impl ProfileStore {
         let profile=Profile{
             id:if let Some(i)=old_index{next.items[i].id.clone()}else{stable_id()?},
             name,family_name:optional(draft.family_name,100)?,display_name:optional(draft.display_name,100)?,
-            soul:field(&draft.soul,8_000,true)?,model_id:optional(draft.model_id,120)?,voice_id:optional(draft.voice_id,120)?,
+            soul:field(&draft.soul,8_000,true)?,model_id:optional(draft.model_id,120)?,
+            stt_id:optional(draft.stt_id,120)?,voice_id:optional(draft.voice_id,120)?,
             avatar_data_url:old_index.and_then(|i|next.items[i].avatar_data_url.clone()),
         };
         if let Some(i)=old_index {next.items[i]=profile;} else {
@@ -171,7 +175,7 @@ mod tests{
         let mut s=ProfileStore::open(&p).unwrap();
         let a=s.save(ProfileDraft{name:"Mario".into(),soul:"Warm but honest".into(),..Default::default()}).unwrap();
         let id=a.active_id.unwrap();
-        s.save(ProfileDraft{id:Some(id.clone()),name:"Mario".into(),family_name:Some("Rossi".into()),display_name:Some("Mario Rossi".into()),soul:"Warm but honest".into(),model_id:Some("model-a".into()),voice_id:Some("voice-it".into())}).unwrap();
+        s.save(ProfileDraft{id:Some(id.clone()),name:"Mario".into(),family_name:Some("Rossi".into()),display_name:Some("Mario Rossi".into()),soul:"Warm but honest".into(),model_id:Some("model-a".into()),stt_id:Some("transcribe-it".into()),voice_id:Some("voice-it".into())}).unwrap();
         let added=s.save(ProfileDraft{name:"Sera".into(),..Default::default()}).unwrap();
         assert_eq!(added.active_id.as_deref(),Some(id.as_str()));
         s.activate(&added.items[1].id).unwrap();

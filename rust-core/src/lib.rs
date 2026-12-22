@@ -1,4 +1,6 @@
 pub mod engines;
+#[cfg(all(feature = "native-http", feature = "profiles"))]
+pub mod qwen_provider;
 pub mod routing;
 mod talk;
 mod wave;

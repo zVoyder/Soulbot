@@ -7,10 +7,10 @@
   const controls=Object.fromEntries([
     'talk-character','talk-avatar','character-form','character-fields','character-editor-title','character-feedback','new-character',
     'character-list','characters-empty','character-name','character-family','character-display','character-soul',
-    'character-model','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
+    'character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
     'save-character','activate-character','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
   ].map(id=>[id,byId(id)]));
-  const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-voice'];
+  const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice'];
   const downloadStates={available:'Available',downloading:'Downloading',installed:'Installed',error:'Download error'};
   const kindLabels={llm:'Language model',stt:'Speech recognition',tts:'Voice'};
   const isFn=name=>typeof api?.[name]==='function';
@@ -102,6 +102,7 @@
     if(!force&&signature===modelSignature)return;
     modelSignature=signature;
     selectModels(controls['character-model'],'llm',controls['character-model'].value);
+    selectModels(controls['character-stt'],'stt',controls['character-stt'].value);
     selectModels(controls['character-voice'],'tts',controls['character-voice'].value);
   }
   function fillEditor(item) {
@@ -113,6 +114,7 @@
     controls['character-display'].value=item?.displayName||'';
     controls['character-soul'].value=item?.soul||'';
     selectModels(controls['character-model'],'llm',item?.modelId||'');
+    selectModels(controls['character-stt'],'stt',item?.sttId||'');
     selectModels(controls['character-voice'],'tts',item?.voiceId||'');
     paintCharacters();editorButtons();
     controls['character-form'].dataset.personaId=draftId||'';
@@ -280,10 +282,10 @@
   });
   controls['character-form'].addEventListener('submit',event=>{
     event.preventDefault();
-    const [name,familyName,displayName,soul,modelId,voiceId]=fieldIds.map(id=>controls[id].value.trim());
+    const [name,familyName,displayName,soul,modelId,sttId,voiceId]=fieldIds.map(id=>controls[id].value.trim());
     if(!name||!soul){feedback('character','Enter a name and a Soul before saving.',true);return;}
     void characterAction('saveCharacter',{...(draftId?{id:draftId}:{}),name,familyName,displayName,soul,
-      modelId:modelId||null,voiceId:voiceId||null},'Character saved.');
+      modelId:modelId||null,sttId:sttId||null,voiceId:voiceId||null},'Character saved.');
   });
   controls['activate-character'].addEventListener('click',()=>{
     if(!draftId||dirty)return;
