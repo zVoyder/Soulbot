@@ -28,7 +28,7 @@ namespace {
 constexpr uint32_t maxRequest = 3'000'000;  // 30 seconds mono PCM16/24k in hexadecimal plus object metadata.
 constexpr int maxRefSamples = 720'000;
 constexpr size_t maxSpeechSamples = 24'000 * 30; // maximum per request, target is short Talk sentences.
-constexpr uint8_t READY=1, PCM=2, DONE=3, ERROR=4;
+constexpr uint8_t READY=1, PCM=2, DONE=3, ERROR_TAG=4;
 
 void put32(uint8_t *p,uint32_t n) { for(int i=0;i<4;i++) p[i]=uint8_t(n>>(8*i)); }
 void put64(uint8_t *p,uint64_t n) { for(int i=0;i<8;i++) p[i]=uint8_t(n>>(8*i)); }
@@ -41,7 +41,7 @@ bool writeFrame(uint8_t tag,uint64_t id,const void *payload=nullptr,uint32_t len
         && (!len || std::fwrite(payload,1,len,stdout)==len) && std::fflush(stdout)==0;
 }
 bool errorFrame(uint64_t id,const char *code) {
-    return writeFrame(ERROR,id,code,static_cast<uint32_t>(std::strlen(code)));
+    return writeFrame(ERROR_TAG,id,code,static_cast<uint32_t>(std::strlen(code)));
 }
 void noLog(enum qt_log_level,const char *,void *) {}
 
