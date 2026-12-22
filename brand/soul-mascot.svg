@@ -3,6 +3,5 @@
 <desc id="description">A soft, ethereal upward flame with large calm eyes, no mouth, and no background.</desc>
 <defs><linearGradient id="spirit" x1="0.22" y1="0" x2="0.65" y2="1"><stop stop-color="#f1fff8" stop-opacity=".46"/><stop offset=".45" stop-color="#d0fae6"/><stop offset=".76" stop-color="#9ae4cb"/><stop offset="1" stop-color="#65b7a5"/></linearGradient><linearGradient id="edge" x1="0" y1="0" x2=".6" y2="1"><stop stop-color="#b6e4d3" stop-opacity=".32"/><stop offset=".42" stop-color="#7cbaa6"/><stop offset="1" stop-color="#347869"/></linearGradient></defs>
 <path d="M118 23c30 17 51 46 48 78 14-7 22-20 21-40 26 23 39 48 37 78-3 50-42 85-97 85-53 0-91-34-94-80-2-29 12-51 37-73 21-18 40-31 48-48Z" fill="url(#spirit)" stroke="url(#edge)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-<g fill="#23443e"><ellipse cx="97" cy="145" rx="14" ry="19"/><ellipse cx="153" cy="145" rx="14" ry="19"/></g>
-<g fill="#effff7" opacity=".8"><ellipse cx="93" cy="139" rx="3.3" ry="4.6"/><ellipse cx="149" cy="139" rx="3.3" ry="4.6"/></g>
+<g fill="#101615"><ellipse cx="93" cy="145" rx="16" ry="21"/><ellipse cx="158" cy="145" rx="16" ry="21"/></g>
 </svg>
