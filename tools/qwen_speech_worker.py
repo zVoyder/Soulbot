@@ -201,7 +201,7 @@ def dispatch(body, provider):
             text = scalar_text(body["text"], 800)
             language = body["language"]
             speaker = body["speaker"]
-            if not isinstance(language, str) or language not in TTS_LANGUAGES or not isinstance(speaker, str) or speaker not in TTS_VOICES:
+            if not isinstance(language, str) or language not in (TTS_LANGUAGES | {"Auto"}) or not isinstance(speaker, str) or speaker not in TTS_VOICES:
                 raise InvalidRequest
             instruct = body["instruct"]
             if instruct is not None:

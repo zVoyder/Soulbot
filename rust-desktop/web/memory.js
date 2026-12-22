@@ -9,7 +9,7 @@
   const cancel=byId('memory-cancel'), clear=byId('memory-clear');
   if (![panel,consent,list,message,character,form,label,summary,save,cancel,clear].every(Boolean)) return;
 
-  let current=null, working=false, seq=0, editing=null;
+  let current=null, working=false, seq=0, editing=null, personCount=0;
   const validLabel=/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
   function notice(text, error=false){message.textContent=text;message.dataset.error=String(error);}
   function errorText(error){
@@ -45,7 +45,7 @@
     consent.disabled=!available||working;
     for(const field of [label,summary,save,cancel])field.disabled=!enabled||working;
     cancel.hidden=!editing;
-    clear.disabled=!available||working||!notes.length||typeof api.memoryClear!=='function';
+    clear.disabled=!available||working||(!notes.length&&!personCount)||typeof api.memoryClear!=='function';
     list.replaceChildren();
     for(const note of notes){
       if(typeof note?.label!=='string'||typeof note?.summary!=='string')continue;
@@ -85,6 +85,7 @@
       const result=await run(id);
       if(version!==seq||current?.personaId!==id||result?.personaId!==id)return;
       cleanDraft();apply(result);notice(success);
+      window.dispatchEvent(new Event('soulbot:memory-changed'));
     }catch(error){if(version===seq)notice(errorText(error),true);}
     finally{working=false;render();}
   }
@@ -107,11 +108,11 @@
   cancel.addEventListener('click',()=>{cleanDraft();render();notice('');});
   clear.addEventListener('click',()=>{
     if(!current||clear.disabled)return;
-    if(window.confirm?.('Delete all local memory notes for this character? History and other characters will not change.')!==true)return;
+    if(window.confirm?.('Delete all Memory for this character, including manual notes, aliases and learned facts? History and other characters will not change.')!==true)return;
     void action(id=>api.memoryClear({personaId:id}),'Memory cleared for this character.');
   });
   window.addEventListener('soulbot:character-editor-changed',()=>{
-    ++seq;current=null;cleanDraft();notice('');render();void refresh();
+    ++seq;current=null;personCount=0;cleanDraft();notice('');render();void refresh();
   });
   window.addEventListener('soulbot:character-core-view',()=>{
     render();
@@ -119,7 +120,10 @@
   });
   document.querySelector('[data-screen="characters"]')?.addEventListener('click',()=>{void refresh();});
   window.addEventListener('soulbot:characters-updated',()=>{
-    ++seq;current=null;cleanDraft();notice('');render();void refresh();
+    ++seq;current=null;personCount=0;cleanDraft();notice('');render();void refresh();
+  });
+  window.addEventListener('soulbot:person-memory-count',event=>{
+    if(event.detail?.personaId===selectedId()){personCount=Number.isFinite(event.detail.count)?event.detail.count:0;render();}
   });
   render();
   void refresh();

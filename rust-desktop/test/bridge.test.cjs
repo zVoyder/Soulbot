@@ -8,17 +8,22 @@ const sources=['tauri-bridge.js','renderer.js'].map(file=>fs.readFileSync(path.j
 
 class Element extends EventTarget {
   value='default'; id=''; textContent=''; dataset={}; children=[]; parentElement={scrollHeight:1};
+  attrs={};style={setProperty(){}};
+  setAttribute(key,value){this.attrs[key]=String(value);}
   replaceChildren(...n){this.children=n}
   get childElementCount(){return this.children.length}
   append(...n){this.children.push(...n)}
 }
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
-function preview(invoke) {
+function preview(invoke, sidebarStored=null) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
-  let processor, elapsed=0;
+  let processor, elapsed=0, animationFrame=0, width=1000;
+  const stored=new Map();if(sidebarStored)stored.set("soulbot:sidebar",sidebarStored);
+  const animationCallbacks=new Map();
   class Audio extends EventTarget {
     async play(){calls.playing=this}
     async setSinkId(id){calls.output=id}
+    captureStream(){return {getAudioTracks:()=>[{}]}}
     pause(){this.paused=true}
     removeAttribute(){}
     load(){}
@@ -30,28 +35,33 @@ function preview(invoke) {
     createMediaStreamSource(){return {connect(){},disconnect(){}}}
     createScriptProcessor(){return processor={connect(){},disconnect(){}}}
     createGain(){return {gain:{},connect(){},disconnect(){}}}
+    createAnalyser(){return {fftSize:1024,connect(){},disconnect(){},getFloatTimeDomainData(data){data.fill(.12)}}}
   }
-  const track=Object.assign(new EventTarget(),{stop(){calls.tracksStopped=true;}});
+  const track=Object.assign(new EventTarget(),{enabled:true,stop(){calls.tracksStopped=true;}});
+  calls.track=track;
   const stream={getTracks:()=>[track],getAudioTracks:()=>[track]};
   const window=Object.assign(new EventTarget(),{
     AudioContext:Context,
+    matchMedia:query=>({matches:width<=Number(query.match(/(\d+)px/)[1])}),
     __TAURI__:{
       core:{invoke:(name,body)=>{commands.push([name,body]);return invoke(name,body);}},
       event:{listen:async(name,cb)=>{events.set(name,cb);return ()=>events.delete(name);}},
     },
   });
   const sandbox=vm.createContext({
-    window,navigator:{mediaDevices:{
+    window,Event,navigator:{mediaDevices:{
       enumerateDevices:async()=>[{kind:'audiooutput',deviceId:'speaker-test',label:'Speaker'}],
       getUserMedia:async()=>{calls.mic++;return stream;},
     }},
     ArrayBuffer,Uint8Array,DataView,Audio,HTMLMediaElement:Audio,URL,Blob,crypto:{randomUUID},performance:{now:()=>elapsed},
+    requestAnimationFrame:callback=>{const id=++animationFrame;animationCallbacks.set(id,callback);return id;},
+    cancelAnimationFrame:id=>animationCallbacks.delete(id),
     document:{getElementById(id){const e=new Element();e.id=id;elements.set(id,e);return e;},createElement(){return new Element();}},
     Option:class{constructor(label,value){this.label=label;this.value=value;}},
-    localStorage:{getItem:k=>k.endsWith(':output')?'speaker-test':null,setItem(){}},
+    localStorage:{getItem:k=>k.endsWith(':output')?'speaker-test':stored.get(k)||null,setItem(k,v){stored.set(k,v)}},
   });
   sources.forEach(src=>vm.runInContext(src,sandbox));
-  return {commands,elements,events,sandbox,calls,frames(arr,count){
+  return {commands,elements,events,sandbox,calls,stored,resize(next){width=next;window.dispatchEvent(new Event('resize'));},animate(){const pending=[...animationCallbacks.values()];animationCallbacks.clear();pending.forEach(cb=>cb());},frames(arr,count){
     for(let n=0;n<count;n++) { elapsed += arr.length / 48; processor.onaudioprocess({inputBuffer:{getChannelData:()=>arr}}); }
   },start:()=>vm.runInContext('start()',sandbox)};
 }
@@ -253,4 +263,152 @@ test('a just-ended hesitation resumes the same utterance while recognition is st
   assert.notEqual(first.requestId,second.requestId);
   assert.ok(second.wav.length>first.wav.length*1.35);
   assert.ok(shell.commands.some(([name,body])=>name==='talk_interrupt'&&body.requestId===first.requestId));
+});
+
+
+test('voice presence follows microphone RMS, mute, actual playback and idle state',async()=>{
+  const shell=preview(async name=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return {transcript:'Test',reply:'Hello',wav:[82,73,70,70]};
+  });
+  const el=shell.elements;
+  assert.equal(el.get('talk-stage').dataset.stage,'idle');
+  assert.equal(el.get('voice-orb').dataset.level,'0.000');
+  await shell.start();await ticks();
+  shell.frames(new Float32Array(512).fill(.10),3);
+  assert.ok(Number(el.get('voice-orb').dataset.level)>.25);
+  el.get('mute-mic').dispatchEvent(new Event('click'));
+  assert.equal(shell.calls.track.enabled,false);
+  assert.equal(el.get('talk-stage').dataset.stage,'muted');
+  assert.equal(el.get('voice-orb').dataset.level,'0.000');
+  shell.frames(new Float32Array(512).fill(.10),80);
+  shell.frames(new Float32Array(512),90);await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,0);
+  el.get('mute-mic').dispatchEvent(new Event('click'));
+  assert.equal(shell.calls.track.enabled,true);
+  shell.frames(new Float32Array(512).fill(.08),40);
+  shell.frames(new Float32Array(512),76);await ticks();
+  assert.ok(shell.calls.playing);
+  assert.equal(el.get('voice-orb').dataset.level,'0.000');
+  shell.animate();assert.equal(el.get('voice-orb').dataset.level,'0.000'); // no actual playing event, no meter
+  shell.calls.playing.dispatchEvent(new Event('playing'));
+  shell.animate();
+  assert.ok(Number(el.get('voice-orb').dataset.level)>.2);
+  shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
+  assert.equal(el.get('voice-orb').dataset.level,'0.000');
+  shell.events.get('soulbot:stop-listening')({payload:null});await ticks();
+  assert.equal(el.get('talk-stage').dataset.stage,'idle');
+  assert.equal(el.get('voice-orb').dataset.level,'0.000');
+});
+test('captions toggle without opening the microphone',async()=>{
+  const shell=preview(async()=>undefined);
+  const el=shell.elements;
+  el.get('toggle-captions').dispatchEvent(new Event('click'));
+  assert.equal(el.get('talk-captions-panel').hidden,false);
+  assert.equal(el.get('toggle-captions').attrs['aria-pressed'],'true');
+  el.get('toggle-captions').dispatchEvent(new Event('click'));
+  assert.equal(el.get('talk-captions-panel').hidden,true);
+  assert.equal(shell.calls.mic,0);
+});
+test('PCM fallback meters actual 16-bit sample amplitudes without modifying playback routing',()=>{
+  const shell=preview(async()=>undefined);
+  const rms=vm.runInContext('pcmEnvelope(wavFromChunks([new Float32Array(2048).fill(.25)],16000))(0)',shell.sandbox);
+  assert.ok(Math.abs(rms-.25)<.001);
+  assert.equal(vm.runInContext('pcmEnvelope(new Uint8Array([1,2,3]))',shell.sandbox),null);
+});
+
+test('manual sidebar collapse persists and narrow windows only temporarily force a compact rail',()=>{
+  const shell=preview(async()=>undefined),el=shell.elements;
+  const toggle=el.get('sidebar-toggle'),root=el.get('workspace-shell');
+  assert.equal(root.dataset.navMode,'expanded');
+  toggle.dispatchEvent(new Event('click'));
+  assert.equal(root.dataset.navMode,'collapsed');
+  assert.equal(toggle.attrs['aria-expanded'],'false');
+  assert.equal(toggle.attrs['aria-label'],'Expand sidebar');
+  assert.equal(shell.stored.get('soulbot:sidebar'),'collapsed');
+  const reopened=preview(async()=>undefined,'collapsed');
+  assert.equal(reopened.elements.get('workspace-shell').dataset.navMode,'collapsed');
+  toggle.dispatchEvent(new Event('click'));
+  assert.equal(shell.stored.get('soulbot:sidebar'),'expanded');
+  shell.resize(390);
+  assert.equal(root.dataset.navMode,'collapsed');
+  assert.equal(toggle.disabled,true);
+  assert.equal(shell.stored.get('soulbot:sidebar'),'expanded');
+  shell.resize(650);
+  assert.equal(root.dataset.navMode,'expanded');
+  assert.equal(toggle.disabled,false);
+});
+
+test('interim captions use real bounded audio only while visible; throttle, final cancellation and stale results',async()=>{
+  let pending=[],cancelDone;
+  const shell=preview(async (name,body)=>{
+    if(name==='capture_begin')return 17;
+    if(name==='caption_preview')return new Promise(resolve=>pending.push({body,resolve}));
+    if(name==='caption_cancel_preview')return new Promise(resolve=>{cancelDone=resolve;});
+    if(name==='talk')return {transcript:'Final spoken sentence.',reply:'Reply',wav:[]};
+  });
+  await shell.start();await ticks();
+  const speech=new Float32Array(512).fill(.08),silence=new Float32Array(512);
+  shell.frames(speech,350);await ticks();
+  assert.equal(pending.length,0); // captions hidden
+  shell.elements.get('toggle-captions').dispatchEvent(new Event('click'));
+  shell.frames(speech,20);await ticks();
+  assert.equal(pending.length,1);
+  assert.equal(pending[0].body.captureId,17);
+  assert.ok(pending[0].body.wav.length>2*16000*2&&pending[0].body.wav.length<=44+8*16000*2);
+  shell.frames(speech,310);await ticks();
+  assert.equal(pending.length,1); // no overlap, even after throttle interval
+  pending[0].resolve({requestId:pending[0].body.requestId,transcript:'Real preliminary phrase'});await ticks();
+  assert.match(shell.elements.get('live-caption-speaker').textContent,/Interim/);
+  assert.equal(shell.elements.get('live-caption-text').textContent,'Real preliminary phrase');
+  assert.equal(shell.elements.get('transcript-list').children.length,0); // never final archive/caption
+  shell.frames(speech,2);await ticks();
+  assert.equal(pending.length,2);
+  shell.frames(speech,160);await ticks();
+  assert.equal(pending.length,2);
+  shell.frames(silence,100);await ticks();
+  assert.ok(shell.commands.some(([cmd])=>cmd==='caption_cancel_preview'));
+  assert.ok(!shell.commands.some(([cmd])=>cmd==='talk'));
+  pending[1].resolve({requestId:pending[1].body.requestId,transcript:'Late interim'});await ticks();
+  assert.notEqual(shell.elements.get('live-caption-text').textContent,'Late interim');
+  cancelDone();await ticks();await ticks();
+  assert.ok(shell.commands.some(([cmd])=>cmd==='talk'));
+  assert.equal(shell.elements.get('transcript-list').children.length,2);
+  assert.notEqual(shell.elements.get('live-caption-speaker').textContent,'Interim · not saved');
+});
+
+test('muting or hiding captions cancels preview and stale data never becomes a final transcript',async()=>{
+  let pending;
+  const shell=preview(async(name,body)=>{
+    if(name==='capture_begin')return 17;
+    if(name==='caption_preview')return new Promise(resolve=>{pending={body,resolve};});
+  });
+  await shell.start();await ticks();
+  shell.elements.get('toggle-captions').dispatchEvent(new Event('click'));
+  shell.frames(new Float32Array(512).fill(.08),300);await ticks();
+  assert.ok(pending);
+  shell.elements.get('mute-mic').dispatchEvent(new Event('click'));await ticks();
+  assert.ok(shell.commands.some(([cmd])=>cmd==='caption_cancel_preview'));
+  pending.resolve({requestId:pending.body.requestId,transcript:'Do not show this'});await ticks();
+  assert.notEqual(shell.elements.get('live-caption-text').textContent,'Do not show this');
+  assert.equal(shell.elements.get('transcript-list').children.length,0);
+  assert.equal(shell.calls.track.enabled,false);
+});
+
+test('local profile and settings use editable local preference, never native credentials or mic',()=>{
+  const shell=preview(async()=>undefined),el=shell.elements;
+  assert.equal(el.get('local-profile-name').textContent,'Local user');
+  assert.equal(el.get('local-profile-avatar').textContent,'LU');
+  el.get('open-settings').dispatchEvent(new Event('click'));
+  assert.equal(el.get('workspace-settings').open,true);
+  el.get('local-display-name').value='Denis Faraci';
+  el.get('local-profile-form').dispatchEvent(new Event('submit',{cancelable:true}));
+  assert.equal(el.get('local-profile-name').textContent,'Denis Faraci');
+  assert.equal(el.get('local-profile-avatar').textContent,'DF');
+  assert.equal(shell.stored.get('soulbot:owner-display-name'),'Denis Faraci');
+  assert.equal(shell.commands.length,0);
+  el.get('open-audio-settings').dispatchEvent(new Event('click'));
+  assert.equal(el.get('workspace-settings').open,false);
+  assert.equal(el.get('talk-advanced').open,true);
+  assert.equal(shell.calls.mic,0);
 });

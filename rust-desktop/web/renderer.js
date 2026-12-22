@@ -3,7 +3,10 @@
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
   'microphone','output','device-note','talk','stop','clear','status-pill','status-label',
-  'status-message','transcript-empty','transcript-list',
+  'status-message','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
+  'mute-mic','mute-control-label','toggle-captions','talk-captions-panel','talk-advanced','talk-status-summary',
+  'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text',
+  'local-profile','local-profile-avatar','local-profile-name','open-settings','workspace-settings','close-settings','local-profile-form','local-display-name','local-profile-feedback','open-audio-settings',
 ].map(id => [id, $(id)]));
 const api = window.soulbot;
 const media = navigator.mediaDevices;
@@ -21,20 +24,70 @@ function feedbackLatency(turn, session) {
   ui['status-message'].textContent = `Speaking · First audio ${(elapsed / 1000).toFixed(2)} s after speech.`;
 }
 const stages = {
-  idle: 'Idle', warming: 'Starting', listening: 'Listening', recording: 'Recording',
+  idle: 'Idle', warming: 'Starting', listening: 'Listening', recording: 'Recording', muted:'Muted',
   transcribing: 'Transcribing', thinking: 'Thinking', synthesizing: 'Synthesizing',
   speaking: 'Speaking', error: 'Error',
 };
 
 let capture, active, playback, generation = 0, starting = false, outputRevision = 0;
 
+const stageSummary={
+  idle:'Ready when you are.',warming:'Getting ready…',listening:'Listening to you.',recording:'Go ahead, I’m listening.',
+  transcribing:'Understanding your words…',thinking:'Thinking about it…',synthesizing:'Finding my voice…',
+  speaking:'Speaking',muted:'Microphone muted.',
+};
+let captionsVisible=getSelection('captions')==='enabled', voiceLevel=0;
+function setVoiceLevel(level) {
+  const bounded=Math.max(0,Math.min(1,Number.isFinite(level)?level:0));
+  voiceLevel=bounded===0?0:voiceLevel*.35+bounded*.65;
+  ui['voice-orb']?.style?.setProperty('--voice-level',voiceLevel.toFixed(3));
+  if(ui['voice-orb']) ui['voice-orb'].dataset.level=voiceLevel.toFixed(3);
+}
 function show(stage, message) {
+  if(capture?.muted && ['listening','recording'].includes(stage)){stage='muted';message='Microphone muted. Unmute to speak.';}
   ui['status-pill'].dataset.stage = stage;
   ui['status-label'].textContent = stages[stage] || stage;
   ui['status-message'].textContent = message;
+  ui['talk-stage'].dataset.stage=stage;
+  ui['talk-stage'].dataset.muted=String(!!capture?.muted);
+  ui['talk-status-summary'].textContent=stage==='error'?message:stageSummary[stage]||message;
+  if(['idle','error','muted','warming','thinking','transcribing','synthesizing'].includes(stage)) setVoiceLevel(0);
+  if(stage==='error')ui['talk-advanced'].open=true;
   ui.talk.disabled = !api?.talk || !media?.getUserMedia || starting || !!capture;
   ui.stop.disabled = !starting && !capture && !active && !playback;
-  ui.talk.textContent = capture ? 'Mic active' : 'Talk';
+  ui['talk-control-label'].textContent = capture ? 'Active' : 'Talk';
+  ui['mute-mic'].disabled=!capture;
+  ui['mute-mic'].setAttribute('aria-pressed',String(!!capture?.muted));
+  ui['mute-mic'].setAttribute('aria-label',capture?.muted?'Unmute microphone':'Mute microphone');
+  ui['mute-control-label'].textContent=capture?.muted?'Unmute':'Mute';
+}
+function toggleMute() {
+  const session=capture;
+  if(!session)return;
+  session.muted=!session.muted;
+  if(session.muted)void cancelPreview(session);
+  for(const track of session.stream.getAudioTracks())track.enabled=!session.muted;
+  // Do not keep recording frames that preceded a mute; do not interrupt
+  // a reply that is already processing or playing.
+  session.segment=undefined;session.preroll=[];session.prerollTime=0;session.onset=0;
+  if(!active&&!playback)show(session.muted?'muted':'listening',session.muted?'Microphone muted.':'Microphone active. Speak when ready.');
+  else {
+    ui['talk-stage'].dataset.muted=String(session.muted);
+    ui['mute-mic'].setAttribute('aria-pressed',String(session.muted));
+    ui['mute-mic'].setAttribute('aria-label',session.muted?'Unmute microphone':'Mute microphone');
+    ui['mute-control-label'].textContent=session.muted?'Unmute':'Mute';
+    if(!playback)setVoiceLevel(0);
+  }
+}
+function syncCaptions(){
+  ui['talk-captions-panel'].hidden=!captionsVisible;
+  ui['talk-live-caption'].hidden=!captionsVisible;
+  ui['toggle-captions'].setAttribute('aria-pressed',String(captionsVisible));
+}
+function toggleCaptions(){
+  captionsVisible=!captionsVisible;
+  if(!captionsVisible)void cancelPreview(capture);
+  saveSelection('captions',captionsVisible?'enabled':'disabled');syncCaptions();
 }
 
 function getSelection(key) {
@@ -44,6 +97,71 @@ function getSelection(key) {
 function saveSelection(key, value) {
   try { localStorage.setItem('soulbot:' + key, value); } catch { /* selection still works this session */ }
 }
+
+// The rail is always on the left. Keep the chosen width independently of
+// the temporary compact mode used by very narrow windows.
+let sidebarPreference=getSelection('sidebar')==='collapsed'?'collapsed':getSelection('sidebar')==='expanded'?'expanded':null;
+function syncSidebar(){
+  const narrow=window.matchMedia?.('(max-width: 560px)').matches||false;
+  const compactDefault=window.matchMedia?.('(max-width: 760px)').matches||false;
+  const collapsed=narrow||sidebarPreference==='collapsed'||(!sidebarPreference&&compactDefault);
+  ui['workspace-shell'].dataset.navMode=collapsed?'collapsed':'expanded';
+  const toggle=ui['sidebar-toggle'];
+  toggle.disabled=narrow;
+  toggle.setAttribute('aria-expanded',String(!collapsed));
+  const label=narrow?'Sidebar is compact at this window width':collapsed?'Expand sidebar':'Collapse sidebar';
+  toggle.setAttribute('aria-label',label);toggle.title=label;
+  return collapsed;
+}
+ui['sidebar-toggle'].addEventListener('click',()=>{
+  if(ui['sidebar-toggle'].disabled)return;
+  sidebarPreference=syncSidebar()?'expanded':'collapsed';
+  saveSelection('sidebar',sidebarPreference);syncSidebar();
+});
+window.addEventListener('resize',syncSidebar);
+syncSidebar();
+
+// The host's global display name is a workspace preference, not a guessed
+// OS username and not a character-scoped remembered alias.
+const ownerNameKey='soulbot:owner-display-name';
+let ownerName='';
+try{ownerName=(localStorage.getItem(ownerNameKey)||'').trim().slice(0,80);}catch{}
+function renderOwner(){
+  const text=ownerName||'Local user';
+  ui['local-profile-name'].textContent=text;
+  const initials=text.split(/\s+/).filter(Boolean).slice(0,2).map(word=>Array.from(word)[0]).join('').toUpperCase();
+  ui['local-profile-avatar'].textContent=initials||'LU';
+  ui['local-profile'].setAttribute('aria-label','Edit local profile: '+text);
+  ui['local-profile'].title='Edit local profile: '+text;
+}
+function openSettings(){
+  ui['local-display-name'].value=ownerName;
+  ui['local-profile-feedback'].textContent='';
+  const dialog=ui['workspace-settings'];
+  if(dialog.open)return;
+  if(typeof dialog.showModal==='function')dialog.showModal();else dialog.open=true;
+  ui['local-display-name'].focus?.();
+}
+function closeSettings(){
+  const dialog=ui['workspace-settings'];
+  if(typeof dialog.close==='function')dialog.close();else dialog.open=false;
+}
+ui['local-profile'].addEventListener('click',openSettings);
+ui['open-settings'].addEventListener('click',openSettings);
+ui['close-settings'].addEventListener('click',closeSettings);
+ui['local-profile-form'].addEventListener('submit',event=>{
+  event.preventDefault();
+  const value=ui['local-display-name'].value.trim();
+  if(value.length>80||/[\u0000-\u001f\u007f]/u.test(value)){ui['local-profile-feedback'].textContent='Use a display name up to 80 characters.';return;}
+  try{localStorage.setItem(ownerNameKey,value);}catch{ui['local-profile-feedback'].textContent='Could not save the profile on this device.';return;}
+  ownerName=value;renderOwner();ui['local-profile-feedback'].textContent='Profile saved on this device.';
+});
+ui['open-audio-settings'].addEventListener('click',()=>{
+  closeSettings();ui['talk-advanced'].open=true;
+  window.dispatchEvent(new Event('soulbot:open-audio-settings'));
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(()=>ui['talk-advanced'].scrollIntoView?.({block:'nearest'}));
+});
+renderOwner();
 
 function setDeviceChoices(target, devices, kind, fallbackName) {
   const available = devices.filter(d => d.kind === kind && d.deviceId && d.deviceId !== 'default');
@@ -73,7 +191,10 @@ function append(role, value) {
   row.dataset.role = role;
   const speaker = document.createElement('span');
   speaker.className = 'role';
-  speaker.textContent = role === 'user' ? 'You' : 'Soulbot';
+  speaker.textContent = role === 'user' ? 'You' : document.getElementById('talk-character')?.textContent?.trim() || 'Soulbot';
+  ui['live-caption-speaker'].dataset.partial='false';
+  ui['live-caption-speaker'].textContent=speaker.textContent;
+  ui['live-caption-text'].textContent=value.trim().slice(0,8000);
   const text = document.createElement('span');
   text.textContent = value.trim().slice(0, 8000);
   row.append(speaker, text);
@@ -88,8 +209,10 @@ function append(role, value) {
 function stopAudio() {
   outputRevision += 1;
   if (!playback) return;
-  const { audio, uri } = playback;
+  const { audio, uri, meter } = playback;
   playback = undefined;
+  meter?.();
+  setVoiceLevel(0);
   audio.pause();
   audio.removeAttribute('src');
   audio.load();
@@ -108,6 +231,7 @@ function settleNativeTurn(session, method, requestId, parameters={}) {
 }
 
 function stopTurn(endSession = false, session = capture) {
+  void cancelPreview(session);
   const requestId = active?.id ?? playback?.requestId ?? (endSession ? session?.lastRequestId : undefined);
   active = undefined;
   if (endSession) {
@@ -179,6 +303,71 @@ function errorMessage(error) {
   return String(error?.message || error || 'The operation failed.').replace(/^Error invoking remote method '[^']+':\s*/, '').slice(0, 420);
 }
 
+// Playback meter uses WebAudio's analyser on the existing media stream.
+// It does not replace the output route or bypass the selected output device.
+// If the WebView lacks captureStream, derive the envelope from the actual
+// PCM WAV at the current playback position instead.
+function pcmEnvelope(wav) {
+  try {
+    const view=ArrayBuffer.isView(wav)?new DataView(wav.buffer,wav.byteOffset,wav.byteLength):new DataView(wav);
+    if(view.byteLength<44||view.getUint32(0)!==0x52494646)return null;
+    let channels=0, sampleRate=0, bits=0, dataStart=0,dataLength=0;
+    for(let offset=12;offset+8<=view.byteLength;){
+      const tag=view.getUint32(offset),size=view.getUint32(offset+4,true);
+      if(offset+8+size>view.byteLength)return null;
+      if(tag===0x666d7420&&size>=16&&view.getUint16(offset+8,true)===1){
+        channels=view.getUint16(offset+10,true);sampleRate=view.getUint32(offset+12,true);bits=view.getUint16(offset+22,true);
+      }
+      if(tag===0x64617461){dataStart=offset+8;dataLength=size;break;}
+      offset+=8+size+(size%2);
+    }
+    if(!channels||!sampleRate||bits!==16||!dataStart)return null;
+    return time=>{
+      const from=Math.max(0,Math.floor(time*sampleRate)*channels*2);
+      const end=Math.min(dataLength,from+Math.floor(sampleRate*.045)*channels*2);
+      let sum=0,count=0;
+      for(let i=from;i+1<end;i+=2){const sample=view.getInt16(dataStart+i,true)/32768;sum+=sample*sample;count++;}
+      return count?Math.sqrt(sum/count):0;
+    };
+  }catch{return null;}
+}
+function meterPlayback(audio,wav,session,version) {
+  if(typeof requestAnimationFrame!=='function')return ()=>{};
+  let source, analyser, silent, waveform, frame, stopped=false;
+  const envelope=pcmEnvelope(wav);
+  try{
+    const stream=audio.captureStream?.();
+    if(stream&&stream.getAudioTracks().length){
+      source=session.context.createMediaStreamSource(stream);
+      analyser=session.context.createAnalyser();
+      analyser.fftSize=1024;
+      waveform=new Float32Array(analyser.fftSize);
+      silent=session.context.createGain();silent.gain.value=0;
+      source.connect(analyser);analyser.connect(silent);silent.connect(session.context.destination);
+    }
+  }catch{
+    try{source?.disconnect();analyser?.disconnect();silent?.disconnect();}catch{}
+    source=analyser=silent=undefined;
+  }
+  const step=()=>{
+    if(stopped||playback?.version!==version||audio.paused)return;
+    let rms=0;
+    if(analyser){
+      analyser.getFloatTimeDomainData(waveform);
+      let square=0;for(const value of waveform)square+=value*value;
+      rms=Math.sqrt(square/waveform.length);
+    }else if(envelope)rms=envelope(audio.currentTime||0);
+    setVoiceLevel(Math.min(1,rms*4.5));
+    frame=requestAnimationFrame(step);
+  };
+  frame=requestAnimationFrame(step);
+  return ()=>{
+    stopped=true;
+    if(typeof cancelAnimationFrame==='function'&&frame!==undefined)cancelAnimationFrame(frame);
+    try{source?.disconnect();analyser?.disconnect();silent?.disconnect();}catch{}
+  };
+}
+
 async function playWave(wav, session, requestId, turn, onComplete) {
   if (session !== capture || (!ArrayBuffer.isView(wav) && !(wav instanceof ArrayBuffer)) || !wav.byteLength) return false;
   const uri = URL.createObjectURL(new Blob([wav], {type:'audio/wav'}));
@@ -195,7 +384,9 @@ async function playWave(wav, session, requestId, turn, onComplete) {
   // 'playing' is emitted only when the media actually starts, unlike the
   // returned play() promise or the completion of synthesis.
   audio.addEventListener('playing', () => {
-    if (session === capture && playback?.version === version && !turn.firstPlaying) {turn.firstPlaying=true; feedbackLatency(turn, session);}
+    if(session!==capture||playback?.version!==version)return;
+    if(!turn.firstPlaying){turn.firstPlaying=true;feedbackLatency(turn,session);}
+    playback.meter=meterPlayback(audio,wav,session,version);
   }, {once:true});
   audio.addEventListener('ended', () => complete('listening','Listening for your next turn.'), {once:true});
   audio.addEventListener('error', () => complete('error','The reply audio could not play. Your microphone is still active.'), {once:true});
@@ -241,6 +432,7 @@ function pumpStream(turn) {
 }
 async function submit(session, segment) {
   if (session !== capture) return;
+  const previewCancelled=cancelPreview(session);
   if (segment.voiced < minSpeechSeconds) { show('listening','Microphone active. Speak when ready.'); return; }
   // Whisper does not need the full endpoint wait as input. Keep a short
   // tail for consonants, and trim only whole trailing silent frames.
@@ -259,6 +451,7 @@ async function submit(session, segment) {
   show('transcribing','Sending this utterance to the local voice pipeline.');
   try {
     if(session.turnSettlement) await session.turnSettlement;
+    await previewCancelled;
     if (active !== turn || session !== capture) return;
     const reply = await api.talk({ wav, requestId:id });
     if (active !== turn || session !== capture) return;
@@ -284,12 +477,69 @@ async function submit(session, segment) {
   }
 }
 
+// Optional true interim ASR is deliberately bounded and only starts when
+// captions are visible. Preview text is never appended to History or final
+// transcript; the authoritative turn still comes from the normal Talk path.
+function previewState(session){
+  return session.preview||(session.preview={epoch:0,pending:false,lastStarted:-Infinity,cancelPromise:null,cancelSent:false});
+}
+function clearPartialCaption(){
+  if(ui['live-caption-speaker'].dataset.partial!=='true')return;
+  ui['live-caption-speaker'].dataset.partial='false';
+  ui['live-caption-speaker'].textContent='Live captions';
+  ui['live-caption-text'].textContent='Listening… Completed phrases will appear here.';
+}
+function cancelPreview(session){
+  if(!session)return Promise.resolve();
+  const state=previewState(session);
+  state.epoch++;
+  clearPartialCaption();
+  if(state.pending&&!state.cancelSent){
+    state.cancelSent=true;
+    try{state.cancelPromise=Promise.resolve(api?.cancelCaptionPreview?.()).catch(()=>undefined);}
+    catch{state.cancelPromise=Promise.resolve();}
+  }
+  return state.cancelPromise||Promise.resolve();
+}
+function maybePreview(session,segment){
+  if(!captionsVisible||session!==capture||session.muted||typeof api?.captionPreview!=='function'||segment.voiced<2.5)return;
+  const state=previewState(session),now=monotonicNow();
+  if(state.pending||now-state.lastStarted<3000)return;
+  // Keep at most eight seconds of real samples, taking the recent portion
+  // of a longer sentence. No silence-only or synthetic transcript requests.
+  const parts=[];
+  let frames=0,limit=session.context.sampleRate*8;
+  for(let i=segment.parts.length-1;i>=0&&frames<limit;i--){
+    const part=segment.parts[i],remaining=limit-frames;
+    parts.unshift(part.length<=remaining?part:part.subarray(part.length-remaining));
+    frames+=Math.min(part.length,remaining);
+  }
+  const requestId=crypto.randomUUID(),epoch=++state.epoch;
+  state.pending=true;state.lastStarted=now;state.cancelSent=false;state.cancelPromise=null;
+  const work=async()=>{
+    try{
+      if(session!==capture||session.segment!==segment||state.epoch!==epoch||!captionsVisible||session.muted)return;
+      const result=await api.captionPreview({requestId,wav:new Uint8Array(wavFromChunks(parts,session.context.sampleRate))});
+      if(session!==capture||session.segment!==segment||state.epoch!==epoch||!captionsVisible||session.muted||result?.requestId!==requestId)return;
+      const text=typeof result.transcript==='string'?result.transcript.trim().slice(0,8000):'';
+      if(text){
+        ui['live-caption-speaker'].dataset.partial='true';
+        ui['live-caption-speaker'].textContent=segment.length>8?'Interim · new speech':'Interim · not saved';
+        ui['live-caption-text'].textContent=text;
+      }
+    }catch{/* Preview is best-effort; final recognition remains authoritative. */}
+    finally{state.pending=false;state.cancelSent=false;state.cancelPromise=null;}
+  };
+  void Promise.resolve().then(work);
+}
+
 function captureFrame(session, input) {
-  if (session !== capture) return;
+  if (session !== capture || session.muted) return;
   const dt = input.length / session.context.sampleRate;
   let square = 0;
   for (const value of input) square += value * value;
   const rms = Math.sqrt(square / input.length);
+  if(!playback&&!active)setVoiceLevel(Math.min(1,rms*5.5));
   // Hysteresis keeps quieter syllables within an existing turn. Echo
   // cancellation is handled by the input stream; raise only the onset
   // threshold while the bot is audibly speaking.
@@ -340,7 +590,7 @@ function captureFrame(session, input) {
   if (segment.length >= maxSeconds || segment.silence >= endSilenceSeconds(segment)) {
     session.segment = undefined;
     void submit(session, segment);
-  }
+  }else if(voiced)maybePreview(session,segment);
 }
 
 async function start() {
@@ -368,7 +618,7 @@ async function start() {
     const source = context.createMediaStreamSource(stream), processor = context.createScriptProcessor(512,1,1);
     const mute = context.createGain();
     mute.gain.value = 0;
-    session = { context, stream, source, processor, mute, floor:.003, preroll:[], prerollTime:0, onset:0 };
+    session = { context, stream, source, processor, mute, floor:.003, preroll:[], prerollTime:0, onset:0, muted:false };
     capture = session;
     processor.onaudioprocess = event => captureFrame(session,event.inputBuffer.getChannelData(0));
     source.connect(processor);
@@ -396,12 +646,18 @@ async function start() {
 }
 
 ui.talk.addEventListener('click', () => void start());
+ui['mute-mic'].addEventListener('click',toggleMute);
+ui['toggle-captions'].addEventListener('click',toggleCaptions);
+syncCaptions();
 ui.stop.addEventListener('pointerdown', event => { if (event.button === 0) stopAll(); });
 ui.stop.addEventListener('click', () => stopAll());
 function clearTranscript(){
   ui['transcript-list'].replaceChildren();
   ui['transcript-empty'].hidden = false;
   ui.clear.disabled = true;
+  ui['live-caption-speaker'].dataset.partial='false';
+  ui['live-caption-speaker'].textContent='Live captions';
+  ui['live-caption-text'].textContent='Completed phrases will appear here.';
 }
 ui.clear.addEventListener('click',clearTranscript);
 ui.microphone.addEventListener('change', () => {

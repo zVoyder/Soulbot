@@ -142,7 +142,7 @@ impl QwenSpeechWorker {
         })
     }
     pub fn synthesize(&self,text:&str,lang:&str,speaker:&str,style:Option<&str>,cancel:&AtomicBool)->Result<Vec<u8>,Error>{
-        if self.config.kind!=Kind::Tts || !TTS_LANGUAGES.contains(&lang) || !SPEAKERS.contains(&speaker) || !sized_text(text,800)
+        if self.config.kind!=Kind::Tts || (lang!="Auto"&&!TTS_LANGUAGES.contains(&lang)) || !SPEAKERS.contains(&speaker) || !sized_text(text,800)
             || style.is_some_and(|s|self.config.profile!=Profile::Quality || !sized_text(s,160)){return Err(Error::InvalidInput)}
         self.call(json!({"op":"synthesize","text":text,"language":lang,"speaker":speaker,"instruct":style}),cancel,|v|{
             let wav=v.get("wav").and_then(Value::as_str).ok_or(Error::Transport)?;

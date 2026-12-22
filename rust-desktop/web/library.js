@@ -5,7 +5,7 @@
   const nav=[...document.querySelectorAll('#workspace-nav [data-screen]')];
   const pages=Object.fromEntries(nav.map(button=>[button.dataset.screen,byId('screen-'+button.dataset.screen)]));
   const controls=Object.fromEntries([
-    'talk-character','talk-avatar','character-form','character-fields','character-editor-title','character-feedback','new-character',
+    'talk-character','talk-avatar','sidebar-character-list','sidebar-characters-empty','sidebar-character-feedback','character-form','character-fields','character-editor-title','character-feedback','new-character',
     'character-list','characters-empty','character-name','character-family','character-display','character-soul',
     'character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
     'save-character','activate-character','open-soul','open-memory','core-character-name','core-character-status','export-menu','export-character','export-profile','export-with-memory','import-character','import-character-file','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
@@ -27,14 +27,39 @@
     const node=controls[area+'-feedback'];node.textContent=text;node.dataset.error=String(error);
   }
   function pauseTalk() { window.dispatchEvent(new Event('soulbot:pause-talk')); }
+  let transitionEpoch=0;
+  const pageAnimations=new Map();
+  function settlePage(page,hidden) {
+    page.hidden=hidden;page.inert=hidden;
+    if(hidden)page.setAttribute('aria-hidden','true');else page.removeAttribute('aria-hidden');
+    page.classList?.remove('page-leaving');
+  }
   function showPage(which) {
     if(which===activeTab||!Object.hasOwn(pages,which))return;
+    const outgoing=pages[activeTab],incoming=pages[which],epoch=++transitionEpoch;
     if(activeTab==='talk')pauseTalk();
     activeTab=which;
+    for(const animation of pageAnimations.values())animation.cancel?.();
+    pageAnimations.clear();
+    const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches===true;
+    const animate=!reduced&&typeof outgoing?.animate==='function'&&typeof incoming?.animate==='function';
     for(const button of nav) {
-      const current=button.dataset.screen===which;
-      if(current)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');
-      pages[button.dataset.screen].hidden=!current;
+      const isCurrent=button.dataset.screen===which;
+      if(isCurrent)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');
+      const page=pages[button.dataset.screen];
+      settlePage(page,!isCurrent);
+      // A fading-out view is visually present for 150 ms, but is immediately
+      // inert and aria-hidden; microphone stop and category selection do not wait.
+      if(animate&&page===outgoing){page.hidden=false;page.inert=true;page.setAttribute('aria-hidden','true');page.classList?.add('page-leaving');}
+    }
+    if(animate){
+      const fadeOut=outgoing.animate([{opacity:1},{opacity:0}],{duration:150,easing:'ease-out',fill:'forwards'});
+      const fadeIn=incoming.animate([{opacity:0,transform:'translateY(3px)'},{opacity:1,transform:'translateY(0)'}],{duration:170,easing:'ease-out'});
+      pageAnimations.set(outgoing,fadeOut);pageAnimations.set(incoming,fadeIn);
+      void fadeOut.finished.then(()=>{
+        if(epoch===transitionEpoch&&pages[activeTab]!==outgoing)settlePage(outgoing,true);
+      }).catch(()=>undefined);
+      void fadeIn.finished.catch(()=>undefined);
     }
     if(which==='characters'){void loadCharacters();void loadModels();}
     if(which==='models')void loadModels();
@@ -55,6 +80,51 @@
     }
   }
   const find=id=>snapshot.items.find(item=>item.id===id);
+  const sidebarButtons=new Map();
+  function sidebarFeedback(text,error=false){
+    const message=controls['sidebar-character-feedback'];
+    message.textContent=text;message.dataset.error=String(error);
+  }
+  function paintSidebar(){
+    sidebarButtons.clear();
+    const list=controls['sidebar-character-list'],fragment=document.createDocumentFragment();
+    for(const item of snapshot.items){
+      const row=document.createElement('li'),button=document.createElement('button');
+      button.type='button';button.className='sidebar-character';
+      button.setAttribute('aria-pressed',String(item.id===snapshot.activeId));
+      button.setAttribute('aria-label','Talk to '+display(item));button.title=display(item);
+      button.disabled=busy||!isFn('activateCharacter');
+      const picture=document.createElement('span');picture.className='avatar sidebar-avatar';picture.setAttribute('aria-hidden','true');avatar(picture,item);
+      const text=document.createElement('span');text.className='sidebar-character-name';text.textContent=display(item);
+      const marker=document.createElement('span');marker.className='sidebar-active-marker';marker.setAttribute('aria-hidden','true');
+      button.append(picture,text,marker);row.append(button);fragment.append(row);sidebarButtons.set(item.id,button);
+      button.addEventListener('click',()=>void openTalkCharacter(item.id));
+    }
+    list.replaceChildren(fragment);
+    controls['sidebar-characters-empty'].hidden=!!snapshot.items.length;
+    controls['sidebar-characters-empty'].textContent='No saved characters yet.';
+  }
+  function setSidebarBusy(){for(const button of sidebarButtons.values())button.disabled=busy||!isFn('activateCharacter');}
+  async function openTalkCharacter(id){
+    const item=find(id);
+    if(!item||busy||!isFn('activateCharacter'))return;
+    if(dirty&&!window.confirm('Discard unsaved Soul changes before opening this conversation?'))return;
+    sidebarFeedback('');
+    if(snapshot.activeId===id){
+      if(dirty)fillEditor(find(draftId));
+      showPage('talk');
+      sidebarButtons.get(id)?.focus?.();
+      return;
+    }
+    busy=true;editorButtons();sidebarFeedback('Opening '+display(item)+'…');
+    pauseTalk();
+    try{
+      acceptSnapshot(await api.activateCharacter({id}));
+      if(snapshot.activeId!==id)throw new Error('The selected character could not be activated.');
+      fillEditor(find(id));showPage('talk');sidebarFeedback('');sidebarButtons.get(id)?.focus?.();
+    }catch(error){sidebarFeedback(cleanError(error),true);}
+    finally{busy=false;editorButtons();}
+  }
   function paintCharacters() {
     const list=controls['character-list'];
     const fragment=document.createDocumentFragment();
@@ -69,6 +139,7 @@
       button.addEventListener('click',()=>chooseEditor(item.id));
     }
     list.replaceChildren(fragment);
+    paintSidebar();
     controls['characters-empty'].hidden=snapshot.items.length>0;
     controls['characters-empty'].textContent='No saved characters yet.';
     const current=find(snapshot.activeId);
@@ -87,6 +158,7 @@
   }
   function editorButtons() {
     const item=find(draftId), saved=!!item;
+    setSidebarBusy();
     controls['open-soul'].disabled=busy||!draftReady;
     controls['open-memory'].disabled=busy||!saved;
     controls['import-character'].disabled=busy||!draftReady||!isFn('importCharacter');
@@ -161,6 +233,7 @@
     if(!isFn('characters')) {
       feedback('character','Character storage is unavailable in this desktop build.',true);
       controls['characters-empty'].textContent='Character storage unavailable.';
+      sidebarFeedback('Character storage unavailable.',true);
       editorButtons();return;
     }
     if(draftReady)return;
@@ -172,6 +245,7 @@
         feedback('character','');
       } catch(error) {
         controls['characters-empty'].textContent='Could not load the saved characters.';
+        sidebarFeedback('Could not load characters.',true);
         feedback('character',cleanError(error),true);
       } finally { loadingCharacters=undefined; }
     })();
@@ -335,6 +409,7 @@
   }
 
   for(const button of nav)button.addEventListener('click',()=>showPage(button.dataset.screen));
+  window.addEventListener('soulbot:open-audio-settings',()=>showPage('talk'));
   for(const id of fieldIds) controls[id].addEventListener('input',()=>{dirty=true;editorButtons();});
   controls['new-character'].addEventListener('click',()=>{
     if(!draftId&&draftReady) {

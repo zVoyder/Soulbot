@@ -38,6 +38,13 @@
       const result = await app.core.invoke('talk',{captureId,requestId,wav:Array.from(new Uint8Array(wav))});
       return {...result, wav:Array.isArray(result.wav)?Uint8Array.from(result.wav):undefined};
     },
+    async captionPreview({requestId,wav}) {
+      if(!captureId) throw new Error('Talk is not active.');
+      const data=wav instanceof Uint8Array?wav:wav instanceof ArrayBuffer?new Uint8Array(wav):null;
+      if(!data||data.byteLength>44+8*16000*2)throw new Error('Invalid interim caption audio.');
+      return app.core.invoke('caption_preview',{captureId,requestId,wav:Array.from(data)});
+    },
+    async cancelCaptionPreview(){if(captureId)await app.core.invoke('caption_cancel_preview',{captureId});},
     async stop({requestId}) { if(captureId) await app.core.invoke('talk_interrupt',{captureId,requestId}); },
     async outputFinished({requestId}) { if(captureId) await app.core.invoke('talk_output_finished',{captureId,requestId}); },
     onStatus(callback) { return listen('soulbot:status',callback); },
@@ -60,6 +67,10 @@
     importCharacter(input) { return app.core.invoke('import_character',input); },
     memoryConsent({personaId,enabled}) { return app.core.invoke('memory_set_consent',{personaId,enabled}); },
     memorySave({personaId,label,summary}) { return app.core.invoke('memory_save_note',{personaId,label,summary}); },
+    personMemorySnapshot({personaId}) { return app.core.invoke('person_memory_snapshot',{personaId}); },
+    personAliasSave({personaId,kind,value}) { return app.core.invoke('person_alias_save',{personaId,kind,value}); },
+    personAliasForget({personaId,kind,value}) { return app.core.invoke('person_alias_forget',{personaId,kind,value}); },
+    personFactForget({personaId,kind,label}) { return app.core.invoke('person_fact_forget',{personaId,kind,label}); },
     memoryClear({personaId}) { return app.core.invoke('memory_clear',{personaId}); },
     memoryForget({personaId,label}) { return app.core.invoke('memory_forget_note',{personaId,label}); },
     archiveHistory({query}) { return app.core.invoke('archive_history',{query}); },

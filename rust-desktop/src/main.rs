@@ -14,7 +14,7 @@ mod discord_service;
 use archive::{ArchiveTicket, DesktopArchive, DesktopPersona, HistorySnapshot};
 
 use library::{Library, ModelView};
-use desktop_memory::{DesktopMemory, DesktopMemoryIdentity, DesktopMemorySnapshot, DesktopRecall};
+use desktop_memory::{DesktopMemory, DesktopMemoryIdentity, DesktopMemorySnapshot, DesktopRecall, DesktopPersonRecall, PersonMemorySnapshot};
 use serde::Serialize;
 use soulbot_core::{
     ChatMessage, TalkCoordinator, TalkRuntime,
@@ -47,6 +47,7 @@ struct Desktop {
     active_capture: Arc<AtomicU64>,
     next_capture: AtomicU64,
     pending_capture: Mutex<Option<PendingCapture>>,
+    preview:Arc<Mutex<Option<CaptionJob>>>,
     runtime: Mutex<Option<ActiveRuntime>>,
     library: Arc<Library>,
     archive: Arc<DesktopArchive>,
@@ -62,8 +63,10 @@ struct ActiveRuntime {
     soul: Arc<str>,
     archive_ticket: Option<ArchiveTicket>,
     memory_recall: Option<Arc<DesktopRecall>>,
+    person_identity: Option<DesktopMemoryIdentity>,
 }
 struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
+struct CaptionJob {capture_id:u64,request_id:String,cancel:Arc<AtomicBool>}
 
 impl Desktop {
     fn new(library: Library, archive: DesktopArchive, memory: DesktopMemory, engine_resources: Option<PathBuf>) -> Self {
@@ -74,6 +77,7 @@ impl Desktop {
             active_capture: Arc::new(AtomicU64::new(0)),
             next_capture: AtomicU64::new(1),
             pending_capture: Mutex::new(None),
+            preview:Arc::new(Mutex::new(None)),
             runtime: Mutex::new(None),
             library: Arc::new(library),
             archive: Arc::new(archive),
@@ -94,6 +98,12 @@ impl Desktop {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    fn cancel_caption(&self,capture_id:Option<u64>){
+        let mut job=self.preview.lock().unwrap_or_else(|e|e.into_inner());
+        if job.as_ref().is_some_and(|j|capture_id.is_none_or(|id|id==j.capture_id)){
+            if let Some(job)=job.take(){job.cancel.store(true,Ordering::Release);}
+        }
+    }
     fn disarm(&self, lease: Option<u64>) {
         let mut runtime = self.runtime_slot();
         if lease.is_some_and(|id| id == 0 || id != self.active_capture.load(Ordering::SeqCst)) {
@@ -103,6 +113,7 @@ impl Desktop {
             pending.cancel.store(true,Ordering::Release);
         }
         self.active_capture.store(0, Ordering::SeqCst);
+        self.cancel_caption(None);
         self.coordinator.stop();
         // An in-flight worker may retain an Arc until cancellation unwinds. The local
         // engine runtime and warm process are dropped when the last worker releases it.
@@ -224,6 +235,7 @@ fn available_memory() -> u64 { 0 }
 struct DesktopVoiceRuntime {
     _activity: Arc<ActivityLease>,
     transcriber: Transcriber,
+    caption_transcriber:Option<WhisperConfig>,
     voice: VoiceSynthesis,
     llama_path: PathBuf,
     legacy_model: Option<PathBuf>,
@@ -255,7 +267,7 @@ impl TalkRuntime for DesktopVoiceRuntime {
     fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         match &self.voice {
             VoiceSynthesis::Piper(config)=>config.synthesize(text,cancel).map_err(|e|e.to_string()),
-            VoiceSynthesis::Qwen{worker,speaker}=>worker.synthesize(text,"Italian",speaker,None,cancel)
+            VoiceSynthesis::Qwen{worker,speaker}=>worker.synthesize(text,"Auto",speaker,None,cancel)
                 .map_err(|e|e.to_string()),
         }
     }
@@ -269,7 +281,14 @@ impl DesktopVoiceRuntime {
         Ok(LlamaConfig{executable:self.llama_path.clone(),model,model_id:id.into(),context_size:Some(4096),thinking:false})
     }
     fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
-        self.router.warm(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)
+        if let Transcriber::Qwen(worker)=&self.transcriber {
+            worker.warm(cancel).map_err(|e|e.to_string())?;
+        }
+        self.router.warm(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)?;
+        if let VoiceSynthesis::Qwen{worker,..}=&self.voice {
+            worker.warm(cancel).map_err(|e|e.to_string())?;
+        }
+        Ok(())
     }
     fn stream_for_request(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
         let tier=requested_tier(request,Mode::Auto,false);
@@ -348,6 +367,14 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
     })};
     let EnginePaths { whisper: whisper_executable, llama: llama_executable, piper: piper_executable } =
         configured_engines(engine_resources.as_deref())?;
+    // Interim captions use an independent process, never cancel or unload the
+    // selected Qwen ASR worker when the final utterance arrives. A previously
+    // downloaded Whisper Base is the preferred lightweight preview engine.
+    let caption_transcriber=if let Ok(model)=library.resolve("whisper-base-multilingual",ModelKind::Stt,cancel){
+        Some(WhisperConfig{executable:whisper_executable.clone(),model:model.primary_model,language:None})
+    }else if qwen_stt.is_none(){
+        whisper_model.as_ref().map(|model|WhisperConfig{executable:whisper_executable.clone(),model:model.clone(),language:None})
+    }else{None};
     let transcriber=match (qwen_stt,whisper_model){
         (Some(choice),None)=>Transcriber::Qwen(library.qwen_worker(choice,cancel)?),
         (None,Some(model))=>Transcriber::Whisper(WhisperConfig{executable:whisper_executable,model,
@@ -362,7 +389,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
     };
     let engine = DesktopVoiceRuntime {
         _activity: activity,
-        transcriber, voice,
+        transcriber, caption_transcriber, voice,
         llama_path: llama_executable, legacy_model, candidates, library, router: LlamaRouter::default(),
     };
     let soul = match character {
@@ -370,7 +397,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
         None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
     };
-    Ok(ActiveRuntime { engine: Arc::new(engine), warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None })
+    Ok(ActiveRuntime { engine: Arc::new(engine), warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None, person_identity: None })
 }
 
 struct CaptureRuntime<'a> {
@@ -378,6 +405,7 @@ struct CaptureRuntime<'a> {
     capture: &'a AtomicU64,
     id: u64,
     memory: Option<(&'a DesktopMemory, &'a DesktopRecall)>,
+    person: Option<(&'a DesktopMemory, &'a DesktopPersonRecall)>,
 }
 
 impl CaptureRuntime<'_> {
@@ -386,7 +414,16 @@ impl CaptureRuntime<'_> {
         if self.memory.is_some_and(|(memory, recall)| !memory.still_authorized(recall)) {
             return Err("Character Memory changed. Start Talk again to use the current notes.".into());
         }
+        if self.person.is_some_and(|(memory, recall)| !memory.still_person_authorized(recall)) {
+            return Err("Person Memory changed. Start Talk again to use the current facts.".into());
+        }
         Ok(())
+    }
+    fn prompt(&self,messages:&[ChatMessage])->Result<Vec<ChatMessage>,String>{
+        let mut scoped=messages.to_vec();
+        if let Some((_,recall))=self.memory {scoped=recall.augment(&scoped)?;}
+        if let Some((_,recall))=self.person {scoped=recall.augment(&scoped)?;}
+        Ok(scoped)
     }
 }
 
@@ -398,25 +435,16 @@ impl TalkRuntime for CaptureRuntime<'_> {
 
     fn reply(&self, messages: &[ChatMessage], cancel: &AtomicBool) -> Result<String, String> {
         self.check()?;
-        if let Some((_,recall))=self.memory {
-            let request=messages.iter().rev().find(|msg|msg.role=="user")
-                .ok_or("Talk could not find the current user turn.")?;
-            let scoped=recall.augment(messages)?;
-            self.runtime.reply_for_request(&scoped,&request.content,cancel)
-        } else {
-            self.runtime.reply(messages, cancel)
-        }
+        let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Talk could not find the current user turn.")?;
+        let scoped=self.prompt(messages)?;
+        self.runtime.reply_for_request(&scoped,&request.content,cancel)
     }
 
     fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
         self.check()?;
         let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Talk could not find the current user turn.")?;
-        if let Some((_,recall))=self.memory{
-            let scoped=recall.augment(messages)?;
-            self.runtime.stream_for_request(&scoped,&request.content,cancel,emit)
-        }else{
-            self.runtime.stream_for_request(messages,&request.content,cancel,emit)
-        }
+        let scoped=self.prompt(messages)?;
+        self.runtime.stream_for_request(&scoped,&request.content,cancel,emit)
     }
     fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         self.check()?;
@@ -460,9 +488,10 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     let memory=Arc::clone(&desktop.memory);
     let memory_identity=DesktopMemoryIdentity::from_profile(character.as_ref());
     let result=tauri::async_runtime::spawn_blocking(move || {
-        let notes=memory.recall(memory_identity)?;
+        let notes=memory.recall(memory_identity.clone())?;
         let mut runtime=configured_runtime(library, character, &cancel, activity, engine_resources)?;
         runtime.memory_recall=notes.map(Arc::new);
+        runtime.person_identity=Some(memory_identity);
         Ok(runtime)
     })
         .await.map_err(|_|"The local engine check stopped.".to_string()).and_then(|value| value);
@@ -516,6 +545,7 @@ fn talk_interrupt(
     validate_talk_callback(&window,&request_id)?;
     let slot=desktop.runtime_slot();
     if capture_id!=0 && desktop.active_capture.load(Ordering::SeqCst)==capture_id {
+        desktop.cancel_caption(Some(capture_id));
         desktop.coordinator.interrupt(&request_id);
         // After a barge-in, restore the quick model while the person is still
         // speaking; the capture-level flag cancels warm-up on Stop.
@@ -548,6 +578,50 @@ fn valid_request_id(request: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct CaptionPreview {request_id:String,transcript:String}
+#[tauri::command]
+fn caption_cancel_preview(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64)->Result<(),String>{
+    require_main(&window)?;
+    desktop.cancel_caption(Some(capture_id));
+    Ok(())
+}
+#[tauri::command]
+async fn caption_preview(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64,request_id:String,wav:Vec<u8>)->Result<CaptionPreview,String>{
+    validate_talk_callback(&window,&request_id)?;
+    let format=soulbot_core::validate_wave(&wav).map_err(|_|"Invalid interim caption audio.")?;
+    if format.sample_rate!=16000||format.channels!=1||format.frames<32000||format.frames>128000{
+        return Err("Interim captions require a two to eight second voice segment.".into());
+    }
+    let engine={
+        let runtime=desktop.runtime_slot();
+        if capture_id==0||desktop.active_capture.load(Ordering::SeqCst)!=capture_id{return Err("Talk is not active.".into())}
+        runtime.as_ref().and_then(|r|r.engine.caption_transcriber.clone())
+            .ok_or("Download Whisper Base to enable interim captions with Qwen ASR.")?
+    };
+    let flag=Arc::new(AtomicBool::new(false));
+    let jobs=Arc::clone(&desktop.preview);
+    {
+        let mut slot=jobs.lock().map_err(|_|"Caption state unavailable.")?;
+        if slot.is_some(){return Err("An interim caption is already processing.".into())}
+        if desktop.active_capture.load(Ordering::SeqCst)!=capture_id{return Err("Talk is not active.".into())}
+        *slot=Some(CaptionJob{capture_id,request_id:request_id.clone(),cancel:Arc::clone(&flag)});
+    }
+    let active=Arc::clone(&desktop.active_capture);
+    tauri::async_runtime::spawn_blocking(move||{
+        // No coordinator turn, Memory, History, playback or model reply here.
+        let result=engine.transcribe(&wav,&flag).map_err(|e|e.to_string());
+        let mut slot=jobs.lock().map_err(|_|"Caption state unavailable.")?;
+        let current=slot.as_ref().is_some_and(|j|j.capture_id==capture_id&&j.request_id==request_id&&Arc::ptr_eq(&j.cancel,&flag));
+        if current{slot.take();}
+        if !current||flag.load(Ordering::Acquire)||active.load(Ordering::SeqCst)!=capture_id{
+            return Err("Interim caption cancelled.".into())
+        }
+        Ok(CaptionPreview{request_id,transcript:result?})
+    }).await.map_err(|_|"Interim caption worker stopped.".to_owned())?
+}
+
 #[tauri::command]
 async fn talk(
     window: WebviewWindow,
@@ -563,14 +637,15 @@ async fn talk(
     if !valid_request_id(&request_id) || !(44..=FRAME_LIMIT).contains(&wav.len()) {
         return Err("Invalid Talk request or audio length.".into());
     }
+    desktop.cancel_caption(Some(capture_id));
     let coordinator = Arc::clone(&desktop.coordinator);
-    let (runtime, soul, archive_ticket, memory_recall) = {
+    let (runtime, soul, archive_ticket, memory_recall, person_identity) = {
         let slot = desktop.runtime_slot();
         if desktop.active_capture.load(Ordering::SeqCst) != capture_id {
             return Err("Talk was stopped.".into());
         }
         let live=slot.as_ref().ok_or_else(|| "No local Talk runtime is active.".to_string())?;
-        (Arc::clone(&live.engine), Arc::clone(&live.soul), live.archive_ticket.clone(), live.memory_recall.clone())
+        (Arc::clone(&live.engine), Arc::clone(&live.soul), live.archive_ticket.clone(), live.memory_recall.clone(), live.person_identity.clone())
     };
     let active = Arc::clone(&desktop.active_capture);
     let archive=Arc::clone(&desktop.archive);
@@ -579,9 +654,16 @@ async fn talk(
         if active.load(Ordering::SeqCst) != capture_id {
             return Err("Talk was stopped.".into());
         }
+        // A fresh structured snapshot permits learning between turns, not
+        // during an in-flight reply. A stale revision cannot produce audio.
+        let person_recall=match person_identity {
+            Some(identity)=>memory.person_recall(identity)?,
+            None=>None,
+        };
         let scoped_runtime=CaptureRuntime {
             runtime:&runtime,capture:&active,id:capture_id,
             memory:memory_recall.as_deref().map(|recall|(memory.as_ref(),recall)),
+            person:person_recall.as_ref().map(|recall|(memory.as_ref(),recall)),
         };
         let mut chunks=0;
         let reply = coordinator
@@ -628,6 +710,11 @@ async fn talk(
             )
             .map_err(|error| error.to_string())?;
         scoped_runtime.check()?;
+        if let Some(record)=person_recall.as_ref() {
+            if let Err(_)=memory.learn_final_person(record,&reply.transcript,||active.load(Ordering::SeqCst)==capture_id) {
+                let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:memory-warning","This turn could not update local Person Memory.");
+            }
+        }
         Ok(Reply {
             transcript: reply.transcript,
             reply: reply.reply,
@@ -860,6 +947,41 @@ fn memory_clear(window: WebviewWindow, desktop: State<'_,Desktop>, persona_id: S
 }
 
 #[tauri::command]
+fn person_memory_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String)->Result<PersonMemorySnapshot,String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    desktop.memory.person_snapshot(&selected_memory_identity(&desktop,&persona_id)?)
+}
+#[tauri::command]
+fn person_alias_save(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,kind:String,value:String)->Result<PersonMemorySnapshot,String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let snapshot=desktop.memory.person_alias_save(&selected_memory_identity(&desktop,&persona_id)?,&kind,&value)?;
+    if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
+    Ok(snapshot)
+}
+#[tauri::command]
+fn person_alias_forget(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,kind:String,value:String)->Result<PersonMemorySnapshot,String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let snapshot=desktop.memory.person_alias_forget(&selected_memory_identity(&desktop,&persona_id)?,&kind,&value)?;
+    if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
+    Ok(snapshot)
+}
+#[tauri::command]
+fn person_fact_forget(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,kind:String,label:String)->Result<PersonMemorySnapshot,String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let snapshot=desktop.memory.person_fact_forget(&selected_memory_identity(&desktop,&persona_id)?,&kind,&label)?;
+    if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
+    Ok(snapshot)
+}
+
+#[tauri::command]
 fn archive_history(window:WebviewWindow,desktop:State<'_,Desktop>,query:Option<String>)->Result<HistorySnapshot,String>{
     require_main(&window)?;
     let persona=DesktopPersona::from_library(&desktop.library);
@@ -1041,9 +1163,10 @@ fn main() {
             capture_cancel_pending,
             capture_end,
             talk_interrupt, talk_output_finished,
-            talk, characters, save_character, activate_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
+            talk, caption_preview, caption_cancel_preview, characters, save_character, activate_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
+            person_memory_snapshot, person_alias_save, person_alias_forget, person_fact_forget,
             discord_status, discord_invite
         ])
         .setup(|app| {

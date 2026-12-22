@@ -60,7 +60,7 @@ class SpeechWorkerTests(unittest.TestCase):
 
     def test_asr_rejects_bad_audio_or_unknown_request_keys(self):
         provider = FakeProvider("asr")
-        for bad in ["not base64", fixture(rate=8000), fixture(frames=10), fixture(frames=192001)]:
+        for bad in ["not base64", fixture(rate=8000), fixture(frames=10), fixture(frames=480001)]:
             response = worker.dispatch(self.request("transcribe", audio=bad, language=None), provider)
             self.assertEqual(response["error"], "invalid-request")
         response = worker.dispatch(self.request("transcribe", audio=fixture(), language=None, path="/bad"), provider)
@@ -69,9 +69,9 @@ class SpeechWorkerTests(unittest.TestCase):
 
     def test_tts_has_preset_speaker_and_no_clone_or_arbitrary_paths(self):
         provider = FakeProvider("tts")
-        response = worker.dispatch(self.request("synthesize", text="Prova voice.", language="Italian", speaker="Serena", instruct="Warm"), provider)
+        response = worker.dispatch(self.request("synthesize", text="Prova voice.", language="Auto", speaker="Serena", instruct="Warm"), provider)
         self.assertTrue(response["ok"])
-        self.assertEqual(provider.calls, [("synthesize", "Prova voice.", "Italian", "Serena", "Warm")])
+        self.assertEqual(provider.calls, [("synthesize", "Prova voice.", "Auto", "Serena", "Warm")])
         for rejected in [
             self.request("synthesize", text="Prova.", language="Italian", speaker="invented", instruct=None),
             self.request("synthesize", text="Prova.", language="Italian", speaker="Serena", instruct=None, ref_audio="bad"),

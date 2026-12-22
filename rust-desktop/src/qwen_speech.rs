@@ -44,7 +44,7 @@ impl Choice {
     }
     pub fn title(self)->String {
         match self.speaker{
-            Some(speaker)=>format!("Qwen3-TTS {} · {} (Italian)",tier_name(self.profile),speaker),
+            Some(speaker)=>format!("Qwen3-TTS {} · {} (multilingual)",tier_name(self.profile),speaker),
             None=>format!("Qwen3-ASR {} (multilingual)",tier_name(self.profile)),
         }
     }

@@ -104,7 +104,7 @@ fn tts_returns_only_strict_pcm_and_presets(){
     let w=QwenSpeechWorker::new(cfg).unwrap();let c=AtomicBool::new(false);
     assert_eq!(w.synthesize("ciao","Italian","Ryan",Some("gentile"),&c),Err(Error::InvalidInput));
     assert_eq!(w.synthesize("ciao","Italian","invented",None,&c),Err(Error::InvalidInput));
-    let wav=w.synthesize("ciao","Italian","Serena",None,&c).unwrap();
+    let wav=w.synthesize("ciao","Auto","Serena",None,&c).unwrap();
     assert_eq!(validate_wave(&wav).unwrap().sample_rate,22050);
     assert!(wav[44..].iter().any(|&sample|sample!=0));
     assert_eq!(w.synthesize("bad audio","Italian","Serena",None,&c),Err(Error::Transport));

@@ -72,6 +72,13 @@ fn cancelled(c:&AtomicBool)->Result<(),PackageError>{
 }
 fn hex(v:&str,count:usize)->bool{v.len()==count&&v.bytes().all(|b|b.is_ascii_hexdigit())}
 fn relative(v:&str)->bool{
+    // Exact known resources from verified Windows wheels. Keep every other
+    // path under the original strict Windows segment and device-name rules.
+    if matches!(v,"packages/sklearn/.libs/msvcp140.dll"|"packages/sklearn/.libs/vcomp140.dll"|
+        "packages/setuptools/script (dev).tmpl"|"packages/setuptools/_vendor/.lock"|
+        "packages/setuptools/_vendor/jaraco/text/Lorem ipsum.txt"|"packages/setuptools/command/launcher manifest.xml"){
+        return true
+    }
     if v.is_empty()||v.len()>512||v.contains('\\')||v.contains(':'){return false}
     let parts=v.split('/').collect::<Vec<_>>();
     parts.len()<=16 && parts.iter().all(|part|{
@@ -345,11 +352,11 @@ mod tests {
     }
     #[test]
     fn windows_runtime_paths_allow_wheel_plus_without_unsafe_components(){
-        for good in ["torch-2.11.0+cpu.dist-info/METADATA", "torch/include/c10/util/C++17.h"] {
+        for good in ["torch-2.11.0+cpu.dist-info/METADATA", "torch/include/c10/util/C++17.h","packages/sklearn/.libs/msvcp140.dll","packages/setuptools/command/launcher manifest.xml"] {
             assert!(relative(good), "{good}");
         }
         for bad in ["../x", "x/CON+suffix/../y", "NUL.+x", "C:/x", "x/y:ads",
-            "x\\y", "x/\0y", "x./y", "/x", "x//y"] {
+            "x\\y", "x/\0y", "x./y", "/x", "x//y","packages/sklearn/.libs/other.dll","packages/setuptools/malicious file.py"] {
             assert!(!relative(bad), "{bad:?}");
         }
     }
