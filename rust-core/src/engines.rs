@@ -466,6 +466,7 @@ struct LlamaProcess {
     _scratch:Scratch,
     endpoint:String,
     api_key:String,
+    accelerated:bool,
 }
 
 pub struct LocalVoiceRuntime {
@@ -631,6 +632,7 @@ pub struct LlamaRuntime {
     client:Client,
     server:Mutex<Option<LlamaProcess>>,
     acceleration_failed:AtomicBool,
+    audio_projector:Option<PathBuf>,
 }
 impl LlamaRuntime {
     pub fn new(config:LlamaConfig) -> Result<Self, EngineError> {
@@ -644,7 +646,15 @@ impl LlamaRuntime {
         }
         let client=Client::builder().no_proxy().redirect(Policy::none()).timeout(LLAMA_REPLY_TIMEOUT).build()
             .map_err(|_|EngineError::Configuration("Could not initialize the local llama HTTP client."))?;
-        Ok(Self{config,client,server:Mutex::new(None),acceleration_failed:AtomicBool::new(false)})
+        Ok(Self{config,client,server:Mutex::new(None),acceleration_failed:AtomicBool::new(false),audio_projector:None})
+    }
+    /// A separately resident, explicitly selected local audio model. No remote
+    /// media URLs, arbitrary prompts, or credentials from the user interface.
+    pub fn new_audio(config:LlamaConfig,projector:PathBuf)->Result<Self,EngineError>{
+        local_file(&projector,"Configure an absolute local ASR projector.")?;
+        let mut runtime=Self::new(config)?;
+        runtime.audio_projector=Some(projector);
+        Ok(runtime)
     }
     fn lock(&self,cancel:&AtomicBool)->Result<MutexGuard<'_,Option<LlamaProcess>>,EngineError>{
         loop {
@@ -689,7 +699,15 @@ impl LlamaRuntime {
             .arg(key_path).arg("--no-webui");
         // The pinned Vulkan build uses device-aware fitting. CPU remains an
         // independent executable and cannot accidentally use an untrusted backend.
-        if accelerated {cmd.args(["--n-gpu-layers","auto","--fit","on"]);}
+        if let Some(projector)=self.audio_projector.as_ref(){
+            cmd.arg("--mmproj").arg(local_file(projector,"Configure an absolute local ASR projector.")?);
+        }
+        if accelerated {
+            cmd.args(["--n-gpu-layers","auto","--fit","on"]);
+        }else if self.audio_projector.is_some(){
+            // The CPU runtime is independent, including its projector.
+            cmd.args(["--n-gpu-layers","0","--no-mmproj-offload"]);
+        }
         let mut child=Running(cmd.spawn().map_err(|e|io_at("Could not launch local llama-server",e))?);
         let start=Instant::now();
         loop {
@@ -704,9 +722,12 @@ impl LlamaRuntime {
                     models.iter().any(|entry|entry.get("id").and_then(Value::as_str)==Some(self.config.model_id.as_str())
                 ))).unwrap_or(false);
             check_cancel(cancel)?;
-            if ready {return Ok(LlamaProcess{child,_scratch:scratch,endpoint,api_key});}
+            if ready {return Ok(LlamaProcess{child,_scratch:scratch,endpoint,api_key,accelerated});}
             thread::sleep(Duration::from_millis(85));
         }
+    }
+    pub fn is_accelerated(&self)->bool{
+        self.server.lock().ok().and_then(|state|state.as_ref().map(|live|live.accelerated)).unwrap_or(false)
     }
     pub fn warm(&self,cancel:&AtomicBool)->Result<(),EngineError>{
         let mut server=self.lock(cancel)?;
@@ -716,6 +737,64 @@ impl LlamaRuntime {
         if server.is_none(){*server=Some(self.start(cancel)?);}
         Ok(())
     }
+    pub fn transcribe_audio(&self,wav:&[u8],language:Option<&str>,cancel:&AtomicBool)->Result<String,EngineError>{
+        check_cancel(cancel)?;
+        if self.audio_projector.is_none(){return Err(EngineError::Configuration("Local audio model is not configured."));}
+        let format=crate::validate_wave(wav).map_err(|_|EngineError::InvalidInput("Invalid local speech WAV."))?;
+        if format.channels!=1||format.sample_rate!=16000||format.frames>30*16000||
+            language.is_some_and(|lang|!(2..=3).contains(&lang.len())||!lang.bytes().all(|b|b.is_ascii_lowercase())){
+            return Err(EngineError::InvalidInput("Expected a bounded 16 kHz mono speech WAV and supported language code."));
+        }
+        // Exactly the same authenticated, private loopback lifecycle as the
+        // text model. The two instances may be resident independently.
+        for _ in 0..2 {
+            self.warm(cancel)?;
+            let mut server=self.lock(cancel)?;
+            let live=server.as_ref().ok_or(EngineError::Protocol("Local audio server is not ready."))?;
+            let accelerated=live.accelerated;
+            let (endpoint,api_key,client)=(live.endpoint.clone(),live.api_key.clone(),self.client.clone());
+            let mut nonce=[0u8;16];getrandom::fill(&mut nonce).map_err(|_|EngineError::Configuration("Could not create a local audio request."))?;
+            let boundary=format!("soulbot-{}",nonce.iter().map(|b|format!("{b:02x}")).collect::<String>());
+            let mut body=Vec::with_capacity(wav.len()+512);
+            for (name,value) in [("model",Some(self.config.model_id.as_str())),("response_format",Some("json")),("language",language)]{
+                if let Some(value)=value{
+                    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+                }
+            }
+            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"utterance.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+            body.extend_from_slice(wav);body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            let (send,recv)=mpsc::sync_channel(1);
+            thread::Builder::new().name("soulbot-local-asr".into()).spawn(move||{
+                let result=(||{
+                    let response=client.post(format!("{endpoint}/v1/audio/transcriptions")).bearer_auth(api_key)
+                        .header("Content-Type",format!("multipart/form-data; boundary={boundary}")).body(body).send()
+                        .map_err(|_|EngineError::Protocol("Local audio inference request failed."))?;
+                    let value=bounded_json(response)?;
+                    let text=value.get("text").and_then(Value::as_str)
+                        .ok_or(EngineError::Protocol("Local audio server returned no transcript field."))?;
+                    clean_asr_text(text)
+                })();
+                let _=send.send(result);
+            }).map_err(|e|io_at("Could not run local ASR worker",e))?;
+            let start=Instant::now();
+            let result=loop{
+                if let Err(error)=check_cancel(cancel){break Err(error);}
+                if start.elapsed()>=LLAMA_REPLY_TIMEOUT{break Err(EngineError::TimedOut("local ASR inference"));}
+                match recv.recv_timeout(POLL_INTERVAL){
+                    Ok(result)=>break result,
+                    Err(mpsc::RecvTimeoutError::Timeout)=>{},
+                    Err(mpsc::RecvTimeoutError::Disconnected)=>break Err(EngineError::Protocol("Local audio worker stopped unexpectedly.")),
+                }
+            };
+            if result.is_ok()&&!cancel.load(Ordering::Acquire){return result;}
+            server.take();
+            check_cancel(cancel)?;
+            if accelerated{self.acceleration_failed.store(true,Ordering::Release);continue;}
+            return result;
+        }
+        Err(EngineError::Protocol("Local audio acceleration and CPU fallback failed."))
+    }
+
     pub fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,EngineError>{
         check_cancel(cancel)?;
         if messages.is_empty() || messages.len()>64 ||
@@ -828,6 +907,31 @@ impl LlamaRuntime {
     }
 
 }
+fn clean_asr_text(raw:&str)->Result<String,EngineError>{
+    // Certain Qwen ASR GGUF chat templates include a language header.
+    // Strip only a recognized leading metadata marker; never emit markup as
+    // spoken words. A genuinely empty transcript remains empty.
+    let text=raw.trim();
+    let text=if let Some((header,value))=text.split_once("<asr_text>"){
+        if !header.trim().is_empty()&&!header.trim().starts_with("language "){
+            return Err(EngineError::Protocol("Unexpected local ASR metadata."));
+        }
+        value.trim()
+    }else{text};
+    if text.len()>32_768||text.contains("<asr_text>"){return Err(EngineError::Protocol("Invalid local transcript."));}
+    Ok(text.to_owned())
+}
+#[cfg(test)]
+mod local_asr_tests{
+    use super::*;
+    #[test]fn qwen_metadata_is_not_transcribed(){
+        assert_eq!(clean_asr_text("language Italian<asr_text>Ciao, come stai?").unwrap(),"Ciao, come stai?");
+        assert_eq!(clean_asr_text("Ciao").unwrap(),"Ciao");
+        assert_eq!(clean_asr_text("").unwrap(),"");
+        assert!(clean_asr_text("unexpected<asr_text>Ciao").is_err());
+    }
+}
+
 fn bounded_json(response:Response)->Result<Value,EngineError>{
     if !response.status().is_success(){return Err(EngineError::HttpStatus(response.status().as_u16()));}
     let mut blob=Vec::new();

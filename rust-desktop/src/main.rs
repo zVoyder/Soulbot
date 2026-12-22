@@ -13,7 +13,7 @@ mod discord_service;
 
 use archive::{ArchiveTicket, DesktopArchive, DesktopPersona, HistorySnapshot};
 
-use library::{Library, ModelView, VoiceStudioSnapshot,native_speaker};
+use library::{Library, ModelView, VoiceStudioSnapshot,native_speaker,NATIVE_ASR_PACK};
 use desktop_memory::{DesktopMemory, DesktopMemoryIdentity, DesktopMemorySnapshot, DesktopRecall, DesktopPersonRecall, PersonMemorySnapshot};
 use serde::Serialize;
 use soulbot_core::{
@@ -23,7 +23,7 @@ use soulbot_core::{
     qwen_provider::{Kind as SpeechKind, QwenSpeechWorker, Profile as SpeechProfile},
     voice_clone::{VoiceReference,is_clone_id,validate_reference},
     native_tts::{NativeTtsWorker,NativeTtsConfig,NativeDevice},
-    engines::{LlamaConfig, LlamaRouter, PiperConfig, RoutingCandidate, WhisperConfig},
+    engines::{LlamaConfig, LlamaRouter, LlamaRuntime, PiperConfig, RoutingCandidate, WhisperConfig},
 };
 use std::{
     path::{Path, PathBuf},
@@ -68,6 +68,7 @@ struct ActiveRuntime {
     archive_ticket: Option<ArchiveTicket>,
     memory_recall: Option<Arc<DesktopRecall>>,
     person_identity: Option<DesktopMemoryIdentity>,
+    speech_model_label:String,
 }
 struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
 struct CaptionJob {capture_id:u64,request_id:String,cancel:Arc<AtomicBool>}
@@ -273,7 +274,7 @@ fn local_speech_language(value:Option<&str>)->Result<Option<SpeechLanguage>,Stri
     };
     Ok(Some(SpeechLanguage{whisper:pair.0,qwen:pair.1}))
 }
-enum Transcriber { Whisper(WhisperConfig), Qwen{worker:QwenSpeechWorker,language:Option<&'static str>} }
+enum Transcriber { Whisper(WhisperConfig), Qwen{worker:QwenSpeechWorker,language:Option<&'static str>}, Native{runtime:LlamaRuntime,language:Option<&'static str>} }
 enum VoiceSynthesis {
     Piper(PiperConfig),
     Qwen { worker: QwenSpeechWorker, speaker: &'static str },
@@ -352,6 +353,7 @@ impl TalkRuntime for DesktopVoiceRuntime {
         match &self.transcriber {
             Transcriber::Whisper(config)=>config.transcribe(wav,cancel).map_err(|e|e.to_string()),
             Transcriber::Qwen{worker,language}=>worker.transcribe(wav,*language,cancel).map_err(|e|e.to_string()),
+            Transcriber::Native{runtime,language}=>runtime.transcribe_audio(wav,*language,cancel).map_err(|e|e.to_string()),
         }
     }
 
@@ -391,8 +393,10 @@ impl DesktopVoiceRuntime {
         Ok(LlamaConfig{executable:self.llama_path.clone(),accelerated_executable:self.llama_accelerated.clone(),model,model_id:id.into(),context_size:Some(4096),thinking:false})
     }
     fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
-        if let Transcriber::Qwen{worker,..}=&self.transcriber {
-            worker.warm(cancel).map_err(|e|e.to_string())?;
+        match &self.transcriber{
+            Transcriber::Qwen{worker,..}=>worker.warm(cancel).map_err(|e|e.to_string())?,
+            Transcriber::Native{runtime,..}=>runtime.warm(cancel).map_err(|e|e.to_string())?,
+            Transcriber::Whisper(_)=>{},
         }
         // Warm the voice before GPU-fit LLM allocation so its actual persistent
         // VRAM reservation remains visible to llama-server's device fitter.
@@ -427,9 +431,19 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     let stt_id=character.as_ref().and_then(|p|p.stt_id.as_deref());
     let voice_id=character.as_ref().and_then(|p|p.voice_id.as_deref());
     let development_whisper=development_file("SOULBOT_WHISPER_MODEL")?;
+    let native_preferred=stt_id==Some(NATIVE_ASR_PACK)
+        || (library.native_asr_ready()&&development_whisper.is_none()&&
+            matches!(stt_id,None|Some("qwen3-asr-compact")));
+    let native_asr=if native_preferred{
+        match library.resolve(NATIVE_ASR_PACK,ModelKind::Stt,cancel){
+            Ok(pack)=>Some(pack),
+            Err(error) if stt_id==Some(NATIVE_ASR_PACK)||cancel.load(Ordering::Acquire)=>return Err(error),
+            Err(_)=>None,
+        }
+    }else{None};
     let explicit_qwen=stt_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Asr));
     let automatic_qwen=if stt_id.is_none()&&development_whisper.is_none(){library.automatic_qwen_asr()}else{None};
-    let qwen_stt=explicit_qwen.or(automatic_qwen);
+    let qwen_stt=if native_asr.is_some(){None}else{explicit_qwen.or(automatic_qwen)};
     // Verify the actual provider before preferring it; an automatic corrupted
     // or unavailable Qwen package must not block a working Whisper install.
     let qwen_worker=match qwen_stt{
@@ -444,15 +458,31 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     let clone_reference=voice_id.filter(|id|is_clone_id(id)).map(|id|library.studio_reference(id)).transpose()?;
     let qwen_voice=if clone_reference.is_some(){Some(qwen_speech::Choice::clone_base())}
         else{voice_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Tts))};
-    let whisper_model = if qwen_worker.is_some(){None}else{Some(match stt_id {
-        Some(id) => library.resolve(id, ModelKind::Stt, cancel)?.primary_model,
-        None => match development_whisper {
-            Some(path) => path,
-            None => library.transcription_default(cancel)?.ok_or(
-                "Download Whisper Turbo or Base in Packages, or select an installed transcription model in Characters."
-            )?.primary_model,
-        },
-    })};
+    let mut speech_model_label=if native_asr.is_some(){"Qwen3-ASR Native Q8".to_owned()}else{
+        qwen_stt.filter(|_|qwen_worker.is_some()).map(|choice|choice.title()).unwrap_or_default()
+    };
+    let whisper_model=if native_asr.is_some()||qwen_worker.is_some(){None}else{
+        let (path,id)=match stt_id{
+            Some(id)=>{let pack=library.resolve(id,ModelKind::Stt,cancel)?;(pack.primary_model,pack.id)},
+            None=>match development_whisper{
+                Some(path)=>(path,"manual-local-whisper".into()),
+                None=>{
+                    let pack=library.transcription_default(cancel)?.ok_or(
+                        "Download a verified speech recognition package before starting Talk.")?;
+                    (pack.primary_model,pack.id)
+                }
+            }
+        };
+        speech_model_label=match id.as_str(){
+            "whisper-base-multilingual"=>"Whisper Base multilingual".into(),
+            "whisper-large-v3-turbo-q5"=>"Whisper Large v3 Turbo".into(),
+            "whisper-large-v3-quality"=>"Whisper Large v3".into(),
+            _=>"Whisper (local model)".into()
+        };
+        Some(path)
+    };
+    if let Some(language)=speech_language{speech_model_label.push_str(&format!(" · {}",language.qwen));}
+    else{speech_model_label.push_str(" · Automatic language");}
     let preferred = character.as_ref().and_then(|p| p.model_id.as_deref());
     let mut packs = library.installed_llms().collect::<Vec<_>>();
     packs.sort_by_key(|pack| (
@@ -501,15 +531,22 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     // downloaded Whisper Base is the preferred lightweight preview engine.
     let caption_transcriber=if let Ok(model)=library.resolve("whisper-base-multilingual",ModelKind::Stt,cancel){
         Some(WhisperConfig{executable:whisper_executable.clone(),model:model.primary_model,language:speech_language.map(|l|l.whisper.to_owned())})
-    }else if qwen_worker.is_none(){
+    }else if qwen_worker.is_none()&&native_asr.is_none(){
         whisper_model.as_ref().map(|model|WhisperConfig{executable:whisper_executable.clone(),model:model.clone(),language:speech_language.map(|l|l.whisper.to_owned())})
     }else{None};
-    let transcriber=match (qwen_worker,whisper_model){
+    let transcriber=if let Some(pack)=native_asr{
+        let projector=pack.config_file.ok_or("Native Qwen ASR projector is missing.")?;
+        let config=LlamaConfig{
+            executable:llama_executable.clone(),
+            accelerated_executable:if option_env!("SOULBOT_NATIVE_ASR_VULKAN_TESTED")==Some("1"){llama_accelerated.clone()}else{None},
+            model:pack.primary_model,model_id:pack.id,context_size:Some(4096),thinking:false};
+        Transcriber::Native{runtime:LlamaRuntime::new_audio(config,projector).map_err(|e|e.to_string())?,language:speech_language.map(|l|l.whisper)}
+    }else{match (qwen_worker,whisper_model){
         (Some(worker),None)=>Transcriber::Qwen{worker,language:speech_language.map(|l|l.qwen)},
         (None,Some(model))=>Transcriber::Whisper(WhisperConfig{executable:whisper_executable,model,
             language:speech_language.map(|l|l.whisper.to_owned()).or_else(||development_text("SOULBOT_WHISPER_LANGUAGE"))}),
         _=>return Err("Speech recognition configuration is unavailable.".into()),
-    };
+    }};
     let voice=if let Some(speaker)=native_choice { VoiceSynthesis::Native(NativeVoice::new(&library,speaker,cancel)?) }
     else if let Some(reference)=clone_reference.as_ref().filter(|_|library.native_base_ready()){
         VoiceSynthesis::Native(NativeVoice::new_base(&library,&reference.wav,reference.transcript.as_deref(),cancel)?)
@@ -531,7 +568,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
     };
-    Ok(ActiveRuntime { engine: Arc::new(engine), warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None, person_identity: None })
+    Ok(ActiveRuntime { engine: Arc::new(engine), warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None, person_identity: None,speech_model_label })
 }
 
 struct CaptureRuntime<'a> {
@@ -646,6 +683,7 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     runtime.archive_ticket=archive_ticket;
     let warm_engine=Arc::clone(&runtime.engine);
     let warm_cancel=Arc::clone(&runtime.warm_cancel);
+    let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:speech-engine",runtime.speech_model_label.clone());
     *slot=Some(runtime);
     desktop.active_capture.store(id,Ordering::SeqCst);
     // Explicit Talk owns this warm worker; stopping Talk cancels startup and

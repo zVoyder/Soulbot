@@ -56,6 +56,7 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 pub const NATIVE_TTS_PACK:&str="qwen-native-tts-0.6b-q4";
 pub const NATIVE_BASE_PACK:&str="qwen-native-tts-base-1.7b-q4";
+pub const NATIVE_ASR_PACK:&str="qwen3-asr-native-0.6b-q8";
 pub fn native_speaker(id:&str)->Option<&'static str>{
     SPEAKERS.iter().copied().find(|speaker|id==format!("qwen-native-fast-{}",speaker.to_ascii_lowercase()))
 }
@@ -98,6 +99,7 @@ impl Library {
         // Known portable choices can be restored before their packages are installed.
         for (requested,kind) in [(&data.model_id,ModelKind::Llm),(&data.stt_id,ModelKind::Stt),(&data.voice_id,ModelKind::Tts)]{
             if let Some(id)=requested.as_ref().filter(|v|!v.is_empty()){
+                if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
                 let qwen=match kind{
                     ModelKind::Stt=>Choice::lookup(id,SpeechKind::Asr).is_some(),
                     ModelKind::Tts=>Choice::lookup(id,SpeechKind::Tts).is_some(),
@@ -116,6 +118,7 @@ impl Library {
     pub fn save(&self, draft: ProfileDraft) -> Result<ProfileSnapshot, String> {
         for (requested, kind) in [(&draft.model_id, ModelKind::Llm), (&draft.stt_id, ModelKind::Stt), (&draft.voice_id, ModelKind::Tts)] {
             if let Some(id) = requested.as_ref().filter(|v| !v.is_empty()) {
+                if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
                 if kind==ModelKind::Tts&&native_speaker(id).is_some(){
                     if !self.native_ready(){return Err("Install the verified Native Qwen fast voice package first.".into())}
                     continue;
@@ -148,7 +151,7 @@ impl Library {
         locked(&self.profiles).avatar(id, data)
     }
     pub fn models(&self) -> Vec<ModelView> {
-        let mut items = self.catalogue.packages().iter().filter(|package|match package.id.as_str(){NATIVE_TTS_PACK=>self.native_bin.is_some(),NATIVE_BASE_PACK=>self.native_base_enabled(),_=>true}).map(|package| self.view(package)).collect::<Vec<_>>();
+        let mut items = self.catalogue.packages().iter().filter(|package|match package.id.as_str(){NATIVE_TTS_PACK=>self.native_bin.is_some(),NATIVE_BASE_PACK=>self.native_base_enabled(),NATIVE_ASR_PACK=>self.native_asr_enabled(),_=>true}).map(|package| self.view(package)).collect::<Vec<_>>();
         if self.native_ready(){
             items.extend(SPEAKERS.iter().map(|&speaker|self.native_view(speaker)));
         }
@@ -161,6 +164,10 @@ impl Library {
             }
         }
         items
+    }
+    pub fn native_asr_enabled(&self)->bool{option_env!("SOULBOT_NATIVE_ASR_TESTED")==Some("1")}
+    pub fn native_asr_ready(&self)->bool{
+        self.native_asr_enabled()&&matches!(self.catalogue.status(&self.models_dir,NATIVE_ASR_PACK),Ok(InstallStatus::Installed))
     }
     pub fn native_ready(&self)->bool {self.native_bin.is_some()&&matches!(self.catalogue.status(&self.models_dir,NATIVE_TTS_PACK),Ok(InstallStatus::Installed))}
     fn native_base_enabled(&self)->bool{self.native_bin.is_some()&&option_env!("SOULBOT_NATIVE_QWENTTS_BASE_TESTED")==Some("1")}
@@ -305,6 +312,7 @@ impl Library {
     pub fn start(self: &Arc<Self>, window: WebviewWindow, id: String, activity: ActivityLease) -> Result<(), String> {
         if let Some(choice)=Self::qwen_choice(&id){return self.start_qwen(window,choice,activity);}
         if (id==NATIVE_TTS_PACK&&self.native_bin.is_none())||(id==NATIVE_BASE_PACK&&!self.native_base_enabled()){return Err("This release has no verified native Qwen engine.".into())}
+        if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
         if self.catalogue.package(&id).is_none() {
             return Err("Choose a model from the Soulbot catalogue.".into());
         }
@@ -361,6 +369,7 @@ impl Library {
         }
     }
     pub fn resolve(&self,id:&str,kind:ModelKind,cancel:&AtomicBool)->Result<InstalledModel,String>{
+        if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
         let package=self.catalogue.package(id).ok_or("The selected model is no longer in the catalogue.")?;
         if package.kind!=kind{return Err("The selected model has the wrong type.".into());}
         self.catalogue.resolve_cancellable(&self.models_dir,id,cancel).map_err(|_|format!("Install or repair {} from Models before starting Talk.", package.title))

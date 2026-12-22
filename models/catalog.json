@@ -149,7 +149,7 @@
       "id": "qwen-native-tts-0.6b-q4",
       "kind": "tts",
       "engine": "qwentts.cpp",
-      "title": "Qwen3-TTS 0.6B Native · Fast preset voices",
+      "title": "Qwen3-TTS 0.6B Native \u00b7 Fast preset voices",
       "source": "Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "license": "Apache-2.0 (converted model)",
@@ -182,7 +182,7 @@
       "id": "qwen-native-tts-base-1.7b-q4",
       "kind": "tts",
       "engine": "qwentts.cpp",
-      "title": "Qwen3-TTS 1.7B Native Base · Fast voice cloning",
+      "title": "Qwen3-TTS 1.7B Native Base \u00b7 Fast voice cloning",
       "source": "Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "license": "Apache-2.0 (converted model)",
@@ -208,6 +208,27 @@
           "path": "qwen-tokenizer-12hz-Q4_K_M.gguf",
           "bytes": 254974752,
           "sha256": "cf3788b4d50aaa665fb6e57c170396aae03a3555fea52d2b5d0cda902d658039"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-asr-native-0.6b-q8",
+      "kind": "stt",
+      "engine": "llama.cpp",
+      "title": "Qwen3-ASR 0.6B Native Q8 (multilingual)",
+      "source": "ggml-org/Qwen3-ASR-0.6B-GGUF",
+      "revision": "b98bf4381df3b400b929dcaff0dc83b6dafe221b",
+      "license": "Apache-2.0",
+      "files": [
+        {
+          "path": "Qwen3-ASR-0.6B-Q8_0.gguf",
+          "bytes": 804749536,
+          "sha256": "05c9e10cecb37f6fc0cac0e786195dba82f12c15021f0b8a09473dbf3b6f090d"
+        },
+        {
+          "path": "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
+          "bytes": 214392544,
+          "sha256": "3b5e371a03e7d14bc1b5a66f38ff3c5eec3a99b3f96deb72b3814da9adafb16d"
         }
       ]
     }

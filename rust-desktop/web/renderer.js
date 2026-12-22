@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
   'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','speech-language','status-pill','status-label',
-  'status-message','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
+  'status-message','speech-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
   'local-profile','local-profile-avatar','local-profile-name','local-profile-form','local-display-name','local-profile-feedback',
@@ -971,6 +971,7 @@ const unsubChunks=api?.onAudioChunk?.(event=>{
   turn.chunks.set(event.sequence,{wav:event.wav,pcm,streaming});turn.queuedBytes+=event.wav.byteLength;
   pumpStream(turn);
 });
+const unsubSpeechEngine=api?.onSpeechEngine?.(label=>{if((starting||capture)&&typeof label==='string')ui['speech-engine-label'].textContent='Speech recognition: '+label.slice(0,160);});
 const unsubTrayStop = api?.onStopListening?.(() => {stopMicTest();stopAll();});
 window.addEventListener('soulbot:pause-talk', () => {
   if (capture || starting || active || playback) stopAll();
@@ -980,6 +981,7 @@ window.addEventListener('pagehide', () => {
   if (typeof unsub === 'function') unsub();
   if (typeof unsubTrayStop === 'function') unsubTrayStop();
   if (typeof unsubChunks === 'function') unsubChunks();
+  if (typeof unsubSpeechEngine === 'function') unsubSpeechEngine();
 }, {once:true});
 show(!api?.talk ? 'error' : 'idle', !api?.talk ? 'Desktop bridge unavailable. Open this panel through the Soulbot desktop host.' : 'Microphone off.');
 void refreshDevices().catch(() => undefined);

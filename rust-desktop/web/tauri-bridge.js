@@ -86,6 +86,7 @@
     async stop({requestId}) { if(captureId) await app.core.invoke('talk_interrupt',{captureId,requestId}); },
     async outputFinished({requestId}) { if(captureId) await app.core.invoke('talk_output_finished',{captureId,requestId}); },
     onStatus(callback) { return listen('soulbot:status',callback); },
+    onSpeechEngine(callback) { return listen('soulbot:speech-engine',callback); },
     onAudioChunk(callback) { return listen('soulbot:audio-chunk',event=>callback({...event,wav:Array.isArray(event.wav)?Uint8Array.from(event.wav):undefined})); },
     onStopListening(callback) { return listen('soulbot:stop-listening',callback); },
     discordStatus() { return app.core.invoke('discord_status'); },
