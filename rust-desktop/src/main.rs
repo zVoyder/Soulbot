@@ -71,7 +71,7 @@ struct ActiveRuntime {
 }
 struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
 struct CaptionJob {capture_id:u64,request_id:String,cancel:Arc<AtomicBool>}
-struct StudioCapture{id:u64,nonce:String,_activity:ActivityLease}
+struct StudioCapture{id:u64,nonce:String,testing:bool,_activity:ActivityLease}
 
 impl Desktop {
     fn new(library: Library, archive: DesktopArchive, memory: DesktopMemory, engine_resources: Option<PathBuf>) -> Self {
@@ -946,14 +946,37 @@ fn voice_studio_capture_begin(window:WebviewWindow,desktop:State<'_,Desktop>,non
         return Err("Stop the current microphone session first.".into())
     }
     let id=desktop.next_capture.fetch_add(1,Ordering::SeqCst);
-    *slot=Some(StudioCapture{id,nonce,_activity:desktop.protect_activity()?});
+    *slot=Some(StudioCapture{id,nonce,testing:false,_activity:desktop.protect_activity()?});
     Ok(id)
 }
 #[tauri::command]
 fn voice_studio_capture_end(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:Option<u64>,nonce:Option<String>)->Result<(),String>{
     require_main(&window)?;
     let mut slot=desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?;
-    if slot.as_ref().is_some_and(|s|capture_id==Some(s.id)||nonce.as_deref()==Some(s.nonce.as_str())){slot.take();}
+    if slot.as_ref().is_some_and(|s|!s.testing&&(capture_id==Some(s.id)||nonce.as_deref()==Some(s.nonce.as_str()))){slot.take();}
+    Ok(())
+}
+// A microphone meter acquires an exclusive auxiliary mic lease, but never
+// initializes any LLM, voice engine, archive, or recording.
+#[tauri::command]
+fn mic_test_begin(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String)->Result<u64,String>{
+    require_main(&window)?;
+    if !valid_request_id(&nonce)||!nonce.starts_with("mic-test-"){return Err("Invalid microphone test request.".into())}
+    let _runtime=desktop.runtime_slot();
+    let pending=desktop.pending_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+    let mut slot=desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+    if pending.is_some()||slot.is_some()||desktop.active_capture.load(Ordering::SeqCst)!=0{
+        return Err("Stop the current microphone session first.".into())
+    }
+    let id=desktop.next_capture.fetch_add(1,Ordering::SeqCst);
+    *slot=Some(StudioCapture{id,nonce,testing:true,_activity:desktop.protect_activity()?});
+    Ok(id)
+}
+#[tauri::command]
+fn mic_test_end(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:Option<u64>,nonce:Option<String>)->Result<(),String>{
+    require_main(&window)?;
+    let mut slot=desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+    if slot.as_ref().is_some_and(|s|s.testing&&(capture_id==Some(s.id)||nonce.as_deref()==Some(s.nonce.as_str()))){slot.take();}
     Ok(())
 }
 #[tauri::command]
@@ -1404,7 +1427,7 @@ fn main() {
             capture_end,
             talk_interrupt, talk_output_finished,
             talk, caption_preview, caption_cancel_preview,
-            voice_studio_capture_begin,voice_studio_capture_end,voice_studio_snapshot,voice_studio_create,voice_studio_preview,voice_studio_remove,characters, save_character, activate_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
+            mic_test_begin,mic_test_end,voice_studio_capture_begin,voice_studio_capture_end,voice_studio_snapshot,voice_studio_create,voice_studio_preview,voice_studio_remove,characters, save_character, activate_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
             person_memory_snapshot, person_alias_save, person_alias_forget, person_fact_forget,

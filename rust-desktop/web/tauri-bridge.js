@@ -4,6 +4,7 @@
   if (!app?.core?.invoke || !app.event?.listen) return;
   let captureId = 0, version = 0, pendingNonce = null;
   let studioId=0,studioVersion=0,studioNonce=null;
+  let micTestId=0,micTestVersion=0,micTestNonce=null;
   function listen(name, callback) {
     let disposed = false, detach;
     void app.event.listen(name, ({payload}) => { if (!disposed) callback(payload); })
@@ -38,6 +39,19 @@
       if (!(wav instanceof ArrayBuffer) || wav.byteLength > 44 + 30 * 16000 * 2) throw new Error('Invalid Talk audio.');
       const result = await app.core.invoke('talk',{captureId,requestId,wav:Array.from(new Uint8Array(wav))});
       return {...result, wav:Array.isArray(result.wav)?Uint8Array.from(result.wav):undefined};
+    },
+    async armMicTest(){
+      const current=++micTestVersion,nonce='mic-test-'+current;micTestNonce=nonce;
+      let id;
+      try{id=await app.core.invoke('mic_test_begin',{nonce});}
+      finally{if(micTestNonce===nonce)micTestNonce=null;}
+      if(current!==micTestVersion){await app.core.invoke('mic_test_end',{captureId:id});throw new Error('Microphone test cancelled.');}
+      micTestId=id;
+    },
+    async disarmMicTest(){
+      micTestVersion++;
+      const id=micTestId,nonce=micTestNonce;micTestId=0;micTestNonce=null;
+      if(id||nonce)await app.core.invoke('mic_test_end',{captureId:id||null,nonce});
     },
     async armVoiceStudioCapture(){
       const current=++studioVersion,nonce='studio-'+current;studioNonce=nonce;

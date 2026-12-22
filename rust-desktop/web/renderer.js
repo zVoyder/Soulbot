@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
-  'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','call-sounds','status-pill','status-label',
+  'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','status-pill','status-label',
   'status-message','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
@@ -12,12 +12,57 @@ const api = window.soulbot;
 const media = navigator.mediaDevices;
 const rate = 16000, maxSeconds = 30;
 const preRollSeconds = 0.32, minSpeechSeconds = 0.115, tailSeconds = 0.18;
-const detectionProfiles={
-  balanced:{minimum:.0025,ratio:2.35,onset:.065},
-  high:{minimum:.0014,ratio:1.8,onset:.055},
-  low:{minimum:.0060,ratio:3.0,onset:.080},
-};
-let detectionProfile=detectionProfiles[getSelection('mic-sensitivity')]||detectionProfiles.balanced;
+const detectionProfile={minimum:.0025,ratio:2.35,onset:.065};
+let automaticSensitivity=getSelection('mic-auto-sensitivity')!=='disabled';
+let sensitivity=Number(getSelection('mic-sensitivity'));
+if(!Number.isFinite(sensitivity)||sensitivity<0||sensitivity>100)sensitivity=65;
+let noiseSuppression=getSelection('noise-suppression')!=='disabled';
+ui['mic-auto-sensitivity'].checked=automaticSensitivity;
+ui['mic-sensitivity'].value=String(sensitivity);
+ui['noise-suppression'].checked=noiseSuppression;
+function manualThreshold(){return Math.pow(10,(-24-36*sensitivity/100)/20);}
+function voiceThreshold(floor,inTurn,playing){
+  const base=automaticSensitivity
+    ?Math.max(detectionProfile.minimum*(inTurn ? .72 : 1),Math.min(.035,floor*(inTurn?1.65:detectionProfile.ratio)))
+    :manualThreshold()*(inTurn ? .72 : 1);
+  return base*(!inTurn&&playing?1.7:1);
+}
+function adjustFloor(floor,rms,dt){
+  const blend=Math.exp(-dt*(rms<floor?4:.85));
+  return Math.max(.00025,Math.min(.012,floor*blend+rms*(1-blend)));
+}
+function paintSensitivity(floor=.0015){
+  const threshold=voiceThreshold(floor,false,false);
+  ui['mic-sensitivity-db'].textContent=(automaticSensitivity?'Auto · ':'')+Math.round(20*Math.log10(threshold))+' dB';
+  ui['mic-test-meter'].style?.setProperty('--threshold',String(inputLevel(threshold)*100)+'%');
+}
+function selectedAudioConstraints(){
+  const audio={echoCancellation:true,noiseSuppression,autoGainControl:true,channelCount:1};
+  const mic=ui.microphone.value!=='default'?ui.microphone.value:getSelection('microphone');
+  if(mic!=='default')audio.deviceId={exact:mic};
+  return audio;
+}
+function reportNoiseSettings(stream){
+  const settings=stream.getAudioTracks()[0]?.getSettings?.()||{};
+  if(!noiseSuppression)ui['noise-suppression-status'].textContent='Local noise suppression disabled in Soulbot.';
+  else if(settings.noiseSuppression===true)ui['noise-suppression-status'].textContent='Local noise suppression active.'+(settings.echoCancellation===true?' Echo cancellation active.':'');
+  else ui['noise-suppression-status'].textContent='Noise suppression requested; this device has not confirmed support.';
+}
+ui['mic-auto-sensitivity'].addEventListener('change',()=>{
+  automaticSensitivity=ui['mic-auto-sensitivity'].checked;
+  saveSelection('mic-auto-sensitivity',automaticSensitivity?'enabled':'disabled');paintSensitivity();
+});
+ui['mic-sensitivity'].addEventListener('input',()=>{
+  sensitivity=Math.max(0,Math.min(100,Number(ui['mic-sensitivity'].value)||0));
+  automaticSensitivity=false;ui['mic-auto-sensitivity'].checked=false;
+  saveSelection('mic-sensitivity',String(sensitivity));saveSelection('mic-auto-sensitivity','disabled');paintSensitivity();
+});
+ui['noise-suppression'].addEventListener('change',()=>{
+  noiseSuppression=ui['noise-suppression'].checked;
+  saveSelection('noise-suppression',noiseSuppression?'enabled':'disabled');
+  if(micTest||micTestPending){stopMicTest();ui['mic-test-status'].textContent='Noise setting changed. Test again to apply it.';}
+  else ui['noise-suppression-status'].textContent='Applies the next time microphone capture starts.';
+});
 let callSoundsEnabled=getSelection('call-sounds')!=='disabled';
 ui['call-sounds'].checked=callSoundsEnabled;
 ui['call-sounds'].addEventListener('change',()=>{
@@ -69,17 +114,70 @@ function playCallCue(kind,existing) {
     }).catch(()=>{if(own)void context.close?.().catch(()=>undefined);});
   }catch{if(own&&context)void context.close?.().catch(()=>undefined);}
 }
-ui['mic-sensitivity'].value=Object.hasOwn(detectionProfiles,getSelection('mic-sensitivity'))?getSelection('mic-sensitivity'):'balanced';
-ui['mic-sensitivity'].addEventListener('change',()=>{
-  const selected=ui['mic-sensitivity'].value;
-  detectionProfile=detectionProfiles[selected]||detectionProfiles.balanced;
-  saveSelection('mic-sensitivity',Object.hasOwn(detectionProfiles,selected)?selected:'balanced');
-});
 function inputLevel(rms) {
   return Math.max(0,Math.min(1,(20*Math.log10(Math.max(rms,1e-6))+60)/45));
 }
 // Short, confidently voiced turns finish quickly; a longer or hesitating
 // speaker gets extra silence. A pause is not itself an interruption.
+let micTest=null,micTestPending=false,micTestGeneration=0;
+function resetMicTestDisplay(){
+  ui['mic-test-level'].value=0;
+  ui['mic-test-toggle'].textContent='Test microphone';
+  ui['mic-test-status'].textContent='Microphone off. Test your microphone to compare your voice with the threshold.';
+  paintSensitivity();
+}
+function stopMicTest(){
+  if(!micTest&&!micTestPending)return;
+  micTestGeneration++;micTestPending=false;
+  const prior=micTest;micTest=null;
+  if(prior?.stream)dispose(prior);
+  else if(prior?.context)void prior.context.close().catch(()=>undefined);
+  void api?.disarmMicTest?.().catch(()=>undefined);
+  resetMicTestDisplay();
+}
+async function startMicTest(){
+  if(micTest||micTestPending||capture||starting||!api?.armMicTest||!media?.getUserMedia)return;
+  const Context=window.AudioContext||window.webkitAudioContext;
+  if(!Context)return;
+  const revision=++micTestGeneration;
+  micTestPending=true;
+  ui['mic-test-toggle'].textContent='Stop test';
+  ui['mic-test-status'].textContent='Requesting microphone access…';
+  let context,stream;
+  try{
+    context=new Context();const resumed=context.resume();void resumed.catch(()=>undefined);
+    micTest={context,floor:.0015,onset:0};
+    await api.armMicTest();
+    if(revision!==micTestGeneration)return;
+    stream=await media.getUserMedia({audio:selectedAudioConstraints(),video:false});
+    if(revision!==micTestGeneration){dispose({context,stream});return;}
+    await resumed;
+    if(revision!==micTestGeneration){dispose({context,stream});return;}
+    const source=context.createMediaStreamSource(stream),processor=context.createScriptProcessor(512,1,1),mute=context.createGain();
+    mute.gain.value=0;
+    const test={context,stream,source,processor,mute,floor:.0015,onset:0};micTest=test;micTestPending=false;
+    reportNoiseSettings(stream);
+    processor.onaudioprocess=event=>{
+      if(micTest!==test)return;
+      const data=event.inputBuffer.getChannelData(0);let sum=0;for(const value of data)sum+=value*value;
+      const rms=Math.sqrt(sum/data.length),dt=data.length/context.sampleRate;
+      const threshold=voiceThreshold(test.floor,false,false);
+      test.onset=rms>=threshold?test.onset+dt:Math.max(0,test.onset-dt*2);
+      if(rms<threshold)test.floor=adjustFloor(test.floor,rms,dt);
+      ui['mic-test-level'].value=inputLevel(rms);paintSensitivity(test.floor);
+      ui['mic-test-status'].textContent=test.onset>=detectionProfile.onset?'Voice detected — above threshold.':'Listening to microphone — below threshold.';
+    };
+    source.connect(processor);processor.connect(mute);mute.connect(context.destination);
+    for(const track of stream.getAudioTracks())track.addEventListener('ended',()=>{if(micTest===test)stopMicTest();},{once:true});
+    void refreshDevices().catch(()=>undefined);
+  }catch(error){
+    if(revision!==micTestGeneration)return;
+    if(stream&&!micTest?.stream)dispose({context,stream});
+    stopMicTest();ui['mic-test-status'].textContent=errorMessage(error);
+  }
+}
+ui['mic-test-toggle'].addEventListener('click',()=>{if(micTest||micTestPending)stopMicTest();else void startMicTest();});
+resetMicTestDisplay();
 function endSilenceSeconds(segment) {
   return Math.min(.90, .52 + Math.min(.22, segment.voiced * .055) + Math.min(.16, segment.pauseBudget));
 }
@@ -233,6 +331,7 @@ ui['local-profile'].addEventListener('click',()=>{
 });
 window.addEventListener('soulbot:workspace-page',event=>{
   if(event.detail?.screen==='settings')refreshLocalProfile();
+  else stopMicTest();
 });
 ui['local-profile-form'].addEventListener('submit',event=>{
   event.preventDefault();
@@ -705,15 +804,9 @@ function captureFrame(session, input) {
   // Adaptive hysteresis: quiet syllables stay inside a turn. A separate
   // stricter onset while playback is active guards against echo/barge-in.
   const profile=detectionProfile;
-  const multiplier=session.segment?Math.max(1.35,profile.ratio*.70):profile.ratio;
-  const threshold=Math.max(profile.minimum*(session.segment ? .72 : 1),
-    Math.min(.035,session.floor*multiplier))*(!session.segment&&playback?1.7:1);
+  const threshold=voiceThreshold(session.floor,!!session.segment,!!playback);
   const voiced=rms>=threshold;
-  if(!voiced&&!session.segment&&!playback){
-    const speed=rms<session.floor?4:.85;
-    const blend=Math.exp(-dt*speed);
-    session.floor=Math.max(.00025,Math.min(.012,session.floor*blend+rms*(1-blend)));
-  }
+  if(!voiced&&!session.segment&&!playback)session.floor=adjustFloor(session.floor,rms,dt);
   const part = new Float32Array(input);
   if (!session.segment) {
     session.preroll.push({ part, dt });
@@ -773,9 +866,7 @@ async function start() {
     context = new contextType();
     const resumed = context.resume();
     void resumed.catch(() => undefined);
-    const audio = { echoCancellation:true, noiseSuppression:true, autoGainControl:true, channelCount:1 };
-    const mic = ui.microphone.value !== 'default' ? ui.microphone.value : getSelection('microphone');
-    if (mic !== 'default') audio.deviceId = { exact:mic };
+    const audio=selectedAudioConstraints();
     await api.armCapture?.();
     if (token !== generation) { void context.close().catch(() => undefined); return; }
     stream = await media.getUserMedia({ audio, video:false });
@@ -788,6 +879,7 @@ async function start() {
     mute.gain.value = 0;
     session = { context, stream, source, processor, mute, floor:.0015, preroll:[], prerollTime:0, onset:0, muted:false };
     capture = session;
+    reportNoiseSettings(stream);
     processor.onaudioprocess = event => captureFrame(session,event.inputBuffer.getChannelData(0));
     source.connect(processor);
     processor.connect(mute);
@@ -831,6 +923,7 @@ function clearTranscript(){
 }
 ui.clear.addEventListener('click',clearTranscript);
 ui.microphone.addEventListener('change', () => {
+  if(micTest||micTestPending)stopMicTest();
   saveSelection('microphone',ui.microphone.value);
   if (capture || starting) { stopAll(); void start(); }
 });
@@ -870,12 +963,12 @@ const unsubChunks=api?.onAudioChunk?.(event=>{
   turn.chunks.set(event.sequence,{wav:event.wav,pcm,streaming});turn.queuedBytes+=event.wav.byteLength;
   pumpStream(turn);
 });
-const unsubTrayStop = api?.onStopListening?.(() => stopAll());
+const unsubTrayStop = api?.onStopListening?.(() => {stopMicTest();stopAll();});
 window.addEventListener('soulbot:pause-talk', () => {
   if (capture || starting || active || playback) stopAll();
 });
 window.addEventListener('pagehide', () => {
-  stopAll();
+  stopMicTest();stopAll();
   if (typeof unsub === 'function') unsub();
   if (typeof unsubTrayStop === 'function') unsubTrayStop();
   if (typeof unsubChunks === 'function') unsubChunks();

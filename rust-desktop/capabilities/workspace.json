@@ -15,6 +15,8 @@
     "allow-talk-output-finished",
     "allow-talk",
     "allow-caption-preview",
+    "allow-mic-test-begin",
+    "allow-mic-test-end",
     "allow-voice-studio-capture-begin",
     "allow-voice-studio-capture-end",
     "allow-voice-studio-snapshot",

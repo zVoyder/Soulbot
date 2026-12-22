@@ -77,7 +77,7 @@ function preview(invoke, sidebarStored=null, cueSupport=false) {
     localStorage:{getItem:k=>k.endsWith(':output')?'speaker-test':stored.get(k)||null,setItem(k,v){stored.set(k,v)}},
   });
   sources.forEach(src=>vm.runInContext(src,sandbox));
-  return {commands,elements,events,sandbox,calls,stored,advance,resize(next){width=next;window.dispatchEvent(new Event('resize'));},animate(){const pending=[...animationCallbacks.values()];animationCallbacks.clear();pending.forEach(cb=>cb());},frames(arr,count){
+  return {commands,elements,events,window,sandbox,calls,stored,advance,resize(next){width=next;window.dispatchEvent(new Event('resize'));},animate(){const pending=[...animationCallbacks.values()];animationCallbacks.clear();pending.forEach(cb=>cb());},frames(arr,count){
     for(let n=0;n<count;n++) { elapsed += arr.length / 48; processor.onaudioprocess({inputBuffer:{getChannelData:()=>arr}}); }
   },start:()=>vm.runInContext('start()',sandbox)};
 }
@@ -560,4 +560,39 @@ test('call start and end synthesize short opposing two-note cues; disabling soun
   await shell.start();await ticks();
   assert.equal(shell.calls.cueNotes.length,4);
   assert.equal(el.get('talk-stage').dataset.callTransition,'start');
+});
+
+test('explicit microphone settings test uses its own lease, meters voice and closes on navigation without model or transcript calls',async()=>{
+  const shell=preview(async name=>name==='mic_test_begin'?91:undefined),el=shell.elements;
+  assert.equal(shell.calls.mic,0);
+  el.get('mic-test-toggle').dispatchEvent(new Event('click'));await ticks();await ticks();
+  assert.equal(shell.calls.mic,1);
+  assert.deepEqual(shell.commands.map(([name])=>name),['mic_test_begin']);
+  shell.frames(new Float32Array(512).fill(.025),12);
+  assert.match(el.get('mic-test-status').textContent,/Voice detected/);
+  assert.ok(Number(el.get('mic-test-level').value)>.25);
+  const event=Object.assign(new Event('soulbot:workspace-page'),{detail:{screen:'talk'}});
+  shell.window.dispatchEvent(event);await ticks();
+  assert.ok(shell.calls.tracksStopped);
+  assert.ok(shell.commands.some(([name,body])=>name==='mic_test_end'&&body.captureId===91));
+  assert.equal(shell.commands.some(([name])=>['capture_begin','talk','caption_preview','voice_studio_capture_begin'].includes(name)),false);
+});
+test('manual threshold slider switches off automatic sensitivity and persists choice; noise suppression is local',()=>{
+  const shell=preview(async()=>undefined),el=shell.elements;
+  el.get('mic-sensitivity').value='90';
+  el.get('mic-sensitivity').dispatchEvent(new Event('input'));
+  assert.equal(el.get('mic-auto-sensitivity').checked,false);
+  assert.equal(shell.stored.get('soulbot:mic-sensitivity'),'90');
+  assert.equal(shell.stored.get('soulbot:mic-auto-sensitivity'),'disabled');
+  assert.match(el.get('mic-sensitivity-db').textContent,/-56 dB/);
+  el.get('noise-suppression').checked=false;
+  el.get('noise-suppression').dispatchEvent(new Event('change'));
+  assert.equal(shell.stored.get('soulbot:noise-suppression'),'disabled');
+  assert.equal(shell.calls.mic,0);
+});
+test('denied microphone test lease never requests the browser microphone',async()=>{
+  const shell=preview(async name=>{throw Error(name==='mic_test_begin'?'Mic in use.':'Unexpected call');}),el=shell.elements;
+  el.get('mic-test-toggle').dispatchEvent(new Event('click'));await ticks();
+  assert.equal(shell.calls.mic,0);
+  assert.match(el.get('mic-test-status').textContent,/Mic in use/);
 });

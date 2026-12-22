@@ -75,10 +75,22 @@
       <div class="card settings-card">
         <h3>Audio</h3>
         <p class="detail">Choose your microphone and playback device. Audio starts only when you choose Talk.</p>
-        <label class="sensitivity-setting" for="mic-sensitivity">Voice detection sensitivity
-          <select id="mic-sensitivity"><option value="balanced">Automatic (balanced)</option><option value="high">High (quiet voice)</option><option value="low">Low (noisy room)</option></select>
-        </label>
-        <p class="device-note">Choose High if the microphone meter moves but Soulbot misses your words.</p>
+        <div class="mic-settings">
+          <h3>Microphone detection</h3>
+          <label class="setting-check"><input id="mic-auto-sensitivity" type="checkbox" checked> Automatically adjust sensitivity</label>
+          <label for="mic-sensitivity">Sensitivity <output id="mic-sensitivity-db" for="mic-sensitivity">Automatic</output>
+            <input id="mic-sensitivity" type="range" min="0" max="100" step="1" value="65" aria-label="Microphone detection sensitivity">
+          </label>
+          <div class="mic-test-meter" id="mic-test-meter">
+            <meter id="mic-test-level" min="0" max="1" value="0" aria-label="Live microphone level"></meter>
+            <span class="mic-threshold-marker" aria-hidden="true"></span>
+          </div>
+          <p id="mic-test-status" class="device-note" role="status">Microphone off. Test your microphone to compare your voice with the detection threshold.</p>
+          <button type="button" class="button button-secondary" id="mic-test-toggle">Test microphone</button>
+          <p class="device-note">The test does not record, transcribe, save or send audio. It stops automatically when you leave Settings.</p>
+          <label class="setting-check"><input id="noise-suppression" type="checkbox" checked> Local noise suppression</label>
+          <p id="noise-suppression-status" class="device-note">Uses the device's WebRTC noise reduction and echo cancellation when supported. No external service.</p>
+        </div>
         <label class="call-sounds-setting"><input id="call-sounds" type="checkbox" checked> Play start and end call sounds</label>
         <div class="devices">
           <label for="microphone">Microphone
