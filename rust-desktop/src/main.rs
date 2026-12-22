@@ -852,6 +852,7 @@ fn workspace(app: &AppHandle) -> tauri::Result<()> {
 
     let window = WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into()))
         .title("Soulbot")
+        .theme(Some(tauri::Theme::Dark))
         .inner_size(1120.0, 760.0)
         .min_inner_size(350.0, 475.0)
         .devtools(false)
@@ -880,6 +881,8 @@ fn workspace(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build()?;
+    #[cfg(windows)]
+    theme_native_caption(&window);
     let teardown = app.clone();
     let workspace_activity = Mutex::new(Some(workspace_activity));
     window.on_window_event(move |event| {
@@ -894,6 +897,30 @@ fn workspace(app: &AppHandle) -> tauri::Result<()> {
         }
     });
     Ok(())
+}
+
+// Keep native maximize, resize, snap and accessibility behavior. Windows 11 can
+// additionally tint the native caption; older systems retain the dark theme.
+#[cfg(windows)]
+fn theme_native_caption<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: *mut std::ffi::c_void, attribute: u32,
+            value: *const std::ffi::c_void, size: u32) -> i32;
+    }
+    const CAPTION_COLOR: u32 = 35; // DWMWA_CAPTION_COLOR
+    const TEXT_COLOR: u32 = 36;    // DWMWA_TEXT_COLOR
+    let Ok(hwnd) = window.hwnd() else { return };
+    let caption: u32 = 0x00141710; // COLORREF: #101714
+    let text: u32 = 0x00e5f2eb;    // COLORREF: #ebf2e5
+    for (attribute, color) in [(CAPTION_COLOR, caption), (TEXT_COLOR, text)] {
+        // HWND belongs to this window; value points to a live four-byte COLORREF.
+        // Unsupported attributes gracefully preserve the native system caption.
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd.0 as *mut std::ffi::c_void,
+                attribute, (&color as *const u32).cast(), 4);
+        }
+    }
 }
 
 fn stop_capture(app: &AppHandle) {

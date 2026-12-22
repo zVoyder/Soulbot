@@ -1,0 +1,31 @@
+'use strict';
+const fs=require('node:fs');
+const path=require('node:path');
+const assert=require('node:assert/strict');
+const test=require('node:test');
+const root=path.join(__dirname,'..');
+const html=fs.readFileSync(path.join(root,'web','index.html'),'utf8');
+const css=fs.readFileSync(path.join(root,'web','styles.css'),'utf8');
+const config=JSON.parse(fs.readFileSync(path.join(root,'tauri.conf.json'),'utf8'));
+test('full viewport frame and independent scroll panes supersede the centered max-width shell',()=>{
+  assert.match(css,/height:100vh;height:100dvh;min-height:0;max-width:none/);
+  assert.match(css,/grid-template-columns:var\(--rail-expanded\) minmax\(0,1fr\)/);
+  assert.match(css,/\.shell\[data-nav-mode="collapsed"\]\s*\{\s*grid-template-columns:var\(--rail-compact\) minmax\(0,1fr\)/);
+  assert.match(css,/\.sidebar-content \.workspace-nav\{flex:0 1 auto;min-height:0;overflow:auto/);
+  assert.match(css,/\.sidebar-content \.sidebar-footer\{position:static;flex:0 0 auto/);
+});
+test('Talk stage fills the remaining pane and anchors the presence between symmetric rows',()=>{
+  assert.match(html,/<div class="talk-bottom">\s*<div class="talk-actions"/);
+  assert.match(css,/#screen-talk \.talk-stage \{[\s\S]*?grid-template-rows:minmax\(108px,1fr\) auto minmax\(108px,1fr\)/);
+  assert.match(css,/#screen-talk \.talk-presence \{align-self:center/);
+  assert.match(css,/#screen-talk \.talk-bottom \{align-self:end/);
+});
+test('Discord uses the provided transparent local image; remote images remain excluded',()=>{
+  assert.match(html,/data-screen="discord"[^>]*>\s*<img[^>]*src="\.\/assets\/discord-logo.png"/);
+  assert.match(config.app.security.csp,/img-src 'self' data:;/);
+  const bytes=fs.readFileSync(path.join(root,'web','assets','discord-logo.png'));
+  assert.equal(bytes.subarray(1,4).toString(),'PNG');
+  assert.equal(bytes.readUInt32BE(16),512);
+  assert.equal(bytes.readUInt32BE(20),512);
+  assert.equal(bytes[25],6); // RGBA
+});
