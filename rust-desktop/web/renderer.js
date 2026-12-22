@@ -2,9 +2,9 @@
 
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
-  'microphone','output','device-note','talk','stop','clear','status-pill','status-label',
+  'microphone','output','device-note','talk','clear','status-pill','status-label',
   'status-message','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
-  'mute-mic','mute-control-label','toggle-captions','talk-captions-panel','talk-advanced','talk-status-summary',
+  'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
   'local-profile','local-profile-avatar','local-profile-name','local-profile-form','local-display-name','local-profile-feedback',
 ].map(id => [id, $(id)]));
@@ -36,7 +36,8 @@ const stageSummary={
   transcribing:'Understanding your words…',thinking:'Thinking about it…',synthesizing:'Finding my voice…',
   speaking:'Speaking',muted:'Microphone muted.',
 };
-let captionsVisible=getSelection('captions')==='enabled', voiceLevel=0;
+const captionsVisible=true;
+let voiceLevel=0;
 let captionFollow=true,captionAutoUntil=0;
 function setVoiceLevel(level) {
   const bounded=Math.max(0,Math.min(1,Number.isFinite(level)?level:0));
@@ -54,12 +55,16 @@ function show(stage, message) {
   ui['talk-status-summary'].textContent=stage==='error'?message:stageSummary[stage]||message;
   if(['idle','error','muted','warming','thinking','transcribing','synthesizing'].includes(stage)) setVoiceLevel(0);
   if(stage==='error')ui['talk-advanced'].open=true;
-  ui.talk.disabled = !api?.talk || !media?.getUserMedia || starting || !!capture;
-  ui.stop.disabled = !starting && !capture && !active && !playback;
-  ui['talk-control-label'].textContent = capture ? 'Active' : 'Talk';
+  const callActive=!!(starting||capture||active||playback);
+  ui.talk.disabled=!callActive&&(!api?.talk||!media?.getUserMedia);
+  ui.talk.dataset.callActive=String(callActive);
+  ui.talk.setAttribute('aria-label',callActive?'End call':'Start call');
+  ui.talk.title=callActive?'End call':'Start call';
+  ui['talk-control-label'].textContent=callActive?'End call':'Start call';
   ui['mute-mic'].disabled=!capture;
   ui['mute-mic'].setAttribute('aria-pressed',String(!!capture?.muted));
   ui['mute-mic'].setAttribute('aria-label',capture?.muted?'Unmute microphone':'Mute microphone');
+  ui['mute-mic'].title=capture?.muted?'Unmute microphone':'Mute microphone';
   ui['mute-control-label'].textContent=capture?.muted?'Unmute':'Mute';
 }
 function toggleMute() {
@@ -101,16 +106,10 @@ function scrollCaptionLatest(smooth=false){
   ui['caption-follow'].hidden=true;
 }
 function syncCaptions(){
-  ui['talk-captions-panel'].hidden=!captionsVisible;
-  ui['talk-live-caption'].hidden=!captionsVisible;
-  ui['talk-stage'].dataset.captions=String(captionsVisible);
-  ui['toggle-captions'].setAttribute('aria-pressed',String(captionsVisible));
-  if(captionsVisible){captionFollow=true;scrollCaptionLatest();}
-}
-function toggleCaptions(){
-  captionsVisible=!captionsVisible;
-  if(!captionsVisible)void cancelPreview(capture);
-  saveSelection('captions',captionsVisible?'enabled':'disabled');syncCaptions();
+  ui['talk-captions-panel'].hidden=false;
+  ui['talk-live-caption'].hidden=false;
+  ui['talk-stage'].dataset.captions='true';
+  captionFollow=true;scrollCaptionLatest();
 }
 
 function getSelection(key) {
@@ -734,15 +733,12 @@ async function start() {
   }
 }
 
-ui.talk.addEventListener('click', () => void start());
+ui.talk.addEventListener('click',()=>{if(starting||capture||active||playback)stopAll();else void start();});
 ui['mute-mic'].addEventListener('click',toggleMute);
-ui['toggle-captions'].addEventListener('click',toggleCaptions);
 ui['caption-scroll'].addEventListener('scroll',updateCaptionScroll,{passive:true});
 for(const type of ['wheel','touchstart','pointerdown','keydown'])ui['caption-scroll'].addEventListener(type,()=>{captionAutoUntil=0;},{passive:true});
 ui['caption-follow'].addEventListener('click',()=>{captionFollow=true;scrollCaptionLatest(true);});
 syncCaptions();
-ui.stop.addEventListener('pointerdown', event => { if (event.button === 0) stopAll(); });
-ui.stop.addEventListener('click', () => stopAll());
 function clearTranscript(){
   ui['transcript-list'].replaceChildren();
   ui['transcript-empty'].hidden = false;

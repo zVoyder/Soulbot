@@ -49,3 +49,13 @@ test('live captions are inside the central presence, not a separate panel below 
   assert.match(css,/\.caption-entries li\{[\s\S]*?animation:caption-arrival/);
   assert.doesNotMatch(html,/<section class="transcript talk-captions-panel"/);
 });
+
+
+test('Talk has exactly the call toggle and mute, with captions always present and no framing card',()=>{
+  const controls=html.slice(html.indexOf('class="talk-actions"'),html.indexOf('id="talk-advanced"'));
+  assert.equal((controls.match(/<button\b/g)||[]).length,2);
+  assert.match(controls,/id="talk"/);
+  assert.match(controls,/id="mute-mic"/);
+  assert.doesNotMatch(controls,/toggle-captions|id="stop"/);
+  assert.match(css,/#screen-talk \.talk-stage \{background:var\(--frame\);border:0;border-radius:0;box-shadow:none;/);
+});

@@ -305,15 +305,22 @@ test('voice presence follows microphone RMS, mute, actual playback and idle stat
   assert.equal(el.get('talk-stage').dataset.stage,'idle');
   assert.equal(el.get('voice-orb').dataset.level,'0.000');
 });
-test('captions toggle without opening the microphone',async()=>{
-  const shell=preview(async()=>undefined);
-  const el=shell.elements;
-  el.get('toggle-captions').dispatchEvent(new Event('click'));
+test('captions are always visible without opening the microphone',()=>{
+  const shell=preview(async()=>undefined),el=shell.elements;
   assert.equal(el.get('talk-captions-panel').hidden,false);
-  assert.equal(el.get('toggle-captions').attrs['aria-pressed'],'true');
-  el.get('toggle-captions').dispatchEvent(new Event('click'));
-  assert.equal(el.get('talk-captions-panel').hidden,true);
+  assert.equal(el.get('talk-stage').dataset.captions,'true');
   assert.equal(shell.calls.mic,0);
+});
+test('one call button starts capture and ends it without restarting on the same click',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:undefined),el=shell.elements;
+  el.get('talk').dispatchEvent(new Event('click'));await ticks();
+  assert.equal(el.get('talk').dataset.callActive,'true');
+  assert.equal(el.get('talk').attrs['aria-label'],'End call');
+  el.get('talk').dispatchEvent(new Event('click'));await ticks();
+  assert.equal(el.get('talk').dataset.callActive,'false');
+  assert.equal(el.get('talk').attrs['aria-label'],'Start call');
+  assert.equal(shell.calls.mic,1);
+  assert.equal(shell.calls.tracksStopped,true);
 });
 test('PCM fallback meters actual 16-bit sample amplitudes without modifying playback routing',()=>{
   const shell=preview(async()=>undefined);
@@ -344,7 +351,7 @@ test('manual sidebar collapse persists and narrow windows only temporarily force
   assert.equal(toggle.disabled,false);
 });
 
-test('interim captions use real bounded audio only while visible; throttle, final cancellation and stale results',async()=>{
+test('interim captions use real bounded audio; throttle, final cancellation and stale results',async()=>{
   let pending=[],cancelDone;
   const shell=preview(async (name,body)=>{
     if(name==='capture_begin')return 17;
@@ -355,9 +362,7 @@ test('interim captions use real bounded audio only while visible; throttle, fina
   await shell.start();await ticks();
   const speech=new Float32Array(512).fill(.08),silence=new Float32Array(512);
   shell.frames(speech,350);await ticks();
-  assert.equal(pending.length,0); // captions hidden
-  shell.elements.get('toggle-captions').dispatchEvent(new Event('click'));
-  shell.frames(speech,20);await ticks();
+  assert.equal(pending.length,1); // always-on captions
   assert.equal(pending.length,1);
   assert.equal(pending[0].body.captureId,17);
   assert.ok(pending[0].body.wav.length>2*16000*2&&pending[0].body.wav.length<=44+8*16000*2);
@@ -382,14 +387,13 @@ test('interim captions use real bounded audio only while visible; throttle, fina
   assert.notEqual(shell.elements.get('live-caption-speaker').textContent,'Interim · not saved');
 });
 
-test('muting or hiding captions cancels preview and stale data never becomes a final transcript',async()=>{
+test('muting cancels preview and stale data never becomes a final transcript',async()=>{
   let pending;
   const shell=preview(async(name,body)=>{
     if(name==='capture_begin')return 17;
     if(name==='caption_preview')return new Promise(resolve=>{pending={body,resolve};});
   });
   await shell.start();await ticks();
-  shell.elements.get('toggle-captions').dispatchEvent(new Event('click'));
   shell.frames(new Float32Array(512).fill(.08),300);await ticks();
   assert.ok(pending);
   shell.elements.get('mute-mic').dispatchEvent(new Event('click'));await ticks();
@@ -487,7 +491,6 @@ test('explicit whole-phrase WAV retains immediate playback while final stream fl
 test('caption stream allows scrolling old lines without snapping down, and Latest resumes following',async()=>{
   const shell=preview(async()=>undefined),el=shell.elements,view=el.get('caption-scroll');
   view.scrollHeight=600;view.clientHeight=120;view.scrollTop=480;
-  el.get('toggle-captions').dispatchEvent(new Event('click'));
   view.scrollTop=100;
   view.dispatchEvent(new Event('wheel'));
   view.dispatchEvent(new Event('scroll'));

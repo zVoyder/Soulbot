@@ -778,3 +778,37 @@ body { min-width:0; }
 }
 @keyframes caption-arrival{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:translateY(0)}}
 @media(prefers-reduced-motion:reduce){.caption-entries li{animation:none;}}
+
+
+/* No panel or outline around the companion: presence lives directly on the
+   workspace background, with only its own animated aura. */
+#screen-talk .talk-stage {background:var(--frame);border:0;border-radius:0;box-shadow:none;}
+#screen-talk .talk-stage .talk-actions{gap:12px;padding-block:4px 8px;}
+.talk-control {position:relative;width:52px;min-width:52px;height:52px;border-radius:50%;padding:0;display:grid;place-items:center;}
+.talk-control span {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;}
+.talk-call {background:#a9f4c8;color:#173a28;border-color:#a9f4c8;}
+.talk-call:not(:disabled):hover {background:#caffdd;border-color:#caffdd;}
+.talk-call[data-call-active="true"] {background:#b04c54;color:#fff4f4;border-color:#cf6970;}
+.talk-call[data-call-active="true"]:hover:not(:disabled){background:#c05a63;border-color:#f18a90;}
+.talk-call .call-icon-end,.talk-call[data-call-active="true"] .call-icon-start{display:none;}
+.talk-call[data-call-active="true"] .call-icon-end{display:block;}
+.caption-tools .caption-link:disabled{visibility:hidden;}
+@media(max-height:570px){.talk-control{height:46px;width:46px;min-width:46px;}}
+/* Empty captions do not reserve a large invisible box or displace Souly. */
+#screen-talk .talk-stage:has(#transcript-list:empty):not(:has([data-partial="true"])) .caption-scroll {
+  height:30px;mask-image:none;
+}
+#screen-talk .talk-stage:has(#transcript-list:empty):not(:has([data-partial="true"])) .caption-content {
+  padding:0 6px;justify-content:center;
+}
+#screen-talk .talk-stage:has(#transcript-list:empty):not(:has([data-partial="true"])) .caption-tools {display:none;}
+#screen-talk .talk-stage:has(#transcript-list:empty):not(:has([data-partial="true"])) .voice-orb {
+  width:min(100%,clamp(112px,34vh,300px),clamp(108px,42vw,300px));
+}
+#screen-talk .voice-orb{transition:transform .12s linear,width .19s ease;}
+@media(max-height:570px){
+  #screen-talk .talk-stage:has(#transcript-list:empty):not(:has([data-partial="true"])) .voice-orb {
+    width:min(100%,clamp(100px,28vh,195px),clamp(96px,38vw,195px));
+  }
+}
+@media(prefers-reduced-motion:reduce){#screen-talk .voice-orb{transition:none;}}
