@@ -249,10 +249,10 @@ static int sidecar_main(int argc,char **argv) {
     // request JSON has no paths, files, URLs, downloads or arbitrary device settings.
     if(argc!=5)return 64;
     std::string_view profile(argv[1]),device(argv[4]);
-    if((profile!="custom"&&profile!="base")||(device!="CPU"&&device!="CUDA0"&&device!="Vulkan0"))return 64;
+    if((profile!="custom"&&profile!="base")||(device!="CPU"&&device!="CUDA0"&&device!="Vulkan0"&&device!="Vulkan1"&&device!="auto"))return 64;
     qt_log_set(noLog,nullptr);
     qt_init_params p;qt_init_default_params(&p);
-    p.talker_path=argv[2];p.codec_path=argv[3];p.device=argv[4];p.max_batch=1;
+    p.talker_path=argv[2];p.codec_path=argv[3];p.device=device=="auto"?nullptr:argv[4];p.max_batch=1;
     auto *engine=qt_init(&p);
     if(!engine){errorFrame(0,"init-failed");return 66;}
     bool isBase=profile=="base";

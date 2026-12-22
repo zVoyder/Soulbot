@@ -18,7 +18,7 @@ Release CMake 4.5.1, GCC 14.2; CPU-only, 4 GGML inference threads; code compiled
 
 ## Sidecar contract and Windows build outline
 
-Host launches the immutable, digest-verified sidecar as a child process in private app-owned scratch with fixed `custom|base`, verified talker path, verified tokenizer path, and native device `CPU|CUDA0|Vulkan0`. Never expose these launch arguments as raw renderer inputs. No websocket/HTTP server is required. Clear parent env, isolate the local child, and restrict DLL search to staged dependencies in host packaging. Output is a trusted host-side protocol, not a shell string.
+Host launches the immutable, digest-verified sidecar as a child process in private app-owned scratch with fixed `custom|base`, verified talker path, verified tokenizer path, and native device `CPU|CUDA0|Vulkan0|Vulkan1|auto`. Never expose these launch arguments as raw renderer inputs. No websocket/HTTP server is required. Clear parent env, isolate the local child, and restrict DLL search to staged dependencies in host packaging. Output is a trusted host-side protocol, not a shell string.
 
 Inbound: u32 little-endian payload length (1..3,000,000); strict bounded JSON with positive safe-integer request ID. Custom operation: `{"id":1,"op":"speak","text":"...","language":"italian","speaker":"ryan"}`. Base mode uses `{"id":1,"op":"prepare","reference_text":"...","ref_pcm16le_hex":"..."}` (3–30 seconds of mono PCM16/24 kHz, optional empty transcript, 1500-byte transcript bound); DONE confirms the one child-local reference is ready. `{"id":2,"op":"speak_clone","text":"...","language":"auto"}` streams genuine PCM. `clear_reference` wipes the prepared reference; a replacement attempt clears the previous one before validation and failures do not preserve old references. No path, URL, serialized embeddings or latent import/export. Child restart loses the reference and the trusted host prepares it again from the owner-approved local WAV. Model arguments come only from the verified native catalogue. The old one-shot raw clone request is no longer the production protocol.
 
@@ -59,3 +59,19 @@ Using only a synthetic 3.52-second reference, the same native Q4 Base model gene
 The Rust transport is gated separately for Base: `SOULBOT_NATIVE_QWENTTS_BASE_TESTED=1` is valid only after real Windows Base preparation/synthesis qualification, and `SOULBOT_NATIVE_QWENTTS_BASE_VULKAN_TESTED=1` requires an actual matching GPU run. A selected cloned voice can use the installed qualified native Base package; the independently qualified official quality runtime remains a fallback choice when the native pack is not installed.
 
 Named CustomVoice regression with the cache-enabled bridge: first actual PCM 0.289 s, 9 chunks, 6.074 s total for 3.84 s of speech; malformed requests and restart still passed. The integrated Rust host was also exercised with real Base weights and a separate synthetic cue: warm+prepare 6.263 s, first reply 3.988 s to first PCM / 6.752 s total for 1.68 s, second reply 0.792 s / 3.859 s for 1.76 s; cancellation after first chunk 0.708 s, restart+reprepare 4.295 s. The Rust host sends large reference frames using a cancellation-aware bounded writer and never logs or persists embeddings. Six native transport tests cover framing, reuse, resampling, invalid references, cancellation, reprepare and stale responses. Windows argv now converts UTF-16 to UTF-8 before loading GGML filenames; this path needs Windows testing.
+
+## Windows CPU evidence
+
+Exact pinned native CPU sidecar with verified 0.6B CustomVoice Q4 plus shared
+codec: cold ready 0.688 s, first PCM 0.125 s, 10 actual chunks, 4.578 s wall for
+5.04 s of synthetic speech (RTF .9083), cancellation+child stop 0.344 s,
+restart ready 0.750 s. Verified 1.7B Q4 Base with synthetic reference: cold
+ready 0.859 s; ICL prepare 0.515 s; first reply first PCM 2.313 s,
+5.016 s wall for 2.4 s; second cached reply first PCM .407 s, 2.657 s wall
+for 2.0 s. Cancel after first PCM/kill .781 s, restart ready .782 s and
+confirmed prepared state lost. These samples are not a guarantee of fluent
+real-time Base output. No user audio was accessed. The actual Windows CPU
+engine and GPU candidate will be distributed in independent runtime trees.
+The `auto` device is available for the separately qualified GPU build; upstream
+selects the discrete GPU first instead of assuming Vulkan0. Explicit CPU remains
+available without the Vulkan loader or SDK.

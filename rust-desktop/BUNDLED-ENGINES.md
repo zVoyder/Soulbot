@@ -29,3 +29,22 @@ Select installed STT and TTS packages from the checksum-verified model catalogue
 ## Verification boundary
 
 The previously reported Windows native engine smoke covered Whisper/llama from their pinned archives and the pinned source-built Piper; Piper returned float32 WAV with Paola and Soulbot's PCM normalization protects playback. Such staging is not the final installer. The standalone resolver tests build filesystem fixtures and test path/PE checks without running a binary; the Windows-specific reparse checks also compile for the MSVC target. Before enabling the release overlay, verify the staging inventory, bundled resolver on a fresh installed Windows x64 app, and real model-backed transcription, chat, and voice without any engine or model environment variables. Test unsupported CPU/system-runtime behavior and uninstall/reinstall without deleting user models or profiles unless requested. Keep the download unpublished until those gates and dependency licensing checks pass.
+
+## Native Qwen engines and optional accelerator
+
+Stage two separate source-qualified directories: `engines/qwentts` (CPU-only)
+and `engines/qwentts-vulkan` (Vulkan plus CPU support, optional). Do not combine
+DLL trees. Both use `soulbot-qwentts-sidecar.exe` and their own matching qwen,
+ggml, ggml-base and ggml-cpu DLLs; the Vulkan directory additionally requires
+its matching GGML Vulkan backend where built as a DLL. Collect only reviewed
+transitive app-local redistributables, corresponding source notices and build
+provenance. Do not copy the graphics driver or install a Vulkan SDK on the end
+user's system. The native CPU runtime is independent, so failure to load the
+Vulkan runtime or driver cannot break CPU Talk.
+
+The accelerated child uses qwentts' `auto` backend mode; the pinned GGML
+`ggml_backend_init_best()` chooses a discrete GPU first, then an integrated GPU,
+then CPU. Only expose accelerators after real Windows GPU inference and
+cancellation tests; do not assume `Vulkan0` is a discrete card. A failed
+accelerated request may retry on CPU only before any PCM has been delivered.
+The separately gated Native Base package uses the same isolated structure.

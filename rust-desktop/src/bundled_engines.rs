@@ -18,6 +18,7 @@ pub struct EnginePaths {
     pub llama: PathBuf,
     pub llama_accelerated: Option<PathBuf>,
     pub native_tts:Option<PathBuf>,
+    pub native_tts_accelerated:Option<PathBuf>,
     pub piper: PathBuf,
 }
 
@@ -79,7 +80,10 @@ impl EnginePaths {
         // acceleration tree must never block the known CPU engine.
         let llama_accelerated=engine(&engines,"llama-vulkan","llama-server.exe","llama-server Vulkan").ok();
         let native_tts=engine(&engines,"qwentts","soulbot-qwentts-sidecar.exe","Native Qwen speech").ok();
-        Ok(Self { whisper, llama, llama_accelerated, native_tts,piper })
+        // Keep native CPU and Vulkan dependencies isolated: an absent Vulkan
+        // loader must not make the CPU-only DLL tree unloadable.
+        let native_tts_accelerated=engine(&engines,"qwentts-vulkan","soulbot-qwentts-sidecar.exe","Native Qwen speech Vulkan").ok();
+        Ok(Self { whisper, llama, llama_accelerated, native_tts,native_tts_accelerated,piper })
     }
 }
 
@@ -255,6 +259,21 @@ mod tests {
         assert_eq!(paths.piper, f.0.join("engines/piper/piper_exe.exe"));
     }
 
+    #[test]
+    fn optional_native_gpu_tree_never_breaks_cpu_tree(){
+        let f=Fixture::new();f.complete();
+        f.put("engines/qwentts/soulbot-qwentts-sidecar.exe",&fixture_image(false));
+        f.put("engines/qwentts/qwen.dll",&fixture_image(true));
+        let cpu=EnginePaths::from_resources(&f.0).unwrap();
+        assert!(cpu.native_tts.is_some());assert!(cpu.native_tts_accelerated.is_none());
+        f.put("engines/qwentts-vulkan/soulbot-qwentts-sidecar.exe",&fixture_image(false));
+        f.put("engines/qwentts-vulkan/qwen.dll",&fixture_image(true));
+        let both=EnginePaths::from_resources(&f.0).unwrap();
+        assert_ne!(both.native_tts,both.native_tts_accelerated);
+        f.put("engines/qwentts-vulkan/qwen.dll",b"broken");
+        let fallback=EnginePaths::from_resources(&f.0).unwrap();
+        assert!(fallback.native_tts.is_some());assert!(fallback.native_tts_accelerated.is_none());
+    }
     #[test]
     fn fails_closed_for_missing_fixed_executable_sibling_or_data() {
         let f = Fixture::new();

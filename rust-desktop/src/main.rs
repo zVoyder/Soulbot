@@ -189,7 +189,7 @@ fn configured_engines(resources: Option<&Path>) -> Result<EnginePaths, String> {
     let llama = development_file("SOULBOT_LLAMA_BIN")?;
     let piper = development_file("SOULBOT_PIPER_BIN")?;
     if let (Some(whisper), Some(llama), Some(piper)) = (&whisper, &llama, &piper) {
-        return Ok(EnginePaths { whisper: whisper.clone(), llama: llama.clone(), llama_accelerated:None,native_tts:None,piper: piper.clone() });
+        return Ok(EnginePaths { whisper: whisper.clone(), llama: llama.clone(), llama_accelerated:None,native_tts:None,native_tts_accelerated:None,piper: piper.clone() });
     }
     let packaged = EnginePaths::from_resources(resources.ok_or(
         "The Soulbot engine resources could not be located. Repair the installation."
@@ -199,6 +199,7 @@ fn configured_engines(resources: Option<&Path>) -> Result<EnginePaths, String> {
         llama_accelerated:if llama.is_some(){None}else{packaged.llama_accelerated},
         llama: llama.unwrap_or(packaged.llama),
         native_tts:packaged.native_tts,
+        native_tts_accelerated:packaged.native_tts_accelerated,
         piper: piper.unwrap_or(packaged.piper),
     })
 }
@@ -275,7 +276,7 @@ impl NativeVoice{
         let (executable,talker,codec,cache)=library.native_engine(cancel)?;
         let config=|device|NativeTtsConfig{executable:executable.clone(),talker:talker.clone(),codec:codec.clone(),cache:cache.clone(),device};
         let accelerated=if option_env!("SOULBOT_NATIVE_QWENTTS_VULKAN_TESTED")==Some("1"){
-            NativeTtsWorker::new(config(NativeDevice::Vulkan)).ok()
+            library.native_vulkan_executable().and_then(|exe|{let mut gpu=config(NativeDevice::Vulkan);gpu.executable=exe;NativeTtsWorker::new(gpu).ok()})
         }else{None};
         Ok(Self{cpu:NativeTtsWorker::new(config(NativeDevice::Cpu))?,accelerated,acceleration_failed:AtomicBool::new(false),speaker:Some(speaker)})
     }
@@ -283,7 +284,7 @@ impl NativeVoice{
         let (executable,talker,codec,cache)=library.native_base_engine(cancel)?;
         let config=|device|NativeTtsConfig{executable:executable.clone(),talker:talker.clone(),codec:codec.clone(),cache:cache.clone(),device};
         let accelerated=if option_env!("SOULBOT_NATIVE_QWENTTS_BASE_VULKAN_TESTED")==Some("1"){
-            NativeTtsWorker::new_base(config(NativeDevice::Vulkan),wav,transcript).ok()
+            library.native_vulkan_executable().and_then(|exe|{let mut gpu=config(NativeDevice::Vulkan);gpu.executable=exe;NativeTtsWorker::new_base(gpu,wav,transcript).ok()})
         }else{None};
         Ok(Self{cpu:NativeTtsWorker::new_base(config(NativeDevice::Cpu),wav,transcript)?,accelerated,acceleration_failed:AtomicBool::new(false),speaker:None})
     }
@@ -457,7 +458,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
             }
         },
     })};
-    let EnginePaths { whisper: whisper_executable, llama: llama_executable, llama_accelerated,native_tts:_,piper: piper_executable } =
+    let EnginePaths { whisper: whisper_executable, llama: llama_executable, llama_accelerated,native_tts:_,native_tts_accelerated:_,piper: piper_executable } =
         configured_engines(engine_resources.as_deref())?;
     // Interim captions use an independent process, never cancel or unload the
     // selected Qwen ASR worker when the final utterance arrives. A previously

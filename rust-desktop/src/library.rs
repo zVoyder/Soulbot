@@ -45,6 +45,7 @@ pub struct Library {
     models_dir: PathBuf,
     speech: ManagedSpeech,
     native_bin:Option<PathBuf>,
+    native_accelerated:Option<PathBuf>,
     native_cache:PathBuf,
     voices:Mutex<VoiceStore>,
     downloads: Mutex<HashMap<String, Download>>,
@@ -70,15 +71,17 @@ impl Library {
     pub fn open(root: PathBuf, resources:Option<PathBuf>) -> Result<Self, String> {
         let mut profiles=ProfileStore::open(root.join("characters.json"))?;
         profiles.seed_souly(include_bytes!("../assets/soul-mascot.png"))?;
+        let engines=resources.as_ref().and_then(|path|EnginePaths::from_resources(path).ok());
         let native_bin=if option_env!("SOULBOT_NATIVE_QWENTTS_TESTED")==Some("1"){
-            resources.as_ref().and_then(|path|EnginePaths::from_resources(path).ok()).and_then(|paths|paths.native_tts)
+            engines.as_ref().and_then(|paths|paths.native_tts.clone())
         }else{None};
+        let native_accelerated=engines.and_then(|paths|paths.native_tts_accelerated);
         Ok(Self {
             profiles: Mutex::new(profiles),
             catalogue: ModelCatalogue::bundled().map_err(|e| e.to_string())?,
             models_dir: root.join("models"),
             speech: ManagedSpeech::new(root.join("speech-providers"),resources),
-            native_bin,native_cache:root.join("native-speech-cache"),
+            native_bin,native_accelerated,native_cache:root.join("native-speech-cache"),
             voices:Mutex::new(VoiceStore::new(root.join("voice-studio"))),
             downloads: Mutex::default(),
             failures: Mutex::default(),
@@ -170,6 +173,7 @@ impl Library {
     pub fn native_engine(&self,cancel:&AtomicBool)->Result<(PathBuf,PathBuf,PathBuf,PathBuf),String>{
         self.native_engine_pack(NATIVE_TTS_PACK,cancel)
     }
+    pub fn native_vulkan_executable(&self)->Option<PathBuf>{self.native_accelerated.clone()}
     pub fn native_base_engine(&self,cancel:&AtomicBool)->Result<(PathBuf,PathBuf,PathBuf,PathBuf),String>{
         if !self.native_base_ready(){return Err("Install the qualified Native Base clone package first.".into());}
         self.native_engine_pack(NATIVE_BASE_PACK,cancel)

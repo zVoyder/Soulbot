@@ -23,7 +23,7 @@ const SPEECH_TIMEOUT: Duration = Duration::from_secs(120);
 pub enum NativeDevice { Cpu, Vulkan, Cuda }
 impl NativeDevice {
     fn as_arg(self) -> &'static str {
-        match self { Self::Cpu => "CPU", Self::Vulkan => "Vulkan0", Self::Cuda => "CUDA0" }
+        match self { Self::Cpu => "CPU", Self::Vulkan => "auto", Self::Cuda => "CUDA0" }
     }
 }
 #[derive(Clone, Debug)]

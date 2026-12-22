@@ -45,6 +45,37 @@
       ],
       "stage": "Source-build official libpiper, map its complete CMake install prefix bin contents into engines/piper, and preserve separate redistribution notices and corresponding source.",
       "license": "GPL-3.0-or-later"
+    },
+    {
+      "id": "qwentts",
+      "source": "https://github.com/ServeurpersoCom/qwentts.cpp/tree/f7e9ad57e01b2fb6a3f55785d683e09a19cc0153",
+      "commit": "f7e9ad57e01b2fb6a3f55785d683e09a19cc0153",
+      "ggmlCommit": "9b044a1dabb929ba14444fab3fdff5ddebe067ee",
+      "license": "MIT (Qwen model packs independently Apache-2.0)",
+      "resourceExecutable": "engines/qwentts/soulbot-qwentts-sidecar.exe",
+      "requiredSiblings": [
+        "qwen.dll",
+        "ggml.dll",
+        "ggml-base.dll",
+        "ggml-cpu.dll"
+      ],
+      "stage": "Optional, independently qualified source build. CPU-only executable and matching dependencies; separate from Vulkan tree for fallback on systems without GPU or Vulkan loader. Preserve audited MSVC/OpenMP redistributables and source notices, verify every staged SHA."
+    },
+    {
+      "id": "qwentts-vulkan",
+      "source": "https://github.com/ServeurpersoCom/qwentts.cpp/tree/f7e9ad57e01b2fb6a3f55785d683e09a19cc0153",
+      "commit": "f7e9ad57e01b2fb6a3f55785d683e09a19cc0153",
+      "ggmlCommit": "9b044a1dabb929ba14444fab3fdff5ddebe067ee",
+      "license": "MIT (Qwen model packs independently Apache-2.0)",
+      "resourceExecutable": "engines/qwentts-vulkan/soulbot-qwentts-sidecar.exe",
+      "requiredSiblings": [
+        "qwen.dll",
+        "ggml.dll",
+        "ggml-base.dll",
+        "ggml-cpu.dll",
+        "ggml-vulkan.dll"
+      ],
+      "stage": "Optional, independently qualified source build. Use Vulkan backend plus CPU, private process-local SDK on builder only; never bundle the graphics driver or SDK. Separate from CPU tree. Preserve audited MSVC/OpenMP redistributables and source notices, verify every staged SHA."
     }
   ],
   "models": "No weights, voices, downloads, credentials or user data in this resource tree."
