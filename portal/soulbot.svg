@@ -1,7 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-labelledby="title">
-  <title id="title">Soulbot</title>
-  <rect x="2" y="2" width="60" height="60" rx="17" fill="#152720" stroke="#54826c" stroke-width="2"/>
-  <path d="M47 29c0 8.3-6.7 15-15 15h-5l-8 6 1.6-10.4A15 15 0 1 1 47 29Z" fill="none" stroke="#a9f4c8" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.7"/>
-  <path d="M34 19c.9 5-6.1 6.8-6.1 12.2a5.7 5.7 0 0 0 11.4 0c0-2.1-.9-3.7-2.7-5-.1 2.2-1.6 3.2-2.8 3.4 1.8-3.1 2-6.2.2-10.6Z" fill="#a9f4c8"/>
-  <circle cx="47" cy="17" r="2.8" fill="#ffd89a"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
+<title id="title">Soulbot</title>
+<desc id="description">A single mint-colored upward flame with two dark eyes on a transparent background.</desc>
+<path d="M118 23c30 17 51 46 48 78 14-7 22-20 21-40 26 23 39 48 37 78-3 50-42 85-97 85-53 0-91-34-94-80-2-29 12-51 37-73 21-18 40-31 48-48Z" fill="#a9f4c8" stroke="#317b67" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<defs><linearGradient id="eye" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#293b34"/><stop offset="0.62" stop-color="#101715"/><stop offset="1" stop-color="#0d1110"/></linearGradient></defs>
+<g fill="url(#eye)"><path d="M96 123c11 0 17 10 17 22 0 13-7 22-17 22s-17-9-17-22c0-12 6-22 17-22Z"/><path d="M153 123c11 0 17 10 17 22 0 13-7 22-17 22s-17-9-17-22c0-12 6-22 17-22Z"/></g>
+<g fill="#f4fff9"><ellipse cx="91" cy="137" rx="3.8" ry="4.7"/><ellipse cx="148" cy="137" rx="3.8" ry="4.7"/></g>
 </svg>

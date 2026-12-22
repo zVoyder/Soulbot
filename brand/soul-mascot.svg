@@ -4,4 +4,5 @@
 <path d="M118 23c30 17 51 46 48 78 14-7 22-20 21-40 26 23 39 48 37 78-3 50-42 85-97 85-53 0-91-34-94-80-2-29 12-51 37-73 21-18 40-31 48-48Z" fill="#a9f4c8" stroke="#317b67" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
 <defs><linearGradient id="eye" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#293b34"/><stop offset="0.62" stop-color="#101715"/><stop offset="1" stop-color="#0d1110"/></linearGradient></defs>
 <g fill="url(#eye)"><path d="M96 123c11 0 17 10 17 22 0 13-7 22-17 22s-17-9-17-22c0-12 6-22 17-22Z"/><path d="M153 123c11 0 17 10 17 22 0 13-7 22-17 22s-17-9-17-22c0-12 6-22 17-22Z"/></g>
+<g fill="#f4fff9"><ellipse cx="91" cy="137" rx="3.8" ry="4.7"/><ellipse cx="148" cy="137" rx="3.8" ry="4.7"/></g>
 </svg>
