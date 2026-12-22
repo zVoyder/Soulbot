@@ -381,7 +381,8 @@ impl NativeTtsWorker {
     pub fn synthesize_stream(&self, text: &str, language: &str, speaker: &str,
         cancel: &AtomicBool, mut emit: impl FnMut(Vec<u8>) -> Result<(), String>) -> Result<(), String> {
         check_cancel(cancel)?;
-        let text = text.trim();
+        let spoken=crate::talk::normalize_spoken_text(text);
+        let text=spoken.as_str();
         let speaker = speaker.to_ascii_lowercase();
         if self.reference.is_some(){ return Err("Use the prepared cloned voice for this worker.".into()); }
         let language = if language.trim().is_empty() { "auto" } else { language };
@@ -402,7 +403,8 @@ impl NativeTtsWorker {
     }
     pub fn synthesize_clone_stream(&self,text:&str,language:&str,cancel:&AtomicBool,mut emit:impl FnMut(Vec<u8>)->Result<(),String>)->Result<(),String>{
         check_cancel(cancel)?;
-        let text=text.trim();
+        let spoken=crate::talk::normalize_spoken_text(text);
+        let text=spoken.as_str();
         if self.reference.is_none()||text.is_empty()||text.len()>800||text.chars().any(char::is_control)||
            !matches!(language,"auto"|"chinese"|"english"|"japanese"|"korean"|"german"|"french"|"russian"|"portuguese"|"spanish"|"italian"){
             return Err("Invalid native cloned speech request.".into());

@@ -66,6 +66,22 @@ fn add_prompt_message(prompt:&mut Vec<ChatMessage>,message:ChatMessage) {
     }
     prompt.push(message);
 }
+/// Generated chat can contain paragraph breaks, tabs or non-printing
+/// controls. Speech engines accept a single printable text fragment. Keep
+/// semantic words and punctuation intact, replacing separators with one space.
+pub(crate) fn normalize_spoken_text(text:&str)->String{
+    let mut result=String::with_capacity(text.len());
+    let mut space=false;
+    for ch in text.chars(){
+        if ch.is_whitespace()||ch.is_control(){
+            if !result.is_empty(){space=true;}
+        }else{
+            if space{result.push(' ');space=false;}
+            result.push(ch);
+        }
+    }
+    result
+}
 fn phrase_boundary(text:&str,early_clause:bool)->Option<usize>{
     let mut last_space=None;
     let mut count=0;
@@ -168,12 +184,13 @@ impl TalkCoordinator {
                 let mut delivered=String::new();
                 let mut synth=|text:&str|->Result<(),String>{
                     let text=text.trim();
-                    if text.is_empty(){return Ok(());}
+                    let spoken=normalize_spoken_text(text);
+                    if spoken.is_empty(){return Ok(());}
                     self.verify(&job).map_err(|e|e.to_string())?;
                     if streamed_chunks==0{notify(TalkStage::Speaking,"");}
                     let first=streamed_chunks;
                     let mut phrase_bytes=0usize;
-                    runtime.synthesize_stream(text,job.flags(),&mut |wav|{
+                    runtime.synthesize_stream(&spoken,job.flags(),&mut |wav|{
                         self.verify(&job).map_err(|e|e.to_string())?;
                         validate_wave(wav).map_err(|e|e.to_string())?;
                         phrase_bytes=phrase_bytes.checked_add(wav.len()).filter(|n|*n<=8*1024*1024)
@@ -258,7 +275,9 @@ impl TalkCoordinator {
                 return Ok(TalkReply{transcript,reply,wav:Vec::new()});
             }
             notify(TalkStage::Speaking,"");
-            let wav=runtime.synthesize(&reply,job.flags());
+            let spoken=normalize_spoken_text(&reply);
+            if spoken.is_empty(){notify(TalkStage::Idle,"");return Ok(TalkReply{transcript,reply,wav:Vec::new()});}
+            let wav=runtime.synthesize(&spoken,job.flags());
             self.verify(&job)?;
             let wav=wav.map_err(TalkError::Engine)?;
             validate_wave(&wav)?;
@@ -313,6 +332,11 @@ mod early_clause_tests{
         let text="Questa è una prima parte ragionata e naturale, mentre il resto arriva.";
         assert_eq!(&text[..phrase_boundary(text,true).unwrap()],"Questa è una prima parte ragionata e naturale,");
         assert_eq!(phrase_boundary(text,false),Some(text.len()));
+    }
+    #[test]fn spoken_normalization_preserves_unicode_words_and_punctuation(){
+        assert_eq!(normalize_spoken_text("  Ciao!\n\nSono Denis,\tcome stai?\r\nParliamo di città e 日本語. "), "Ciao! Sono Denis, come stai? Parliamo di città e 日本語.");
+        assert_eq!(normalize_spoken_text("\n\t"),"");
+        assert_eq!(normalize_spoken_text("ciao\u{0000}mondo"),"ciao mondo");
     }
     #[test]fn unfinished_decimal_is_not_a_clause(){
         let text="Il valore esatto della misurazione di prova è 3,";

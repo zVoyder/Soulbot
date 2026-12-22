@@ -820,7 +820,8 @@ impl LlamaRuntime {
         transcript:Option<&str>,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),EngineError>)->Result<(),EngineError>{
         use base64::{Engine as _,engine::general_purpose::STANDARD};
         check_cancel(cancel)?;
-        let text=text.trim();
+        let spoken=crate::talk::normalize_spoken_text(text);
+        let text=spoken.as_str();
         let fmt=crate::validate_wave(reference).map_err(|_|EngineError::InvalidInput("Invalid local voice reference."))?;
         if self.audio_projector.is_none()||fmt.channels!=1||!matches!(fmt.sample_rate,16000|24000)
             ||fmt.frames<3*fmt.sample_rate as usize||fmt.frames>30*fmt.sample_rate as usize
