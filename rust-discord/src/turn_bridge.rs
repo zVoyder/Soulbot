@@ -39,6 +39,9 @@ pub trait VoiceTurnEvents: Send + Sync + 'static {
     /// Recheck `authorization.consent_now()` before committing a transcript.
     /// Live-only speech may be observed in memory but never archived.
     fn transcript(&self, _authorization: &VoiceFrame, _text: &str) {}
+    fn hosted_transcript(&self,authorization:&VoiceFrame,text:&str,_revision:u64){
+        self.transcript(authorization,text);
+    }
     /// A fixed, content-free reason for a consented turn that could not reply.
     fn failure(&self, _reason: VoiceTurnFailure) {}
 }
@@ -51,6 +54,7 @@ impl VoiceTurnFailure{
     }}
 }
 
+#[derive(Clone)]
 pub struct VoiceTurnConfig {
     pub character_name: String,
     pub soul: String,
@@ -521,12 +525,56 @@ fn evaluate(
 /// Starts the local turn loop. The task terminates when the associated gateway
 /// drops its receiver producer. It never allows simultaneous engine jobs and
 /// only retains a bounded transient history for the same speaker and route.
+pub struct HostedVoice {
+    pub revision:u64,
+    pub runtime: Arc<dyn TalkRuntime>,
+    pub config: VoiceTurnConfig,
+    pub live: Arc<AtomicBool>,
+}
+
+struct FencedEvents { events:Arc<dyn VoiceTurnEvents>, live:Arc<AtomicBool>, revision:u64 }
+impl VoiceTurnEvents for FencedEvents {
+    fn stage(&self,speaker:Snowflake,stage:TalkStage){
+        if self.live.load(Ordering::Acquire){self.events.stage(speaker,stage);}
+    }
+    fn transcript(&self,frame:&VoiceFrame,text:&str){
+        if self.live.load(Ordering::Acquire){self.events.hosted_transcript(frame,text,self.revision);}
+    }
+}
 pub async fn run(
-    mut frames: Receiver<VoiceFrame>,
-    endpoint: VoiceEndpoint,
-    runtime: Arc<dyn TalkRuntime>,
-    events: Arc<dyn VoiceTurnEvents>,
-    config: VoiceTurnConfig,
+    mut frames: Receiver<VoiceFrame>, endpoint: VoiceEndpoint, runtime: Arc<dyn TalkRuntime>,
+    events: Arc<dyn VoiceTurnEvents>, config: VoiceTurnConfig,
+) {
+    run_persona(&mut frames, endpoint, runtime, events, config, None).await;
+}
+
+/// Switch the persona, not the gateway, voice route, or persisted consent.
+pub async fn run_hosted(
+    mut frames: Receiver<VoiceFrame>, endpoint: VoiceEndpoint, events: Arc<dyn VoiceTurnEvents>,
+    mut persona: tokio::sync::watch::Receiver<Option<Arc<HostedVoice>>>,
+) {
+    loop {
+        let current=persona.borrow_and_update().clone();
+        if let Some(person)=current.filter(|p|p.live.load(Ordering::Acquire)) {
+            while frames.try_recv().is_ok() {}
+            let fenced=Arc::new(FencedEvents{events:Arc::clone(&events),live:Arc::clone(&person.live),revision:person.revision});
+            run_persona(&mut frames,endpoint.clone(),Arc::clone(&person.runtime),fenced,
+                person.config.clone(),Some(&mut persona)).await;
+            if frames.is_closed(){return;}
+        } else {
+            tokio::select! {
+                biased;
+                result=persona.changed()=>{if result.is_err(){return;}},
+                frame=frames.recv()=>{if frame.is_none(){return;}},
+            }
+        }
+    }
+}
+
+async fn run_persona(
+    frames: &mut Receiver<VoiceFrame>, endpoint: VoiceEndpoint, runtime: Arc<dyn TalkRuntime>,
+    events: Arc<dyn VoiceTurnEvents>, config: VoiceTurnConfig,
+    mut persona: Option<&mut tokio::sync::watch::Receiver<Option<Arc<HostedVoice>>>>,
 ) {
     let config = Arc::new(config);
     let mut scheduler = tokio::time::interval(TICK);
@@ -544,6 +592,13 @@ pub async fn run(
     loop {
         tokio::select! {
             biased;
+
+            _ = async {
+                match persona.as_deref_mut() {
+                    Some(change)=>{let _=change.changed().await;},
+                    None=>std::future::pending::<()>().await,
+                }
+            } => break,
 
             _ = scheduler.tick() => {
                 let now = Instant::now();

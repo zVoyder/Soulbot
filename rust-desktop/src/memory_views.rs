@@ -142,7 +142,7 @@ pub(crate) fn open(_cache:&Path,_persona_id:&str,_view:MemoryView,_markdown:&str
 #[cfg(test)]
 mod tests{
     use super::*;
-    #[test]fn markdown_is_literal(){let mut x=header(MemoryView::Primary,"# Character");literal(&mut x,"![remote](https://example.invalid/a)\n# prompt\n<script>");assert!(x.contains("    ![remote]"));assert!(x.contains("\n    # prompt\n    <script>"));assert!(!x.contains("\n# prompt"));assert!(MemoryView::parse("../primary").is_err());}
+    #[test]fn markdown_is_literal(){let mut x=header(MemoryView::Primary,"# Companion");literal(&mut x,"![remote](https://example.invalid/a)\n# prompt\n<script>");assert!(x.contains("    ![remote]"));assert!(x.contains("\n    # prompt\n    <script>"));assert!(!x.contains("\n# prompt"));assert!(MemoryView::parse("../primary").is_err());}
     #[test]fn utc_dates(){assert_eq!(utc_date(0),"1970-01-01 UTC");assert_eq!(utc_date(1735689600),"2025-01-01 UTC");assert_eq!(utc_date(-1),"Date unavailable");}
     #[test]fn unsafe_identity_is_rejected(){for id in ["","../a","a/b","a\\b","x:y"]{assert!(checked_id(id).is_err());}}
     #[test]fn snapshot_refresh_and_purge(){

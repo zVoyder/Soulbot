@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
-  'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','status-pill','status-label',
+  'microphone','output','device-note','talk','talk-discord-state','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','status-pill','status-label',
   'status-message','latency-breakdown','speech-engine-label','voice-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
@@ -287,14 +287,40 @@ let capture, active, playback, generation = 0, starting = false, outputRevision 
 let speechEngineNative=false;
 const supportsCompanion=typeof api?.companionPrepare==='function'&&typeof api?.companionCancel==='function';
 let companionPhase=supportsCompanion?'cold':'ready',companionNonce=null,workspaceTalk=true,prewarmTimer=null;
-let prewarmSequence=0;
+let prewarmSequence=0,discordStatus=null,discordHandoff=false;
+function discordPresentation(){
+  const s=discordStatus;
+  if(!s||!['starting','gatewayTaskRunning','stopping'].includes(s.phase))return null;
+  if(s.phase==='stopping')return 'Disconnecting from Discord…';
+  if(s.switchingCompanion||discordHandoff)return 'Switching Companion…';
+  if(s.companionUnavailable)return 'Companion unavailable. Check its packages or switch to another Companion.';
+  if(s.phase==='starting')return 'Connecting to Discord…';
+  if(s.hostingSelected&&s.voiceJoined)return 'Online on Discord';
+  if(s.hostingSelected)return 'Hosting on Discord · use /join to enter voice.';
+  return 'Discord hosting is active. Stop hosting to start a local call.';
+}
+window.addEventListener('soulbot:discord-status',event=>{
+  const before=discordStatus;
+  discordStatus=event.detail;discordHandoff=false;
+  if(before?.personaRevision!==discordStatus?.personaRevision||before?.voiceJoined!==discordStatus?.voiceJoined){clearTranscript();}
+  const status=discordPresentation();
+  if(status){cancelCompanion();show('discord',status);}
+  else if(before&&before.phase!=='off'){show('idle','Microphone off.');if(workspaceTalk)void prepareCompanion();}
+});
+api?.onDiscordCaption?.(caption=>{
+  const s=discordStatus;
+  if(!workspaceTalk||discordHandoff||!s?.hostingSelected||!s.voiceJoined||s.switchingCompanion||s.companionUnavailable||
+      s.phase!=='gatewayTaskRunning'||!s.personaRevision||caption?.personaRevision!==s.personaRevision)return;
+  const name=typeof caption.speakerName==='string'&&caption.speakerName.trim()?caption.speakerName.trim().slice(0,64):'Speaker '+String(caption.speaker);
+  append('discord',caption.text,'Discord · '+name);
+});
 function cancelCompanion(){
   if(prewarmTimer!==null){clearTimeout(prewarmTimer);prewarmTimer=null;}
   const nonce=companionNonce;companionNonce=null;companionPhase=supportsCompanion?'cold':'ready';
   if(nonce)void api.companionCancel({nonce}).catch(()=>undefined);
 }
 async function prepareCompanion(){
-  if(!supportsCompanion||!workspaceTalk||starting||capture||active||playback||companionPhase==='loading'||companionPhase==='ready')return;
+  if(discordPresentation()||!supportsCompanion||!workspaceTalk||starting||capture||active||playback||companionPhase==='loading'||companionPhase==='ready')return;
   cancelCompanion();
   const nonce='prewarm-'+(typeof crypto?.randomUUID==='function'?crypto.randomUUID():Date.now().toString(36)+'-'+(++prewarmSequence));
   companionNonce=nonce;companionPhase='loading';
@@ -330,6 +356,8 @@ function setVoiceLevel(level) {
   if(ui['voice-orb']) ui['voice-orb'].dataset.level=voiceLevel.toFixed(3);
 }
 function show(stage, message) {
+  const discord=discordPresentation();
+  if(discord){stage='discord';message=discord;}
   if(capture?.muted && ['listening','recording'].includes(stage)){stage='muted';message='Microphone muted. Unmute to speak.';}
   ui['status-pill'].dataset.stage = stage;
   ui['status-label'].textContent = stages[stage] || stage;
@@ -340,7 +368,10 @@ function show(stage, message) {
   if(['idle','error','prepare-error','preparing','ready','muted','warming','thinking','transcribing','synthesizing'].includes(stage)) setVoiceLevel(0);
   if(stage==='error')ui['talk-advanced'].open=true;
   const callActive=!!(starting||capture||active||playback);
-  ui.talk.disabled=!callActive&&(!api?.talk||!media?.getUserMedia||companionPhase==='loading');
+  ui.talk.hidden=!!discord;
+  ui['mute-mic'].hidden=!!discord;
+  if(ui['talk-discord-state']){ui['talk-discord-state'].hidden=!discord;ui['talk-discord-state'].textContent=discord||'';}
+  ui.talk.disabled=!!discord||!callActive&&(!api?.talk||!media?.getUserMedia||companionPhase==='loading');
   ui.talk.dataset.callActive=String(callActive);
   const control=callActive?'End call':companionPhase==='loading'?'Loading…':companionPhase==='error'?'Retry companion':companionPhase==='cold'?'Prepare companion':'Start call';
   ui.talk.setAttribute('aria-label',control);
@@ -441,7 +472,10 @@ window.addEventListener('soulbot:workspace-page',event=>{
   // Ordinary section browsing leaves the one bounded ready/pending runtime
   // intact. A real character/model change and host/recording conflict invalidate.
 });
-window.addEventListener('soulbot:characters-updated',()=>{if(!capture&&!starting)refreshCompanion();});
+window.addEventListener('soulbot:characters-updated',event=>{
+  if(discordPresentation()){if(event.activeChanged){discordHandoff=true;clearTranscript();show('discord','Switching Companion…');}return;}
+  if(!capture&&!starting)refreshCompanion();
+});
 renderOwner(null);
 if(typeof api?.localIdentity==='function')void Promise.resolve(api.localIdentity()).then(renderOwner).catch(()=>undefined);
 
@@ -467,13 +501,13 @@ async function refreshDevices() {
   }
 }
 
-function append(role, value) {
+function append(role, value, speakerName) {
   if (typeof value !== 'string' || !value.trim()) return;
   const row = document.createElement('li');
   row.dataset.role = role;
   const speaker = document.createElement('span');
   speaker.className = 'role';
-  speaker.textContent = role === 'user' ? 'You' : document.getElementById('talk-character')?.textContent?.trim() || 'Soulbot';
+  speaker.textContent = speakerName || (role === 'user' ? 'You' : document.getElementById('talk-character')?.textContent?.trim() || 'Soulbot');
   ui['live-caption-speaker'].dataset.partial='false';
   ui['live-caption-speaker'].textContent=speaker.textContent;
   ui['live-caption-text'].textContent=value.trim().slice(0,8000);
@@ -1142,7 +1176,7 @@ function captureFrame(session, input) {
 }
 
 async function start() {
-  if (!api?.talk || !media?.getUserMedia || starting || capture) return;
+  if (discordPresentation() || !api?.talk || !media?.getUserMedia || starting || capture) return;
   if(supportsCompanion&&companionPhase!=='ready'){void prepareCompanion();return;}
   const contextType = window.AudioContext || window.webkitAudioContext;
   if (!contextType) { show('error','Audio capture is not available in this browser.'); return; }

@@ -100,7 +100,7 @@ impl Library {
         locked(&self.profiles).snapshot()
     }
     pub fn profile(&self,id:&str)->Result<Profile,String>{
-        locked(&self.profiles).snapshot().items.into_iter().find(|p|p.id==id).ok_or_else(||"Character not found.".into())
+        locked(&self.profiles).snapshot().items.into_iter().find(|p|p.id==id).ok_or_else(||"Companion not found.".into())
     }
     pub fn import_character(&self,data:PortableCharacter,
         prepare_memory:impl FnOnce(&Profile,Option<&[PortableNote]>,Option<&PortableOwnerMemory>)->Result<(),String>)->Result<ProfileSnapshot,String>{
@@ -116,7 +116,7 @@ impl Library {
                     ModelKind::Llm=>false,
                 };
                 if !(qwen||kind==ModelKind::Tts&&(native_speaker(id).is_some()||linnet_speaker(id).is_some()))&&!self.catalogue.package(id).is_some_and(|p|p.kind==kind){
-                    return Err("The character references an unknown package. Update Soulbot before importing.".into())
+                    return Err("The companion references an unknown package. Update Soulbot before importing.".into())
                 }
             }
         }
@@ -245,7 +245,7 @@ impl Library {
     }
     pub fn studio_remove(&self,id:&str)->Result<VoiceStudioSnapshot,String>{
         if self.characters().items.iter().any(|p|p.voice_id.as_deref()==Some(id)){
-            return Err("Choose a different voice for every character using this voice before removing it.".into());
+            return Err("Choose a different voice for every companion using this voice before removing it.".into());
         }
         locked(&self.voices).remove(id)?;
         self.studio_snapshot()

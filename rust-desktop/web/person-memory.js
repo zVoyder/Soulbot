@@ -40,7 +40,7 @@
       forget.disabled=busy||typeof api.personAliasForget!=='function';
       forget.addEventListener('click',()=>{
         if(selected()!==id)return;
-        if(window.confirm('Forget this name or alias for the selected character?')!==true)return;
+        if(window.confirm('Forget this name or alias for the selected companion?')!==true)return;
         void mutate(personaId=>api.personAliasForget({personaId,kind:alias.kind,value:alias.value}),'Alias forgotten.');
       });
       row.append(copy,forget);ui['person-alias-list'].append(row);
@@ -57,7 +57,7 @@
       forget.disabled=busy||typeof api.personFactForget!=='function';
       forget.addEventListener('click',()=>{
         if(selected()!==id)return;
-        if(window.confirm('Forget this learned fact for the selected character?')!==true)return;
+        if(window.confirm('Forget this learned fact for the selected companion?')!==true)return;
         void mutate(personaId=>api.personFactForget({personaId,kind:fact.kind,label:fact.label}),'Learned fact forgotten.');
       });
       const summary=document.createElement('p');summary.textContent=fact.summary;

@@ -27,7 +27,7 @@
     if(!data||typeof data.personaId!=='string'||typeof data.personaName!=='string'||
       typeof data.archiveEnabled!=='boolean'||!Array.isArray(data.entries))throw new Error('Local history was not returned by the host.');
     personaId=data.personaId;enabled=data.archiveEnabled;loaded=true;
-    fields['history-persona'].textContent='Active character: '+data.personaName;
+    fields['history-persona'].textContent='Active companion: '+data.personaName;
     const target=fields['history-entries'];
     target.replaceChildren();
     displayedRows=[];lastCount=0;
@@ -52,7 +52,7 @@
       row.append(body,remove);target.append(row);displayedRows.push(remove);
     }
     fields['history-empty'].hidden=lastCount>0;
-    fields['history-empty'].textContent=shownQuery?'No captions match this search.':'No saved captions for this character.';
+    fields['history-empty'].textContent=shownQuery?'No captions match this search.':'No saved captions for this companion.';
   }
   async function load(query=shownQuery){
     if(busy)return;
@@ -94,12 +94,12 @@
     const desired=!enabled;
     void mutate(async()=>{
       await api.archiveSetConsent({personaId,enabled:desired});
-      return desired?'Caption saving resumes for this character the next time you start Talk.':
+      return desired?'Caption saving resumes for this companion the next time you start Talk.':
         'Saving is off. Existing captions stay until you delete them.';
     });
   });
   fields['history-clear'].addEventListener('click',()=>void mutate(async()=>{
-    if(!window.confirm('Delete all saved desktop captions for this character, including captions outside the search results?'))return null;
+    if(!window.confirm('Delete all saved desktop captions for this companion, including captions outside the search results?'))return null;
     const count=await api.archiveClear({personaId});
     return count?'Deleted '+count+' saved captions.':'There were no saved captions.';
   }));

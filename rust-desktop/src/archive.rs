@@ -42,7 +42,7 @@ impl DesktopPersona {
         if self.scope.persona_id == expected {
             Ok(())
         } else {
-            Err("The active character changed. Refresh History and try again.".into())
+            Err("The active companion changed. Refresh History and try again.".into())
         }
     }
 }

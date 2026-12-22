@@ -93,6 +93,22 @@ impl VoiceFrame {
             .unwrap_or_default()
     }
 
+    /// A nickname is sent only to the owner's local caption surface, and
+    /// only for this consenting speaker in the currently connected room.
+    pub fn speaker_display_name(&self)->Option<String>{
+        if self.consent_now()==VoiceConsent::None{return None;}
+        let (cache,_)=self.sessions.lock().ok()?.room_cache.clone()?;
+        let guild=cache.guild(GuildId::new(self.source.guild))?;
+        let user=UserId::new(self.speaker);
+        let voice=guild.voice_states.get(&user)?;
+        if voice.channel_id!=Some(ChannelId::new(self.source.channel)){return None;}
+        let member=voice.member.as_ref().or_else(||guild.members.get(&user))?;
+        let raw=member.nick.as_deref().unwrap_or(&member.user.name);
+        let name:String=raw.chars().filter(|c|!c.is_control()).take(64).collect();
+        drop(guild);
+        (!name.trim().is_empty()&&self.consent_now()!=VoiceConsent::None).then_some(name)
+    }
+
     /// Implicit replies require the same verified one-person room throughout
     /// capture, inference and playback. Unknown rosters never qualify.
     pub(crate) fn solo_peer_now(&self) -> bool {
@@ -291,6 +307,19 @@ impl VoiceEndpoint {
                 session.voice_consent_store = Some(path);
             }
         }
+    }
+    /// Revoke old captured frames, reply audio, and persona familiarity
+    /// without clearing the Discord connection or anyone's consent choice.
+    pub fn fence_persona_switch(&self) {
+        let Ok(mut session)=self.sessions.lock() else{return};
+        if let Some((_,track,_,_))=session.active_reply.take(){let _=track.stop();}
+        if let Some((_,track))=session.active_greeting.take(){let _=track.stop();}
+        session.contact_epoch=session.contact_epoch.saturating_add(1);
+        session.contact_revisions.clear();
+        session.social=SocialState::default();
+        session.stamp=session.stamp.saturating_add(1);
+        let stamp=session.stamp;
+        for entry in session.entries.values_mut(){entry.stamp=stamp;}
     }
     pub fn diagnostics(&self) -> VoiceDiagnostics {
         let Ok(session) = self.sessions.lock() else { return VoiceDiagnostics::default(); };
@@ -1235,6 +1264,31 @@ mod tests {
         session.apply_marker(account,route,stamp,session.contact_epoch,Some(marker)); // old live grant
         assert!(session.contact_revisions.is_empty());
     }
+    #[test]
+    fn persona_fence_revokes_old_audio_and_familiarity_but_preserves_the_voice_route_and_consent(){
+        let (runtime,endpoint,_frames)=VoiceRuntime::new(1,&[10].into_iter().collect(),VoiceConfig {channels:[CHANNEL].into_iter().collect()});
+        let (route,stamp)={
+            let mut session=runtime.sessions.lock().unwrap();
+            let route=session.policy.join_voice(CHANNEL,1,true,true).unwrap();
+            session.route=Some(route);
+            assert!(session.set_consent(route,3,VoiceConsent::LiveOnly));
+            session.contact_revisions.insert(3,9);
+            (route,session.stamp)
+        };
+        let old=VoiceFrame {source:CHANNEL,speaker:3,pcm:vec![],route,sessions:runtime.sessions.clone(),stamp,solo_epoch:None,group_epoch:None};
+        assert_eq!(old.consent_now(),VoiceConsent::LiveOnly);
+        endpoint.fence_persona_switch();
+        assert_eq!(old.consent_now(),VoiceConsent::None);
+        assert!(endpoint.diagnostics().route_active);
+        {
+            let session=runtime.sessions.lock().unwrap();
+            assert!(session.contact_revisions.is_empty());
+            assert_eq!(session.consent(route,3),VoiceConsent::LiveOnly);
+        }
+        runtime.sessions.lock().unwrap().disconnect(route);
+        assert!(!endpoint.diagnostics().route_active);
+    }
+
     #[test]
     fn diagnostics_never_display_totals_from_a_closed_route() {
         let (runtime,endpoint,_frames) = VoiceRuntime::new(1,&[10].into_iter().collect(),VoiceConfig {channels:[CHANNEL].into_iter().collect()});

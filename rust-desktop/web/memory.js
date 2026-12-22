@@ -38,7 +38,7 @@
     const visible=(legacyEditor&&view===undefined)||view==='memory';
     // Keep the selected character's panel mounted while loading so errors are readable.
     panel.hidden=!visible||selected==='';
-    if(!available)character.textContent=selected?'Loading selected character’s Memory…':'Choose a saved character.';
+    if(!available)character.textContent=selected?'Loading selected companion’s Memory…':'Choose a saved companion.';
 
     const inactive=byId('memory-inactive');
     if(inactive) inactive.hidden=!visible||selected!=='';
@@ -69,7 +69,7 @@
         save.textContent='Save changes';cancel.hidden=false;summary.focus?.();
       });
       remove.addEventListener('click',()=>{
-        if(window.confirm?.('Delete this character memory note?')!==true)return;
+        if(window.confirm?.('Delete this companion memory note?')!==true)return;
         void action(id=>api.memoryForget({personaId:id,label:note.label}),'Memory note deleted.');
       });
       actions.append(edit,remove);row.append(heading,caption,actions);list.append(row);
@@ -130,10 +130,10 @@
   consent.addEventListener('click',()=>{
     if(!current)return;
     const enable=!current.enabled;
-    if(!enable&&window.confirm?.('Turn off Memory and permanently delete this character’s local notes and conversation summaries?')!==true)return;
+    if(!enable&&window.confirm?.('Turn off Memory and permanently delete this companion’s local notes and conversation summaries?')!==true)return;
     void action(id=>api.memoryConsent({personaId:id,enabled:enable}),enable
       ?'Memory is enabled.'
-      :'Memory is off and this character’s local notes and summaries were deleted.');
+      :'Memory is off and this companion’s local notes and summaries were deleted.');
   });
   form?.addEventListener('submit',event=>{
     event.preventDefault();
@@ -146,8 +146,8 @@
   cancel?.addEventListener('click',()=>{cleanDraft();render();notice('');});
   clear.addEventListener('click',()=>{
     if(!current||clear.disabled)return;
-    if(window.confirm?.('Delete all Memory for this character, including conversation summaries, manual notes, aliases and learned facts? History and other characters will not change.')!==true)return;
-    void action(id=>api.memoryClear({personaId:id}),'Memory cleared for this character.');
+    if(window.confirm?.('Delete all Memory for this companion, including conversation summaries, manual notes, aliases and learned facts? History and other companions will not change.')!==true)return;
+    void action(id=>api.memoryClear({personaId:id}),'Memory cleared for this companion.');
   });
   window.addEventListener('soulbot:character-editor-changed',()=>{
     ++seq;current=null;personCount=0;cleanDraft();notice('');if(manage)manage.open=false;render();void refresh();

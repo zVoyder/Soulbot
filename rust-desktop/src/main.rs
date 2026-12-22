@@ -131,7 +131,7 @@ impl Desktop {
         false
     }
     fn companion_plan(&self,fallback:Option<SpeechLanguage>)->Result<(WarmKey,Option<Profile>,Option<SpeechLanguage>),String>{
-        let epoch=self.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+        let epoch=self.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
         let profile=self.library.active();
         let language=match profile.as_ref().and_then(|p|p.language.as_deref()){
             Some(value)=>local_speech_language(Some(value))?,
@@ -774,7 +774,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     // profiles retain documented deliberate Fast/Deep routing.
     if let Some(selected)=preferred{
         packs.retain(|pack|pack.id==selected);
-        if packs.is_empty(){return Err("Install or repair the selected character language model in Packages.".into());}
+        if packs.is_empty(){return Err("Install or repair the selected companion language model in Packages.".into());}
     }
     packs.sort_by_key(|pack| (
         preferred != Some(pack.id.as_str()),
@@ -810,7 +810,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
             Some(model) => (model, development_file("SOULBOT_PIPER_CONFIG")?),
             None => {
                 let voice=library.automatic_piper_voice(preferred_language.map(|l|l.native),cancel)?
-                    .ok_or("Install a voice that supports the character language in Packages, or set a voice override.")?;
+                    .ok_or("Install a voice that supports the companion language in Packages, or set a voice override.")?;
                 (voice.primary_model, voice.config_file)
             }
         },
@@ -877,7 +877,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         Some(character) => {
             let language_instruction=preferred_language.map(|lang|format!("Your default conversation language is {}. Answer in that language unless explicitly asked otherwise.",lang.qwen))
                 .unwrap_or_else(||"Answer in the speaker’s language.".into());
-            format!("You are {}. {} Character guidance: {}", character.name_for_talk(),language_instruction,soulbot_core::profiles::soul_for_runtime(&character.soul))
+            format!("You are {}. {} Companion guidance: {}", character.name_for_talk(),language_instruction,soulbot_core::profiles::soul_for_runtime(&character.soul))
         },
         None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
@@ -899,7 +899,7 @@ impl CaptureRuntime<'_> {
     fn check(&self) -> Result<(), String> {
         if self.capture.load(Ordering::SeqCst) != self.id {return Err("Talk was stopped.".into());}
         if self.memory.is_some_and(|(memory, recall)| !memory.still_authorized(recall)) {
-            return Err("Character Memory changed. Start Talk again to use the current notes.".into());
+            return Err("Companion Memory changed. Start Talk again to use the current notes.".into());
         }
         if self.conversation.is_some_and(|(memory,ticket)| !memory.conversation_authorized(ticket)){return Err("Conversation Memory changed. Start Talk again.".into());}
         if self.person.is_some_and(|(memory, recall)| !memory.still_person_authorized(recall)) {
@@ -1063,6 +1063,7 @@ fn companion_cancel(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String)
 #[tauri::command]
 async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String,speech_language:Option<String>) -> Result<u64, String> {
     require_main(&window)?;
+    if desktop.companion_host_conflict(){return Err("Stop Discord hosting before starting a local call.".into());}
     if let Ok(mut slot)=desktop.summary_cancel.lock(){if let Some(cancel)=slot.take(){cancel.store(true,Ordering::Release);}}
     let fallback_language=local_speech_language(speech_language.as_deref())?;
     let (companion_key,character,_speech_language)=desktop.companion_plan(fallback_language)?;
@@ -1072,6 +1073,7 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     {
         let slot=desktop.runtime_slot();
         let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
+        if desktop.companion_host_conflict(){return Err("Stop Discord hosting before starting a local call.".into());}
         if slot.is_some() || pending.is_some() || desktop.studio_capture.lock().unwrap_or_else(|e|e.into_inner()).is_some() {
             return Err("A desktop microphone session is already starting or active.".into());
         }
@@ -1660,7 +1662,7 @@ async fn voice_studio_preview(window:WebviewWindow,desktop:State<'_,Desktop>,id:
         }else if library.native_base_ready(){
             NativeVoice::new_base(&library,&reference.wav,reference.transcript.as_deref(),&cancel)?.speak(&text,&cancel)
         }else if library.llama_clone_ready()&&!library.reference_clone_ready(){
-            Err(if prefer_reference_detail{"Install the reference-conditioned Qwen Base package to preview this mode.".into()}else{"Choose a supported language for your active character to preview the new cloned voice.".into()})
+            Err(if prefer_reference_detail{"Install the reference-conditioned Qwen Base package to preview this mode.".into()}else{"Choose a supported language for your active companion to preview the new cloned voice.".into()})
         }else{
             let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
             worker.synthesize_clone(&text,"Auto",&reference.wav,reference.transcript.as_deref(),&cancel).map_err(|e|e.to_string())
@@ -1693,15 +1695,13 @@ fn companion_profile_changed(before:Option<&Profile>,after:Option<&Profile>)->bo
 fn save_character(window:WebviewWindow,desktop:State<'_,Desktop>,draft:ProfileDraft)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity = desktop.protect_activity()?;
-    let mut character_epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let mut character_epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     let before=desktop.library.active();
     let snapshot=desktop.library.save(draft)?;
     let after=desktop.library.active();
     if companion_profile_changed(before.as_ref(),after.as_ref()) {
         stop_capture(window.app_handle());
         *character_epoch=character_epoch.wrapping_add(1);
-        #[cfg(feature="discord")]
-        desktop.discord.stop();
     }
     Ok(snapshot)
 }
@@ -1709,14 +1709,19 @@ fn save_character(window:WebviewWindow,desktop:State<'_,Desktop>,draft:ProfileDr
 fn activate_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity = desktop.protect_activity()?;
-    let mut character_epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let mut character_epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     let current=desktop.library.active().map(|p|p.id);
     let snapshot=desktop.library.activate(&id)?;
     if current!=snapshot.active_id {
         stop_capture(window.app_handle());
         *character_epoch=character_epoch.wrapping_add(1);
-        #[cfg(feature="discord")]
-        desktop.discord.stop();
+        #[cfg(all(feature="discord",windows))]
+        transfer_discord_host(window.app_handle(),&desktop,desktop.library.active());
+    } else {
+        #[cfg(all(feature="discord",windows))]
+        if desktop.discord.host_view().is_some_and(|host|host.failed) {
+            transfer_discord_host(window.app_handle(),&desktop,desktop.library.active());
+        }
     }
     Ok(snapshot)
 }
@@ -1724,7 +1729,11 @@ fn activate_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)-
 fn delete_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let mut epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let mut epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
+    #[cfg(all(feature="discord",windows))]
+    if desktop.discord.host_view().is_some_and(|host|host.selected.id==id) {
+        return Err("Stop Discord hosting or switch to another Companion before deleting this one.".into());
+    }
     let current=desktop.library.active().map(|p|p.id);
     selected_memory_identity(&desktop,&id)?;
     purge_memory_views(&window,&id)?;
@@ -1732,8 +1741,6 @@ fn delete_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->R
     if current.as_deref()==Some(id.as_str()){
         stop_capture(window.app_handle());
         *epoch=epoch.wrapping_add(1);
-        #[cfg(feature="discord")]
-        desktop.discord.stop();
     }
     Ok(snapshot)
 }
@@ -1771,7 +1778,7 @@ fn cancel_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Resul
 #[tauri::command]
 fn export_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String,include_memory:bool)->Result<String,String>{
     require_main(&window)?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Companion state is unavailable.".to_owned())?;
     let profile=desktop.library.profile(&id)?;
     let (notes,owner)=if include_memory {desktop.memory.export_owner_bundle(&DesktopMemoryIdentity::from_profile(Some(&profile)))?}else{(None,None)};
     PortableCharacter::from_profile(&profile,notes).with_owner_memory(owner).encode()
@@ -1780,7 +1787,7 @@ fn export_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String,inc
 fn import_character(window:WebviewWindow,desktop:State<'_,Desktop>,json:String,include_memory:Option<bool>)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Companion state is unavailable.".to_owned())?;
     let mut data=PortableCharacter::decode(&json)?;
     // Older renderer calls and character-only imports never import private
     // Memory by default. The caller must affirmatively choose it.
@@ -1809,7 +1816,7 @@ fn purge_memory_views(window:&WebviewWindow,persona_id:&str)->Result<(),String>{
 fn memory_open_view(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,section:String)->Result<(),String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
     let view=memory_views::MemoryView::parse(&section)?;
     let markdown=desktop.memory.markdown_view(&identity,view)?;
@@ -1820,7 +1827,7 @@ fn memory_open_view(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:St
 #[tauri::command]
 fn memory_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:Option<String>)->Result<DesktopMemorySnapshot,String>{
     require_main(&window)?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     let identity=match persona_id{
         Some(id)=>selected_memory_identity(&desktop,&id)?,
         None=>DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref()),
@@ -1831,7 +1838,7 @@ fn memory_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:Opt
 fn memory_set_consent(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,enabled:bool)->Result<DesktopMemorySnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
     purge_memory_views(&window,&persona_id)?;
     desktop.memory.set_consent(&identity,enabled)?;
@@ -1842,7 +1849,7 @@ fn memory_set_consent(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:
 fn memory_save_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,label:String,summary:String)->Result<DesktopMemorySnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
     purge_memory_views(&window,&persona_id)?;
     desktop.memory.save(&identity,&label,&summary)?;
@@ -1853,7 +1860,7 @@ fn memory_save_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:St
 fn memory_forget_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,label:String)->Result<DesktopMemorySnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
     purge_memory_views(&window,&persona_id)?;
     if desktop.memory.forget(&identity,&label)? && desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
@@ -1863,7 +1870,7 @@ fn memory_forget_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:
 #[tauri::command]
 fn memory_forget_conversation(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,session:String)->Result<DesktopMemorySnapshot,String>{
     require_main(&window)?;let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
     purge_memory_views(&window,&persona_id)?;
     if desktop.memory.forget_conversation(&identity,&session)?&&desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
@@ -1873,7 +1880,7 @@ fn memory_forget_conversation(window:WebviewWindow,desktop:State<'_,Desktop>,per
 fn memory_clear(window: WebviewWindow, desktop: State<'_,Desktop>, persona_id: String) -> Result<DesktopMemorySnapshot,String> {
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
     purge_memory_views(&window,&persona_id)?;
     desktop.memory.clear(&identity)?;
@@ -1885,14 +1892,14 @@ fn memory_clear(window: WebviewWindow, desktop: State<'_,Desktop>, persona_id: S
 fn person_memory_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String)->Result<PersonMemorySnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     desktop.memory.person_snapshot(&selected_memory_identity(&desktop,&persona_id)?)
 }
 #[tauri::command]
 fn person_alias_save(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,kind:String,value:String)->Result<PersonMemorySnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     purge_memory_views(&window,&persona_id)?;
     let snapshot=desktop.memory.person_alias_save(&selected_memory_identity(&desktop,&persona_id)?,&kind,&value)?;
     if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
@@ -1902,7 +1909,7 @@ fn person_alias_save(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:S
 fn person_alias_forget(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,kind:String,value:String)->Result<PersonMemorySnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     purge_memory_views(&window,&persona_id)?;
     let snapshot=desktop.memory.person_alias_forget(&selected_memory_identity(&desktop,&persona_id)?,&kind,&value)?;
     if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
@@ -1912,7 +1919,7 @@ fn person_alias_forget(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id
 fn person_fact_forget(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,kind:String,label:String)->Result<PersonMemorySnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
-    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
     purge_memory_views(&window,&persona_id)?;
     let snapshot=desktop.memory.person_fact_forget(&selected_memory_identity(&desktop,&persona_id)?,&kind,&label)?;
     if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
@@ -1952,7 +1959,8 @@ fn archive_clear(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:Strin
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DiscordSurface {available:bool,phase:&'static str,error:Option<&'static str>,diagnostics:Option<DiscordDiagnosticSurface>}
+struct DiscordSurface {available:bool,phase:&'static str,error:Option<&'static str>,diagnostics:Option<DiscordDiagnosticSurface>,
+    hosted_companion:Option<String>, hosting_selected:bool, switching_companion:bool, companion_unavailable:bool, voice_joined:bool, persona_revision:Option<String>}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
 struct DiscordDiagnosticSurface {route_active:bool,ticks:u64,speaking_packets:u64,unknown_speakers:u64,eligible_packets:u64,decoded_packets:u64,queued_frames:u64,dropped_frames:u64}
@@ -1968,10 +1976,19 @@ fn discord_status(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Discor
             Off=>"off",Starting=>"starting",GatewayTaskRunning=>"gatewayTaskRunning",Stopping=>"stopping",Error=>"error",
         };
         let diagnostics=desktop.discord.diagnostics().map(|d|DiscordDiagnosticSurface{route_active:d.route_active,ticks:d.ticks,speaking_packets:d.speaking_packets,unknown_speakers:d.unknown_speakers,eligible_packets:d.eligible_packets,decoded_packets:d.decoded_packets,queued_frames:d.queued_frames,dropped_frames:d.dropped_frames});
-        Ok(DiscordSurface{available:true,phase,error:s.error.map(discord_error),diagnostics})
+        let host=desktop.discord.host_view();
+        let selected=desktop.library.active().map(|p|p.id).unwrap_or_else(||"desktop-default".into());
+        let starting=desktop.host_initializing.load(Ordering::Acquire);
+        let voice_joined=diagnostics.as_ref().is_some_and(|d|d.route_active);
+        Ok(DiscordSurface{available:true,phase:if starting&&phase=="off"{"starting"}else{phase},
+            error:s.error.map(discord_error),diagnostics,voice_joined,persona_revision:host.as_ref().map(|v|v.revision.to_string()),
+            hosted_companion:host.as_ref().map(|v|v.selected.name.clone()),
+            hosting_selected:host.as_ref().is_some_and(|v|v.selected.id==selected),
+            switching_companion:host.as_ref().is_some_and(|v|v.switching),
+            companion_unavailable:host.as_ref().is_some_and(|v|v.failed)})
     }
     #[cfg(not(all(feature="discord",windows)))]
-    {let _=desktop;Ok(DiscordSurface{available:false,phase:"off",error:None,diagnostics:None})}
+    {let _=desktop;Ok(DiscordSurface{available:false,phase:"off",error:None,diagnostics:None,hosted_companion:None,hosting_selected:false,switching_companion:false,companion_unavailable:false,voice_joined:false,persona_revision:None})}
 }
 #[cfg(all(feature="discord",windows))]
 fn discord_error(error:discord_service::DiscordFailure)->&'static str{
@@ -2034,7 +2051,8 @@ async fn discord_forget(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<
 struct DiscordEvents(AppHandle);
 #[cfg(all(feature="discord",windows))]
 #[derive(Clone,Serialize)]
-struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,text:&'a str}
+#[serde(rename_all="camelCase")]
+struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,speaker_name:Option<String>,text:&'a str,persona_revision:String}
 #[cfg(all(feature="discord",windows))]
 impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
     fn stage(&self,_speaker:u64,stage:soulbot_core::TalkStage){
@@ -2043,11 +2061,11 @@ impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
     fn failure(&self,reason:soulbot_discord::turn_bridge::VoiceTurnFailure){
         let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-turn-state",reason.as_str());
     }
-    fn transcript(&self,frame:&soulbot_discord::voice::VoiceFrame,text:&str){
+    fn hosted_transcript(&self,frame:&soulbot_discord::voice::VoiceFrame,text:&str,revision:u64){
         if frame.consent_now()==soulbot_core::discord::VoiceConsent::None{return;}
         // This live-caption callback does not archive text or retain raw audio.
         let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
-            guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),text,
+            guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),speaker_name:frame.speaker_display_name(),text,persona_revision:revision.to_string(),
         });
     }
 }
@@ -2068,16 +2086,64 @@ async fn discord_invite(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desk
     {let _=(app,desktop);Err("Discord hosting is not included in this build.".into())}
 }
 #[cfg(all(feature="discord",windows))]
+fn transfer_discord_host(app:&AppHandle,desktop:&Desktop,profile:Option<Profile>){
+    let Ok(data)=app.path().app_data_dir() else{return};
+    let identity=discord_service::HostSelection{
+        id:profile.as_ref().map(|p|p.id.clone()).unwrap_or_else(||"desktop-default".into()),
+        name:profile.as_ref().map(Profile::name_for_talk).unwrap_or_else(||"Soulbot".into()),
+    };
+    let Some(id)=desktop.discord.switch_begin(identity.clone()) else{return};
+    let Some(cancel)=desktop.discord.switch_cancellation(id) else{return};
+    let service=Arc::clone(&desktop.discord);
+    let library=Arc::clone(&desktop.library);
+    let engine_resources=desktop.engine_resources.clone();
+    let serial=Arc::clone(&desktop.companion_serial);
+    tauri::async_runtime::spawn(async move {
+        let activity=match service.wait_for_switch(id).await {
+            Ok(activity)=>activity,
+            Err(error)=>{service.switch_complete(id,Err(discord_error(error).to_owned()));return;}
+        };
+        let session=Arc::clone(&service);
+        let work=tauri::async_runtime::spawn_blocking(move||{
+            let result=(|| {
+                let _serial=serial.lock().map_err(|_|"Companion preparation unavailable.")?;
+                if !session.switch_current(id){return Ok(());}
+                let prepared=configured_runtime(library,profile,None,&cancel,Arc::clone(&activity),engine_resources)
+                    .and_then(|engine|{engine.engine.warm(&cancel)?;Ok(engine)});
+                let result=prepared.map(|engine|{
+                    let runtime:Arc<dyn TalkRuntime>=engine.engine;
+                    let config=soulbot_discord::turn_bridge::VoiceTurnConfig{character_name:identity.name,soul:engine.soul.to_string()};
+                    let memory=discord_service::MemoryConfig {path:data.join("character-memory.sqlite3"),persona:identity.id};
+                    (runtime,config,activity,memory)
+                });
+                // Publish or drop the newly prepared engines before releasing
+                // the shared preparation lock to a superseding switch.
+                session.switch_complete(id,result);
+                Ok::<(),String>(())
+            })();
+            if let Err(error)=result{session.switch_complete(id,Err(error));}
+        }).await;
+        if work.is_err(){service.switch_complete(id,Err("Local voice engines could not start.".into()));}
+    });
+}
+#[cfg(all(feature="discord",windows))]
 async fn start_discord_host(app:AppHandle,desktop:&Desktop,application:soulbot_discord::invite::InviteApplication)->Result<(),String>{
         struct Starting<'a>(&'a AtomicBool);
         impl Drop for Starting<'_>{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
         if desktop.host_initializing.swap(true,Ordering::AcqRel){return Err("Discord hosting is already starting.".into());}
         let _starting=Starting(&desktop.host_initializing);
+        {
+            let runtime=desktop.runtime_slot();
+            let pending=desktop.pending_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+            let studio=desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+            if runtime.is_some()||pending.is_some()||studio.is_some(){
+                return Err("Stop the local call or microphone test before hosting on Discord.".into());
+            }
+        }
+
         desktop.cancel_companion(None);
-        let (profile,expected_epoch)={
-            let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-            (desktop.library.active(),*epoch)
-        };
+        loop {
+        let profile=desktop.library.active();
         let persona=profile.as_ref().map(|p|p.id.clone()).unwrap_or_else(||"desktop-default".into());
         let memory_path=app.path().app_data_dir().map_err(|_|"The local Soulbot data folder is unavailable.".to_owned())?
             .join("character-memory.sqlite3");
@@ -2090,12 +2156,24 @@ async fn start_discord_host(app:AppHandle,desktop:&Desktop,application:soulbot_d
         let serial=Arc::clone(&desktop.companion_serial);
         let engine=tauri::async_runtime::spawn_blocking(move||{
             let _serial=serial.lock().map_err(|_|"Companion preparation unavailable.")?;
-            configured_runtime(library,profile,None,&AtomicBool::new(false),runtime_activity,engine_resources)
+            let cancel=AtomicBool::new(false);
+            let engine=configured_runtime(library,profile,None,&cancel,runtime_activity,engine_resources)?;
+            engine.engine.warm(&cancel)?;
+            Ok::<_,String>(engine)
         }).await
             .map_err(|_|"Local voice engines could not start.".to_owned())?
-            .map_err(|error|format!("Install your character's Packages and try again to start hosting. {error}"))?;
-        let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-        if *epoch!=expected_epoch {return Err("The active character changed. Restart hosting for the current character.".into());}
+            .map_err(|error|format!("Install your companion's Packages and try again to start hosting. {error}"))?;
+        let _epoch=desktop.character_epoch.lock().map_err(|_|"Active companion state is unavailable.".to_owned())?;
+        let current=desktop.library.active();
+        let current_id=current.as_ref().map(|p|p.id.as_str()).unwrap_or("desktop-default");
+        let transfer=current_id!=persona;
+        // An explicitly selected different active profile supersedes startup.
+        // Installation of an obsolete persona is not allowed, even briefly.
+        if transfer {
+            drop(engine);
+            drop(_epoch);
+            continue;
+        }
         service.start_discovered(
             application,
             engine.engine,
@@ -2104,7 +2182,8 @@ async fn start_discord_host(app:AppHandle,desktop:&Desktop,application:soulbot_d
             activity,
             discord_service::MemoryConfig {path:memory_path,persona},
         ).map_err(|err|discord_error(err).to_owned())?;
-    Ok(())
+        return Ok(());
+        }
 }
 #[tauri::command]
 async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desktop>)->Result<String,String>{

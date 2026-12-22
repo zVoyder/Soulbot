@@ -81,7 +81,7 @@
   }
 
   function display(item) {
-    return item?.displayName || [item?.name,item?.familyName].filter(Boolean).join(' ') || 'Unnamed character';
+    return item?.displayName || [item?.name,item?.familyName].filter(Boolean).join(' ') || 'Unnamed companion';
   }
   function avatar(target,item) {
     const name=display(item);
@@ -117,7 +117,7 @@
     }
     list.replaceChildren(fragment);
     controls['sidebar-characters-empty'].hidden=!!snapshot.items.length;
-    controls['sidebar-characters-empty'].textContent='No saved characters yet.';
+    controls['sidebar-characters-empty'].textContent='No saved companions yet.';
   }
   function setSidebarBusy(){for(const button of sidebarButtons.values())button.disabled=busy||!isFn('activateCharacter');}
   async function openTalkCharacter(id){
@@ -135,7 +135,7 @@
     pauseTalk();
     try{
       acceptSnapshot(await api.activateCharacter({id}));
-      if(snapshot.activeId!==id)throw new Error('The selected character could not be activated.');
+      if(snapshot.activeId!==id)throw new Error('The selected companion could not be activated.');
       fillEditor(find(id));showPage('talk');sidebarFeedback('');sidebarButtons.get(id)?.focus?.();
     }catch(error){sidebarFeedback(cleanError(error),true);}
     finally{busy=false;editorButtons();}
@@ -156,7 +156,7 @@
     list.replaceChildren(fragment);
     paintSidebar();
     controls['characters-empty'].hidden=snapshot.items.length>0;
-    controls['characters-empty'].textContent='No saved characters yet.';
+    controls['characters-empty'].textContent='No saved companions yet.';
     const current=find(snapshot.activeId);
     controls['talk-character'].textContent=current?display(current):'Your local voice companion';
     if(controls['talk-avatar']) avatar(controls['talk-avatar'],current||{name:'Soulbot'});
@@ -168,7 +168,7 @@
     controls['character-profile-panel'].hidden=view!=='profile';
     controls['character-soul-panel'].hidden=view!=='soul';
     controls['open-profile'].setAttribute('aria-pressed',String(view==='profile'));
-    controls['character-editor-title'].textContent=(view==='soul'?'Soul':'Profile')+' · '+(find(draftId)?display(find(draftId)):'New character');
+    controls['character-editor-title'].textContent=(view==='soul'?'Soul':'Profile')+' · '+(find(draftId)?display(find(draftId)):'New companion');
     controls['character-form'].dataset.coreView=view;
     controls['open-soul'].setAttribute('aria-pressed',String(view==='soul'));
     controls['open-memory'].setAttribute('aria-pressed',String(view==='memory'));
@@ -197,8 +197,8 @@
     controls['export-with-memory'].disabled=!canExport;
     controls['export-character'].setAttribute('aria-disabled',String(!canExport));
     if(!canExport)controls['export-menu'].open=false;
-    controls['core-character-name'].textContent=saved?display(item):(controls['character-name'].value.trim()||'New character');
-    controls['core-character-status'].textContent=saved?(dirty?'Unsaved character changes':item.id===snapshot.activeId?'Active companion':'Saved companion'):'Save this character to unlock Memory.';
+    controls['core-character-name'].textContent=saved?display(item):(controls['character-name'].value.trim()||'New companion');
+    controls['core-character-status'].textContent=saved?(dirty?'Unsaved companion changes':item.id===snapshot.activeId?'Active companion':'Saved companion'):'Save this companion to unlock Memory.';
     controls['character-fields'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['new-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['save-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
@@ -206,10 +206,10 @@
     controls['clone-detail-option'].hidden=!controls['character-voice'].value.startsWith('clone-');
     controls['clone-reference-detail'].disabled=busy||!draftReady;
     controls['delete-character'].disabled=busy||!saved||!isFn('deleteCharacter');
-    controls['activate-character'].textContent=saved&&item.id===snapshot.activeId?'Active character':'Set active';
+    controls['activate-character'].textContent=saved&&item.id===snapshot.activeId?'Active companion':'Set active';
     controls['pick-avatar'].disabled=busy||!saved||!isFn('pickAvatar');
     controls['remove-avatar'].disabled=busy||!item?.avatarDataUrl||!isFn('removeAvatar');
-    controls['avatar-note'].textContent=saved ? 'Choose a local PNG or JPEG up to 2 MB.' : 'Save a new character before choosing an avatar.';
+    controls['avatar-note'].textContent=saved ? 'Choose a local PNG or JPEG up to 2 MB.' : 'Save a new companion before choosing an avatar.';
     avatar(controls['avatar-preview'],item||{name:controls['character-name'].value||'New'});
   }
   function installedOptions(kind){
@@ -291,12 +291,12 @@
   }
   function chooseEditor(id) {
     if(busy||id===draftId&&draftReady)return;
-    if(dirty&&!window.confirm('Discard the unsaved changes to this character?'))return;
+    if(dirty&&!window.confirm('Discard the unsaved changes to this companion?'))return;
     feedback('character','');
     fillEditor(find(id));
   }
   function acceptSnapshot(next) {
-    if(!next||!Array.isArray(next.items))throw new Error('The desktop host did not return a character library.');
+    if(!next||!Array.isArray(next.items))throw new Error('The desktop host did not return a companion library.');
     const prior=snapshot.activeId;
     const priorProfile=snapshot.items.find(item=>item.id===prior);
     const signature=p=>p?JSON.stringify([p.id,p.name,p.familyName,p.displayName,p.soul,p.modelId,p.sttId,p.voiceId,p.language,p.preferReferenceDetail]):null;
@@ -305,26 +305,30 @@
     if(prior&&prior!==snapshot.activeId)pauseTalk();
     // Initial renderer hydration must not interrupt the already-running native
     // warmup; later meaningful active profile edits explicitly invalidate it.
-    if(prior&&signature(priorProfile)!==signature(snapshot.items.find(item=>item.id===snapshot.activeId)))window.dispatchEvent(new Event('soulbot:characters-updated'));
+    if(prior&&signature(priorProfile)!==signature(snapshot.items.find(item=>item.id===snapshot.activeId))){
+      const change=new Event('soulbot:characters-updated');
+      change.activeChanged=prior!==snapshot.activeId;
+      window.dispatchEvent(change);
+    }
   }
   async function loadCharacters() {
     if(loadingCharacters)return loadingCharacters;
     if(!isFn('characters')) {
-      feedback('character','Character storage is unavailable in this desktop build.',true);
-      controls['characters-empty'].textContent='Character storage unavailable.';
-      sidebarFeedback('Character storage unavailable.',true);
+      feedback('character','Companion storage is unavailable in this desktop build.',true);
+      controls['characters-empty'].textContent='Companion storage unavailable.';
+      sidebarFeedback('Companion storage unavailable.',true);
       editorButtons();return;
     }
     if(draftReady)return;
-    feedback('character','Loading character library…');
+    feedback('character','Loading companion library…');
     loadingCharacters=(async()=>{
       try {
         acceptSnapshot(await api.characters());
         if(!draftReady)fillEditor(find(snapshot.activeId)||snapshot.items[0]);else paintCharacters();
         feedback('character','');
       } catch(error) {
-        controls['characters-empty'].textContent='Could not load the saved characters.';
-        sidebarFeedback('Could not load characters.',true);
+        controls['characters-empty'].textContent='Could not load the saved companions.';
+        sidebarFeedback('Could not load companions.',true);
         feedback('character',cleanError(error),true);
       } finally { loadingCharacters=undefined; }
     })();
@@ -332,7 +336,7 @@
   }
   async function characterAction(method,input,done) {
     if(busy||!isFn(method))return;
-    busy=true;editorButtons();feedback('character','Updating character…');
+    busy=true;editorButtons();feedback('character','Updating companion…');
     try {
       const knownIds=new Set(snapshot.items.map(item=>item.id));
       const next=await api[method](input);
@@ -340,11 +344,11 @@
       if(method==='saveCharacter'||method==='importCharacter') {
         const created=snapshot.items.filter(item=>!knownIds.has(item.id));
         const saved=find(input.id)||(created.length===1?created[0]:created.find(item=>item.name===input.name&&item.soul===input.soul));
-        if(!saved)throw new Error('The saved character was not returned by the host.');
+        if(!saved)throw new Error('The saved companion was not returned by the host.');
         if(method==='importCharacter')coreView='profile';
         fillEditor(saved);
       } else if(method==='deleteCharacter'){
-        if(find(input.id))throw new Error('The character was not deleted.');
+        if(find(input.id))throw new Error('The companion was not deleted.');
         coreView='profile';
         fillEditor(find(snapshot.activeId)||snapshot.items[0]);
       } else {
@@ -361,12 +365,12 @@
     if(!item||busy||dirty||!isFn('exportCharacter'))return;
     if(includeMemory&&window.confirm('This export contains your private local Memory, including notes, aliases and facts. Keep the file private and share it only with trusted people. Include Memory?')!==true)return;
     controls['export-menu'].open=false;
-    busy=true;editorButtons();feedback('character','Preparing portable character…');
+    busy=true;editorButtons();feedback('character','Preparing portable companion…');
     try {
       const json=await api.exportCharacter({id:item.id,includeMemory});
-      if(typeof json!=='string')throw new Error('The desktop host did not return a character file.');
+      if(typeof json!=='string')throw new Error('The desktop host did not return a companion file.');
       const blob=new Blob([json],{type:'application/json'});
-      if(!blob.size||blob.size>4*1024*1024)throw new Error('The character file exceeded the 4 MiB limit.');
+      if(!blob.size||blob.size>4*1024*1024)throw new Error('The companion file exceeded the 4 MiB limit.');
       const url=URL.createObjectURL(blob);
       const anchor=document.createElement('a');
       const safeName=display(item).normalize('NFKD').replace(/[^A-Za-z0-9_-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,64)||'character';
@@ -375,29 +379,29 @@
       anchor.click();anchor.remove();
       // Allow the WebView time to start the download before releasing the Blob.
       setTimeout(()=>URL.revokeObjectURL(url),30000);
-      feedback('character',includeMemory?'Character exported with private Memory.':'Character exported without Memory.');
+      feedback('character',includeMemory?'Companion exported with private Memory.':'Companion exported without Memory.');
     } catch(error){feedback('character',cleanError(error),true);}
     finally{busy=false;editorButtons();}
   }
   async function importSelectedFile(file) {
     if(!file||busy||!isFn('importCharacter'))return;
     if(!/\.json$/i.test(file.name)||!file.size||file.size>4*1024*1024){
-      feedback('character','Choose a nonempty JSON character file up to 4 MiB.',true);return;
+      feedback('character','Choose a nonempty JSON companion file up to 4 MiB.',true);return;
     }
-    if(dirty&&!window.confirm('Importing selects the imported character. Discard the current unsaved Soul changes?'))return;
+    if(dirty&&!window.confirm('Importing selects the imported companion. Discard the current unsaved Soul changes?'))return;
     busy=true;editorButtons();
     try {
       const json=await file.text();
-      if(typeof json!=='string'||new Blob([json]).size>4*1024*1024)throw new Error('The character file exceeded the 4 MiB limit.');
+      if(typeof json!=='string'||new Blob([json]).size>4*1024*1024)throw new Error('The companion file exceeded the 4 MiB limit.');
       // Only inspect the presence of private fields for an explicit choice.
       // The native validator still owns the schema and creates a fresh ID.
       const envelope=JSON.parse(json);
       const hasMemory=(Array.isArray(envelope?.memory)&&envelope.memory.length>0)||
         (Array.isArray(envelope?.ownerMemory?.aliases)&&envelope.ownerMemory.aliases.length>0)||
         (Array.isArray(envelope?.ownerMemory?.facts)&&envelope.ownerMemory.facts.length>0);
-      const includeMemory=hasMemory&&window.confirm('This character file includes private local Memory (notes, aliases or facts). Import that Memory into the new character? Cancel imports the character only.')===true;
+      const includeMemory=hasMemory&&window.confirm('This companion file includes private local Memory (notes, aliases or facts). Import that Memory into the new companion? Cancel imports the companion only.')===true;
       busy=false;
-      await characterAction('importCharacter',{json,includeMemory},'Character imported. Its original identity and settings remain separate.');
+      await characterAction('importCharacter',{json,includeMemory},'Companion imported. Its original identity and settings remain separate.');
     } catch(error){feedback('character',cleanError(error),true);}
     finally{busy=false;editorButtons();}
   }
@@ -589,27 +593,27 @@
   controls['character-form'].addEventListener('submit',event=>{
     event.preventDefault();
     const [name,familyName,displayName,description,modelId,sttId,voiceId,pillars,language]=fieldIds.map(id=>controls[id].value.trim());
-    if(!name){showCore('profile');controls['character-name'].focus();feedback('character','Enter a character name.',true);return;}
-    if(!description){showCore('soul');controls['character-soul'].focus();feedback('character','Describe this character’s Soul before saving.',true);return;}
+    if(!name){showCore('profile');controls['character-name'].focus();feedback('character','Enter a companion name.',true);return;}
+    if(!description){showCore('soul');controls['character-soul'].focus();feedback('character','Describe this companion’s Soul before saving.',true);return;}
     const soul=pillars?'Description:\n'+description+'\n\nCore pillars:\n'+pillars:description;
     const unchanged=find(draftId)?.soul===soul;
     if(!unchanged&&(soulBytes(description)>4000||soulBytes(pillars)>1400)){
       showCore('soul');feedback('character','Description: maximum 4,000 UTF-8 bytes. Core pillars: maximum 1,400. Shorten the Soul before saving.',true);return;
     }
     void characterAction('saveCharacter',{...(draftId?{id:draftId}:{}),name,familyName,displayName,soul,
-      modelId:modelId||null,sttId:sttId||null,voiceId:voiceId||null,language:language||"auto",preferReferenceDetail:voiceId.startsWith('clone-')&&controls['clone-reference-detail'].checked===true},'Character saved.');
+      modelId:modelId||null,sttId:sttId||null,voiceId:voiceId||null,language:language||"auto",preferReferenceDetail:voiceId.startsWith('clone-')&&controls['clone-reference-detail'].checked===true},'Companion saved.');
   });
   controls['activate-character'].addEventListener('click',()=>{
     if(!draftId||dirty)return;
     pauseTalk();
-    void characterAction('activateCharacter',{id:draftId},'Active character updated. Choose Talk when ready.');
+    void characterAction('activateCharacter',{id:draftId},'Active companion updated. Choose Talk when ready.');
   });
   controls['delete-character'].addEventListener('click',()=>{
     const item=find(draftId);
     if(!item||busy||!isFn('deleteCharacter'))return;
-    if(snapshot.items.length<2){feedback('character','Create another character before deleting the last one.',true);return;}
+    if(snapshot.items.length<2){feedback('character','Create another companion before deleting the last one.',true);return;}
     const name=display(item);
-    if(!window.confirm('Delete '+name+' permanently? This removes the character profile and Soul. Export it first if you want to keep a copy. Existing Memory and History are not erased; clear them separately before deleting if desired. Shared voices and model packages are kept.'))return;
+    if(!window.confirm('Delete '+name+' permanently? This removes the companion profile and Soul. Export it first if you want to keep a copy. Existing Memory and History are not erased; clear them separately before deleting if desired. Shared voices and model packages are kept.'))return;
     if(item.id===snapshot.activeId)pauseTalk();
     void characterAction('deleteCharacter',{id:item.id},name+' was deleted.');
   });

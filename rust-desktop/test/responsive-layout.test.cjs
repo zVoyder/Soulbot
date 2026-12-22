@@ -75,3 +75,10 @@ test('compact rail has no manual toggle and places the brand on the shared cente
   assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.masthead \.mark\s*\{\s*position:absolute;left:50%;top:50%;transform:translate\(-50%,-50%\)/);
   assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.nav-button\{grid-template-columns:22px 0;justify-content:center;column-gap:0;/);
 });
+
+test('all visible companion headings and navigation use Companion terminology without renaming internal IDs',()=>{
+  assert.match(html,/data-screen="characters"[^>]*aria-label="Companions"/);
+  assert.match(html,/<h2 id="library-title">Companion Library<\/h2>/);
+  assert.match(html,/New companion/);
+  assert.doesNotMatch(html,/<[^>]+aria-label="[^"]*\bcharacters?\b[^"]*"/i);
+});

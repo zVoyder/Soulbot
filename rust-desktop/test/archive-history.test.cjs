@@ -39,7 +39,7 @@ test('History uses local IPC consent, literal search, safe text and scoped delet
   const el=id=>nodes.get(id), action=(target,type)=>target.dispatchEvent(new Event(type,{cancelable:true}));
   assert.equal(el('history-consent').disabled,true);
   action(nav,'click');await settle();
-  assert.equal(el('history-persona').textContent,'Active character: Nerea');
+  assert.equal(el('history-persona').textContent,'Active companion: Nerea');
   assert.equal(el('history-consent').textContent,'Pause saving captions');
   assert.equal(el('history-consent').disabled,false);
   assert.equal(el('history-entries').children[0].children[0].children[1].textContent,entries[0].text);

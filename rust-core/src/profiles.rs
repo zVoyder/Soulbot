@@ -88,7 +88,7 @@ impl PortableOwnerMemory {
         if self.aliases.len()>16||self.facts.len()>64||
             self.aliases.iter().any(|a|!text(&a.value,160)||!aliases.insert((a.kind,&a.value)))||
             self.facts.iter().any(|f|!text(&f.label,80)||!text(&f.summary,480)||!facts.insert((f.kind,&f.label))){
-            return Err("The character file contains invalid or duplicate owner Memory aliases or facts.".into());
+            return Err("The companion file contains invalid or duplicate owner Memory aliases or facts.".into());
         }
         Ok(())
     }
@@ -121,18 +121,18 @@ impl PortableCharacter {
     pub fn with_owner_memory(mut self,memory:Option<PortableOwnerMemory>)->Self{self.owner_memory=memory;self}
     pub fn encode(&self)->Result<String,String>{
         self.validate()?;
-        let json=serde_json::to_string_pretty(self).map_err(|_|"Could not encode the character file.")?;
-        if json.len()>4*1024*1024{return Err("Character files must be under 4 MB.".into())}
+        let json=serde_json::to_string_pretty(self).map_err(|_|"Could not encode the companion file.")?;
+        if json.len()>4*1024*1024{return Err("Companion files must be under 4 MB.".into())}
         Ok(json)
     }
     pub fn decode(json:&str)->Result<Self,String>{
-        if json.len()>4*1024*1024{return Err("Character files must be under 4 MB.".into())}
-        let data:Self=serde_json::from_str(json).map_err(|_|"Invalid Soulbot character file.")?;
+        if json.len()>4*1024*1024{return Err("Companion files must be under 4 MB.".into())}
+        let data:Self=serde_json::from_str(json).map_err(|_|"Invalid Soulbot companion file.")?;
         data.validate()?;
         Ok(data)
     }
     fn validate(&self)->Result<(),String>{
-        if self.schema_version!=1{return Err("Unsupported character file version.".into())}
+        if self.schema_version!=1{return Err("Unsupported companion file version.".into())}
         character_language(self.language.clone())?;
         let mut seen=HashSet::new();
         if self.memory.as_ref().is_some_and(|notes|notes.len()>32||notes.iter().any(|n|{
@@ -141,7 +141,7 @@ impl PortableCharacter {
             !l.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))||
             n.summary.trim().is_empty()||n.summary.trim().len()>480||
             n.summary.chars().any(char::is_control)||!seen.insert(n.label.clone())
-        })){return Err("The character file contains invalid or duplicate memory notes.".into())}
+        })){return Err("The companion file contains invalid or duplicate memory notes.".into())}
         if let Some(owner)=&self.owner_memory {owner.validate()?;}
         Ok(())
     }
@@ -205,7 +205,7 @@ pub fn character_language(value:Option<String>)->Result<Option<String>,String>{
     match value.as_deref(){
         None=>Ok(None),
         Some("auto"|"it"|"en"|"de"|"fr"|"es"|"pt"|"ru"|"ja"|"zh"|"ko"|"ar"|"hi"|"nl"|"pl"|"tr"|"sv"|"ro"|"cs"|"el"|"yue"|"id"|"th"|"vi"|"ms"|"da"|"fi"|"fil"|"fa"|"hu"|"mk")=>Ok(value),
-        _=>Err("Choose a supported character language or Automatic.".into())
+        _=>Err("Choose a supported companion language or Automatic.".into())
     }
 }
 fn field(value:&str, maximum:usize, allow_lines:bool)->Result<String,String>{
@@ -222,7 +222,7 @@ fn optional(value:Option<String>,n:usize)->Result<Option<String>,String>{
     }
 }
 fn stable_id()->Result<String,String>{
-    let mut random=[0_u8;16];getrandom::fill(&mut random).map_err(|_|"Could not create a character ID.")?;
+    let mut random=[0_u8;16];getrandom::fill(&mut random).map_err(|_|"Could not create a companion ID.")?;
     Ok(random.iter().map(|b|format!("{b:02x}")).collect())
 }
 fn avatar_data_url(input:&[u8])->Result<String,String>{
@@ -244,19 +244,19 @@ fn avatar_data_url(input:&[u8])->Result<String,String>{
 impl ProfileStore {
     pub fn open(path:impl AsRef<Path>)->Result<Self,String>{
         let path=path.as_ref().to_owned();
-        if path.file_name().is_none(){return Err("Invalid local character data path.".into());}
+        if path.file_name().is_none(){return Err("Invalid local companion data path.".into());}
         let snapshot=match fs::File::open(&path) {
             Ok(f)=>{
-                let mut data=Vec::new();f.take(MAX_STORE_BYTES+1).read_to_end(&mut data).map_err(|_|"Could not read the character library.")?;
-                if data.len() as u64>MAX_STORE_BYTES{return Err("Character library exceeds its size limit.".into());}
-                serde_json::from_slice::<ProfileSnapshot>(&data).map_err(|_|"The character library could not be decoded.")?
+                let mut data=Vec::new();f.take(MAX_STORE_BYTES+1).read_to_end(&mut data).map_err(|_|"Could not read the companion library.")?;
+                if data.len() as u64>MAX_STORE_BYTES{return Err("Companion library exceeds its size limit.".into());}
+                serde_json::from_slice::<ProfileSnapshot>(&data).map_err(|_|"The companion library could not be decoded.")?
             },
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>ProfileSnapshot::default(),
-            Err(_)=>return Err("Could not open the character library.".into()),
+            Err(_)=>return Err("Could not open the companion library.".into()),
         };
         if snapshot.items.len()>MAX_PROFILES ||
            snapshot.active_id.as_ref().is_some_and(|id|!snapshot.items.iter().any(|p|&p.id==id)){
-            return Err("Invalid character library metadata.".into());
+            return Err("Invalid companion library metadata.".into());
         }
         Ok(Self{path,snapshot})
     }
@@ -266,12 +266,12 @@ impl ProfileStore {
     }
     fn persist(&mut self, next:ProfileSnapshot)->Result<ProfileSnapshot,String>{
         let parent=self.path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
-        fs::create_dir_all(parent).map_err(|_|"Could not create the character library folder.")?;
-        let bytes=serde_json::to_vec(&next).map_err(|_|"Could not encode the character library.")?;
-        if bytes.len() as u64>MAX_STORE_BYTES{return Err("Character library exceeds its size limit.".into());}
-        let mut temporary=tempfile::NamedTempFile::new_in(parent).map_err(|_|"Could not stage the character library.")?;
-        temporary.write_all(&bytes).and_then(|_|temporary.as_file().sync_all()).map_err(|_|"Could not write the character library.")?;
-        temporary.persist(&self.path).map_err(|_|"Could not replace the character library.")?;
+        fs::create_dir_all(parent).map_err(|_|"Could not create the companion library folder.")?;
+        let bytes=serde_json::to_vec(&next).map_err(|_|"Could not encode the companion library.")?;
+        if bytes.len() as u64>MAX_STORE_BYTES{return Err("Companion library exceeds its size limit.".into());}
+        let mut temporary=tempfile::NamedTempFile::new_in(parent).map_err(|_|"Could not stage the companion library.")?;
+        temporary.write_all(&bytes).and_then(|_|temporary.as_file().sync_all()).map_err(|_|"Could not write the companion library.")?;
+        temporary.persist(&self.path).map_err(|_|"Could not replace the companion library.")?;
         self.snapshot=next;
         Ok(self.snapshot())
     }
@@ -310,12 +310,12 @@ Core pillars:
     pub fn save(&mut self,draft:ProfileDraft)->Result<ProfileSnapshot,String>{
         let mut next=self.snapshot();
         let name=field(&draft.name,100,false)?;
-        if name.is_empty(){return Err("Enter a character name.".into());}
+        if name.is_empty(){return Err("Enter a companion name.".into());}
         let old_index=match draft.id {
-            Some(id)=>Some(next.items.iter().position(|p|p.id==id).ok_or("Character not found.")?),
+            Some(id)=>Some(next.items.iter().position(|p|p.id==id).ok_or("Companion not found.")?),
             None=>None,
         };
-        if old_index.is_none()&&next.items.len()>=MAX_PROFILES{return Err("The character library is full.".into());}
+        if old_index.is_none()&&next.items.len()>=MAX_PROFILES{return Err("The companion library is full.".into());}
         let soul=field(&draft.soul,8_000,true)?;
         let unchanged=old_index.is_some_and(|i|next.items[i].soul==soul);
         if !unchanged{enforce_soul_limits(&soul)?;}
@@ -343,9 +343,9 @@ Core pillars:
         // new imported Soul may exceed the previous 8,000 byte envelope.
         if data.soul.len()>8000{return Err("The imported Soul exceeds the legacy 8,000 UTF-8 byte limit.".into());}
         let mut next=self.snapshot();
-        if next.items.len()>=MAX_PROFILES{return Err("The character library is full.".into())}
+        if next.items.len()>=MAX_PROFILES{return Err("The companion library is full.".into())}
         let name=field(&data.name,100,false)?;
-        if name.is_empty(){return Err("Enter a character name.".into())}
+        if name.is_empty(){return Err("Enter a companion name.".into())}
         let avatar=data.avatar_data_url.as_deref().map(|uri|{
             let encoded=uri.strip_prefix("data:image/png;base64,").or_else(||uri.strip_prefix("data:image/jpeg;base64,"))
                 .ok_or("Invalid portable avatar.")?;
@@ -364,7 +364,7 @@ Core pillars:
     }
     pub fn activate(&mut self,id:&str)->Result<ProfileSnapshot,String>{
         let mut next=self.snapshot();
-        if !next.items.iter().any(|p|p.id==id){return Err("Character not found.".into());}
+        if !next.items.iter().any(|p|p.id==id){return Err("Companion not found.".into());}
         if next.active_id.as_deref()==Some(id){return Ok(next);}
         next.active_id=Some(id.to_owned());
         self.persist(next)
@@ -373,8 +373,8 @@ Core pillars:
     /// conversation records. A remaining character always stays available.
     pub fn delete(&mut self,id:&str)->Result<ProfileSnapshot,String>{
         let mut next=self.snapshot();
-        let index=next.items.iter().position(|p|p.id==id).ok_or("Character not found.")?;
-        if next.items.len()==1{return Err("Create another character before deleting the last one.".into());}
+        let index=next.items.iter().position(|p|p.id==id).ok_or("Companion not found.")?;
+        if next.items.len()==1{return Err("Create another companion before deleting the last one.".into());}
         next.items.remove(index);
         if next.active_id.as_deref()==Some(id){
             next.active_id=next.items.get(index.min(next.items.len()-1)).map(|p|p.id.clone());
@@ -384,7 +384,7 @@ Core pillars:
     }
     pub fn avatar(&mut self,id:&str,input:Option<&[u8]>)->Result<ProfileSnapshot,String>{
         let mut next=self.snapshot();
-        let profile=next.items.iter_mut().find(|p|p.id==id).ok_or("Character not found.")?;
+        let profile=next.items.iter_mut().find(|p|p.id==id).ok_or("Companion not found.")?;
         profile.avatar_data_url=input.map(avatar_data_url).transpose()?;
         self.persist(next)
     }

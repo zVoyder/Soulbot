@@ -7,14 +7,15 @@ use serde::{Deserialize, Serialize};
 use soulbot_core::{ChatMessage, TalkRuntime, discord::{Ask, Channel}};
 use soulbot_discord::{
     gateway::{GatewayConfig, ReplyEngine, build_client_with_voice_and_memory_token, build_discovered_client},
+    memory::{ContactIdentity, ContactMarker, MemoryGateway, MemoryReply, MemoryRequest, PrivateContext},
     invite::{InviteApplication, InviteError, verify_application, DEVELOPER_PORTAL},
-    turn_bridge::{self, VoiceTurnConfig, VoiceTurnEvents},
+    turn_bridge::{self, HostedVoice, VoiceTurnConfig, VoiceTurnEvents},
     voice::{VoiceConfig, VoiceEndpoint, VoiceDiagnostics},
 };
 use std::{
     collections::BTreeSet,
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, Weak, atomic::{AtomicBool, Ordering}},
     time::Duration,
 };
 use tokio::sync::watch;
@@ -77,8 +78,33 @@ struct State {
     stop: Option<watch::Sender<bool>>,
     credential_busy: bool,
     retry_credential: bool,
+    hosted: SharedPersona,
     memory_live: Option<Arc<AtomicBool>>,
+    voices: Option<watch::Sender<Option<Arc<HostedVoice>>>>,
+    switching: Option<HostSelection>,
+    switch_failed: bool,
+    retiring: Option<Weak<AtomicBool>>,
+    switch_id: u64,
+    switch_cancel: Option<Arc<AtomicBool>>,
+    activity: Option<Arc<ActivityLease>>,
     endpoint: Option<VoiceEndpoint>,
+}
+type SharedPersona=Arc<Mutex<Option<Arc<Hosted>>>>;
+struct Hosted { voice:Arc<HostedVoice>, memory:DiscordMemory, id:String }
+#[derive(Clone)]
+pub(crate) struct HostSelection {pub id:String,pub name:String}
+pub(crate) struct HostView {pub selected:HostSelection,pub switching:bool,pub failed:bool,pub revision:u64}
+impl Hosted {
+    fn new(revision:u64,runtime:Arc<dyn TalkRuntime>,config:VoiceTurnConfig,activity:Arc<ActivityLease>,memory:MemoryConfig)->Self{
+        let live=Arc::new(AtomicBool::new(true));
+        let adapter=DiscordMemory::new(memory.path,memory.persona.clone(),Arc::clone(&runtime),
+            Arc::from(config.soul.as_str()),activity,Arc::clone(&live));
+        Self {voice:Arc::new(HostedVoice{revision,runtime,config,live}),memory:adapter,id:memory.persona}
+    }
+    fn selection(&self)->HostSelection{HostSelection{id:self.id.clone(),name:self.voice.config.character_name.clone()}}
+}
+fn current(shared:&SharedPersona)->Option<Arc<Hosted>>{
+    shared.lock().ok()?.as_ref().filter(|h|h.voice.live.load(Ordering::Acquire)).cloned()
 }
 pub(crate) struct MemoryConfig {pub path:PathBuf,pub persona:String}
 #[derive(Default)]
@@ -190,22 +216,24 @@ impl DiscordService {
         if state.stop.is_some() || state.credential_busy { return Err(DiscordFailure::AlreadyRunning); }
         state.status=DiscordStatus {phase:DiscordPhase::Starting,error:None};
         state.stop=Some(stop);
-        let live=Arc::new(AtomicBool::new(true));
-        state.memory_live=Some(Arc::clone(&live));
+        let voice_consent_path=memory.path.parent().map(|directory|directory.join("discord-voice-consent"));
+        state.switch_id=state.switch_id.checked_add(1).ok_or(DiscordFailure::Internal)?;
+        let hosted=Arc::new(Hosted::new(state.switch_id,runtime,character,Arc::clone(&activity),memory));
+        let (voices,voice_changes)=watch::channel(Some(Arc::clone(&hosted.voice)));
+        state.memory_live=Some(Arc::clone(&hosted.voice.live));
+        state.hosted=Arc::new(Mutex::new(Some(hosted)));
+        state.voices=Some(voices);state.activity=Some(activity);
+        let shared=Arc::clone(&state.hosted);
         let store=Arc::clone(&self.state);
         executor.spawn(async move {
-            let voice_consent_path = memory.path.parent().map(|directory| directory.join("discord-voice-consent"));
-            let adapter=Arc::new(DiscordMemory::new(
-                memory.path,memory.persona,Arc::clone(&runtime),Arc::from(character.soul.as_str()),
-                Arc::clone(&activity), Arc::clone(&live),
-            ));
-            let _activity=activity;
-            let result=run(approved,runtime,character,events,listen,&store,adapter,voice_consent_path).await;
-            live.store(false,Ordering::Release);
+            let result=run(approved,events,listen,&store,shared,voice_changes,voice_consent_path).await;
             if let Ok(mut state)=store.lock(){
                 let stopping=state.status.phase==DiscordPhase::Stopping;
                 state.stop.take();
-                state.memory_live.take();
+                Self::retire(&mut state);
+                state.voices.take();state.activity.take();
+                state.switching.take();state.switch_failed=false;state.retiring.take();
+                if let Some(cancel)=state.switch_cancel.take(){cancel.store(true,Ordering::Release);}
                 state.endpoint.take();
                 state.status=match result {
                     Err(error) if !stopping=>DiscordStatus {phase:DiscordPhase::Error,error:Some(error)},
@@ -215,9 +243,76 @@ impl DiscordService {
         });
         Ok(())
     }
+    pub fn host_view(&self)->Option<HostView>{
+        let state=self.state.lock().ok()?;
+        if let Some(selected)=state.switching.clone() {
+            return Some(HostView{selected,switching:!state.switch_failed,failed:state.switch_failed,revision:state.switch_id});
+        }
+        let selected=current(&state.hosted)?.selection();
+        Some(HostView{selected,switching:false,failed:false,revision:state.switch_id})
+    }
+    fn retire(state:&mut State) {
+        if let Some(live)=state.memory_live.take(){live.store(false,Ordering::Release);}
+        if let Ok(mut shared)=state.hosted.lock() {
+            if let Some(old)=shared.take(){
+                old.voice.live.store(false,Ordering::Release);
+                state.retiring=Some(Arc::downgrade(&old.voice.live));
+            }
+        }
+        if let Some(voices)=state.voices.as_ref(){voices.send_replace(None);}
+    }
+    pub fn switch_begin(&self,selected:HostSelection)->Option<u64>{
+        let mut state=self.state.lock().ok()?;
+        if !matches!(state.status.phase,DiscordPhase::Starting|DiscordPhase::GatewayTaskRunning){return None;}
+        state.switch_id=state.switch_id.checked_add(1)?;
+        if let Some(cancel)=state.switch_cancel.take(){cancel.store(true,Ordering::Release);}
+        state.switch_cancel=Some(Arc::new(AtomicBool::new(false)));
+        state.switching=Some(selected);state.switch_failed=false;
+        Self::retire(&mut state);
+        if let Some(endpoint)=&state.endpoint{endpoint.fence_persona_switch();}
+        Some(state.switch_id)
+    }
+    pub fn switch_current(&self,id:u64)->bool{
+        self.state.lock().is_ok_and(|state|state.switch_id==id&&state.switching.is_some())
+    }
+    pub fn switch_cancellation(&self,id:u64)->Option<Arc<AtomicBool>> {
+        let state=self.state.lock().ok()?;
+        if state.switch_id!=id||state.switching.is_none(){return None;}
+        state.switch_cancel.clone()
+    }
+    pub async fn wait_for_switch(&self,id:u64)->Result<Arc<ActivityLease>,DiscordFailure>{
+        tokio::time::timeout(STOP_LIMIT,async{
+            loop {
+                {
+                    let state=self.state.lock().map_err(|_|DiscordFailure::Internal)?;
+                    if state.switch_id!=id||state.switching.is_none(){return Err(DiscordFailure::GatewayStopped);}
+                    if state.retiring.as_ref().is_none_or(|old|old.strong_count()==0) {
+                        return state.activity.clone().ok_or(DiscordFailure::GatewayStopped);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.map_err(|_|DiscordFailure::GatewayUnavailable)?
+    }
+    pub fn switch_complete(&self,id:u64,new:Result<(Arc<dyn TalkRuntime>,VoiceTurnConfig,Arc<ActivityLease>,MemoryConfig),String>){
+        let Ok(mut state)=self.state.lock() else{return};
+        if state.switch_id!=id||state.switching.is_none(){return}
+        state.switch_cancel.take();
+        let Ok((runtime,config,activity,memory))=new else {state.switch_failed=true;return;};
+        let hosted=Arc::new(Hosted::new(id,runtime,config,activity,memory));
+        if let Some(endpoint)=&state.endpoint{endpoint.fence_persona_switch();}
+        let Ok(mut shared)=state.hosted.lock() else{return};
+        *shared=Some(Arc::clone(&hosted));
+        drop(shared);
+        if let Some(voices)=state.voices.as_ref(){voices.send_replace(Some(Arc::clone(&hosted.voice)));}
+        state.memory_live=Some(Arc::clone(&hosted.voice.live));
+        state.switching=None;state.switch_failed=false;state.retiring=None;
+    }
     pub fn stop(&self) {
         if let Ok(mut state)=self.state.lock() {
-            if let Some(live)=&state.memory_live {live.store(false,Ordering::Release);}
+            Self::retire(&mut state);
+            if let Some(cancel)=state.switch_cancel.take(){cancel.store(true,Ordering::Release);}
+            state.switching.take();state.switch_failed=false;
             if let Some(task)=&state.stop {
                 let _=task.send(true);
                 state.status=DiscordStatus {phase:DiscordPhase::Stopping,error:None};
@@ -232,30 +327,59 @@ impl Drop for CredentialReservation<'_>{
 }
 struct Interrupt(Arc<AtomicBool>);
 impl Drop for Interrupt {fn drop(&mut self){self.0.store(true,Ordering::Release);}}
-struct LocalText {runtime:Arc<dyn TalkRuntime>,soul:Arc<str>}
+struct LocalText(SharedPersona);
 #[async_trait::async_trait]
 impl ReplyEngine for LocalText {
     async fn respond(&self, ask: Ask) -> Option<String> {
-        let runtime=Arc::clone(&self.runtime);
-        let soul=Arc::clone(&self.soul);
+        let host=current(&self.0)?;
+        let live=Arc::clone(&host.voice.live);
         let cancel=Interrupt(Arc::new(AtomicBool::new(false)));
         let signal=Arc::clone(&cancel.0);
-        tokio::task::spawn_blocking(move||runtime.reply(&[
-            ChatMessage {role:"system",content:soul.chars().take(8000).collect()},
+        let reply=tokio::task::spawn_blocking(move||host.voice.runtime.reply(&[
+            ChatMessage {role:"system",content:host.voice.config.soul.chars().take(8000).collect()},
             ChatMessage {role:"user",content:ask.prompt.chars().take(8000).collect()},
-        ],&signal)).await.ok()?.ok()
+        ],&signal));
+        let result=tokio::select!{
+            biased;
+            _=async{while live.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(20)).await;}}=>return None,
+            result=reply=>result.ok()?.ok(),
+        };
+        if live.load(Ordering::Acquire){result}else{None}
     }
 }
-async fn run(approved:HostScope,runtime:Arc<dyn TalkRuntime>,character:VoiceTurnConfig,
-    events:Arc<dyn VoiceTurnEvents>,mut stop:watch::Receiver<bool>,status:&Mutex<State>,
-    adapter:Arc<DiscordMemory>,voice_consent_path:Option<PathBuf>) -> Result<(),DiscordFailure>
+struct LocalMemory(SharedPersona);
+#[async_trait::async_trait]
+impl MemoryGateway for LocalMemory {
+    async fn execute(&self,c:PrivateContext,r:MemoryRequest)->MemoryReply {
+        let Some(host)=current(&self.0) else{return MemoryReply::notice("Soulbot is switching companion. Try again shortly.");};
+        let reply=host.memory.execute(c,r).await;
+        if host.voice.live.load(Ordering::Acquire){reply}else{MemoryReply::notice("Soulbot switched companion. Try again.")}
+    }
+    async fn contact_marker(&self,id:ContactIdentity)->Option<ContactMarker>{
+        let host=current(&self.0)?;
+        let result=host.memory.contact_marker(id).await;
+        host.voice.live.load(Ordering::Acquire).then_some(result).flatten()
+    }
+    async fn set_contact_enabled(&self,id:ContactIdentity,enabled:bool)->Option<ContactMarker>{
+        let host=current(&self.0)?;
+        let result=host.memory.set_contact_enabled(id,enabled).await;
+        host.voice.live.load(Ordering::Acquire).then_some(result).flatten()
+    }
+    async fn remember_contact(&self,id:ContactIdentity,revision:i64)->bool{
+        let Some(host)=current(&self.0) else{return false;};
+        host.memory.remember_contact(id,revision).await&&host.voice.live.load(Ordering::Acquire)
+    }
+}
+async fn run(approved:HostScope,events:Arc<dyn VoiceTurnEvents>,mut stop:watch::Receiver<bool>,status:&Mutex<State>,
+    shared:SharedPersona,voices:watch::Receiver<Option<Arc<HostedVoice>>>,voice_consent_path:Option<PathBuf>) -> Result<(),DiscordFailure>
 {
     let token=tokio::select!{
         biased;
         _=stop.changed()=>return Ok(()),
         result=tokio::task::spawn_blocking(native::read)=>result.map_err(|_|DiscordFailure::Internal)??,
     };
-    let engine=Arc::new(LocalText {runtime:Arc::clone(&runtime),soul:Arc::from(character.soul.as_str())});
+    let engine=Arc::new(LocalText(Arc::clone(&shared)));
+    let adapter=Arc::new(LocalMemory(shared));
     let (mut client,endpoint,frames)=tokio::select!{
         biased;
         _=stop.changed()=>return Ok(()),
@@ -285,7 +409,7 @@ async fn run(approved:HostScope,runtime:Arc<dyn TalkRuntime>,character:VoiceTurn
     let shutdown=endpoint.clone();
     let shards=client.shard_manager.clone();
     let mut gateway=tokio::spawn(async move{client.start().await});
-    let mut bridge=tokio::spawn(turn_bridge::run(frames,endpoint,runtime,events,character));
+    let mut bridge=tokio::spawn(turn_bridge::run_hosted(frames,endpoint,events,voices));
     // Do not announce a connected gateway until the actual authenticated
     // Serenity READY event arrives. On timeout, fail with useful local status.
     let initial=tokio::select!{
@@ -442,6 +566,31 @@ mod tests{
 #[cfg(test)]
 mod memory_shutdown_tests {
     use super::*;
+    #[test] fn explicit_switch_supersedes_old_revision_without_signalling_gateway_shutdown() {
+        let service=DiscordService::default();
+        let marker=Arc::new(AtomicBool::new(true));
+        let (stop,waiting)=watch::channel(false);
+        {
+            let mut state=service.state.lock().unwrap();
+            state.stop=Some(stop);state.memory_live=Some(marker.clone());
+            state.status.phase=DiscordPhase::GatewayTaskRunning;
+        }
+        let first=service.switch_begin(HostSelection{id:"one".into(),name:"One".into()}).unwrap();
+        assert!(!marker.load(Ordering::Acquire));
+        assert!(service.host_view().unwrap().switching);
+        let old_cancel=service.switch_cancellation(first).unwrap();
+        let second=service.switch_begin(HostSelection{id:"two".into(),name:"Two".into()}).unwrap();
+        assert!(old_cancel.load(Ordering::Acquire));
+        let next_cancel=service.switch_cancellation(second).unwrap();
+        service.switch_complete(first,Err("stale load".into()));
+        assert!(service.switch_current(second));
+        assert_eq!(service.host_view().unwrap().selected.id,"two");
+        assert!(!*waiting.borrow());
+        service.stop();
+        assert!(*waiting.borrow());
+        assert!(!service.switch_current(second));
+        assert!(next_cancel.load(Ordering::Acquire));
+    }
     #[test] fn stop_revokes_memory_immediately_before_gateway_shutdown() {
         let service=DiscordService::default();
         let marker=Arc::new(AtomicBool::new(true));

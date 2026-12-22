@@ -19,7 +19,7 @@
     stopping:'Disconnecting from Discord…',
     error:'Discord hosting stopped.',
   };
-  let busy=false,phase='off',available=false,localMessage='',turnState='';
+  let busy=false,phase='off',available=false,localMessage='',turnState='',request=0,published='',captionPersona=null;
   const turnLabels={transcribing:'Recognizing speech',thinking:'Preparing reply',speaking:'Playing voice',
     tooShort:'Voice was too short or quiet for recognition',asrFailed:'Local speech recognition failed',noSpeech:'No speech recognized',
     notAddressed:'Recognized speech, but no direct request in this room',replyOrVoiceFailed:'Local reply or voice generation failed',playbackFailed:'Discord voice playback failed'};
@@ -34,9 +34,10 @@
     if(portal)portal.disabled=!available||busy||!api.discordPortal;
   }
   async function refresh(){
+    const revision=++request;
     try{
       const current=await api.discordStatus();
-      if(!current?.available)return;
+      if(revision!==request||!current?.available)return;
       available=true;tab.hidden=false;
       if(phase!==current.phase){localMessage='';turnState='';}
       phase=current.phase;
@@ -47,8 +48,17 @@
         counters.textContent=d.routeActive===false?'No active voice channel. Use /join in Discord.':
           `${number(d.speakingPackets)} incoming packets · ${number(d.unknownSpeakers)} unidentified packets · ${number(d.eligiblePackets)} consented packets · ${number(d.decodedPackets)} decoded packets · ${number(d.queuedFrames)} queued frames · ${number(d.droppedFrames)} dropped frames${turnState?' | '+turnState:''}`;
       }
-      if(phase!=='gatewayTaskRunning')captions?.replaceChildren();
-      status.textContent=current.error||localMessage||phrases[phase]||phrases.error;
+      if(captionPersona!==current.personaRevision||phase!=='gatewayTaskRunning'||current.switchingCompanion)captions?.replaceChildren();
+      captionPersona=current.personaRevision;
+      const active=phase==='gatewayTaskRunning'||phase==='starting'||phase==='stopping';
+      const hosted=active&&current.hostedCompanion;
+      const hostMessage=current.switchingCompanion?'Switching Companion…':current.companionUnavailable?
+        'Companion unavailable. Check its packages or switch to another Companion.':hosted&&phase==='gatewayTaskRunning'&&current.voiceJoined?
+        `${hosted} is online in Discord voice.`:hosted&&phase==='gatewayTaskRunning'?
+        `${hosted} is hosting. Use /join in Discord to connect to voice.`:'';
+      status.textContent=current.error||localMessage||hostMessage||phrases[phase]||phrases.error;
+      const next=JSON.stringify([phase,current.personaRevision,current.switchingCompanion,current.companionUnavailable,current.hostingSelected,current.voiceJoined]);
+      if(next!==published){published=next;window.dispatchEvent?.(new CustomEvent('soulbot:discord-status',{detail:current}));}
       render();
     }catch{/* Older builds may not include native Discord hosting. */}
   }
@@ -84,12 +94,13 @@
   });
   api.onDiscordTurnState?.(state=>{if(phase==='gatewayTaskRunning'&&typeof state==='string'&&Object.hasOwn(turnLabels,state))turnState=turnLabels[state];});
   api.onDiscordCaption?.(caption=>{
-    if(phase!=='gatewayTaskRunning'||!captions||typeof caption?.text!=='string')return;
+    if(phase!=='gatewayTaskRunning'||!captions||typeof caption?.text!=='string'||(captionPersona&&caption.personaRevision!==captionPersona))return;
     const item=document.createElement('li');
     item.textContent='Speaker '+String(caption.speaker)+' · Room '+String(caption.channel)+': '+caption.text.slice(0,8000);
     captions.append(item);
     while(captions.childElementCount>20)captions.firstElementChild.remove();
   });
   tab.addEventListener('click',()=>{localMessage='';void refresh();});
+  window.addEventListener?.('soulbot:characters-updated',()=>{published='';void refresh();});
   void refresh().then(()=>{if(available)window.setInterval(()=>{void refresh();},1200);});
 })();

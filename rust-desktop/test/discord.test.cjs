@@ -113,3 +113,41 @@ test('safe Discord turn diagnostic appears without revealing raw engine text',as
   shell.tab.dispatchEvent(new Event('click'));await ticks();
   assert.doesNotMatch(shell.get('discord-transport-counters').textContent,/private backend text/);
 });
+test('Talk uses joined voice, not gateway readiness; transfer drops prior captions and hides local call controls',()=>{
+  const renderer=fs.readFileSync(path.join(__dirname,'..','web','renderer.js'),'utf8');
+  const lifecycle=renderer.slice(renderer.indexOf('let prewarmSequence=0,discordStatus'),renderer.indexOf('function cancelCompanion()'));
+  const listeners=new Map(),output=[],stages=[];
+  let caption,clears=0;
+  const window={addEventListener:(type,fn)=>listeners.set(type,fn)};
+  const ctx=vm.createContext({window,workspaceTalk:true,api:{onDiscordCaption:fn=>{caption=fn;}},
+    clearTranscript:()=>clears++,cancelCompanion(){},prepareCompanion(){},
+    append:(...args)=>output.push(args),show:(_,stage)=>stages.push(stage)});
+  const status=detail=>listeners.get('soulbot:discord-status')({detail});
+  vm.runInContext(lifecycle,ctx);
+  const a={phase:'gatewayTaskRunning',hostingSelected:true,voiceJoined:false,personaRevision:'1'};
+  status(a);assert.match(stages.at(-1),/use \/join/);
+  caption({personaRevision:'1',speaker:'101',text:'not in voice'});assert.equal(output.length,0);
+  status({...a,voiceJoined:true});assert.equal(stages.at(-1),'Online on Discord');
+  caption({personaRevision:'1',speaker:'101',text:'Ciao'});assert.deepEqual(output.pop(),['discord','Ciao','Discord · Speaker 101']);
+  ctx.workspaceTalk=false;caption({personaRevision:'1',speaker:'101',text:'not on Talk'});assert.equal(output.length,0);
+  ctx.workspaceTalk=true;assert.equal(stages.at(-1),'Online on Discord');
+  status({...a,voiceJoined:true,switchingCompanion:true,personaRevision:'2'});
+  assert.equal(stages.at(-1),'Switching Companion…');
+  caption({personaRevision:'1',speaker:'101',text:'stale'});assert.equal(output.length,0);
+  status({...a,voiceJoined:true,personaRevision:'2'});
+  caption({personaRevision:'1',speaker:'101',text:'stale'});assert.equal(output.length,0);
+  caption({personaRevision:'2',speaker:'202',speakerName:'Alice',text:'Buongiorno'});assert.deepEqual(output.pop(),['discord','Buongiorno','Discord · Alice']);
+  status({...a,voiceJoined:false,personaRevision:'2'});assert.match(stages.at(-1),/use \/join/);assert.ok(clears>=4);
+  assert.match(renderer,/ui\.talk\.hidden=!!discord;/);
+  assert.match(renderer,/ui\['mute-mic'\]\.hidden=!!discord;/);
+  assert.match(renderer,/async function start\(\) \{\n  if \(discordPresentation\(\)/);
+});
+test('native transfer is restricted to actual active selection, not profile edits or tab navigation',()=>{
+  const main=fs.readFileSync(path.join(__dirname,'..','src','main.rs'),'utf8');
+  const editor=main.split('fn save_character(')[1].split('fn pick_avatar(')[0];
+  const [save,select]=editor.split('fn activate_character(');
+  assert.doesNotMatch(save,/transfer_discord_host|discord\.stop/);
+  assert.match(select,/if current!=snapshot\.active_id[\s\S]*transfer_discord_host/);
+  assert.doesNotMatch(select,/discord\.stop/);
+  assert.match(main,/fn discord_stop[\s\S]*?desktop\.discord\.stop\(\)/);
+});
