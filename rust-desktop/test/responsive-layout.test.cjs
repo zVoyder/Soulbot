@@ -59,3 +59,11 @@ test('Talk has exactly the call toggle and mute, with captions always present an
   assert.doesNotMatch(controls,/toggle-captions|id="stop"/);
   assert.match(css,/#screen-talk \.talk-stage \{background:var\(--frame\);border:0;border-radius:0;box-shadow:none;/);
 });
+
+test('clone reference checkbox is sized separately from text-input controls',()=>{
+  const html=require('node:fs').readFileSync(require('node:path').join(__dirname,'..','web','index.html'),'utf8');
+  const css=require('node:fs').readFileSync(require('node:path').join(__dirname,'..','web','styles.css'),'utf8');
+  assert.match(html,/class="clone-detail-check"><input id="clone-reference-detail" type="checkbox">/);
+  assert.match(css,/#clone-detail-option \.clone-detail-check\s*\{[^}]*display:flex;[^}]*align-items:center;/);
+  assert.match(css,/#clone-detail-option input\[type="checkbox"\]\s*\{[^}]*width:16px;[^}]*flex:0 0 16px;/);
+});

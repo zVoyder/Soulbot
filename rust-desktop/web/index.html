@@ -246,8 +246,7 @@
             </div>
             <label for="character-language">Character language
               <select id="character-language" name="language">
-            <option value="auto">Automatic — detect the speaker’s language</option>
-            <option value="it">Italiano</option><option value="en">English</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="es">Español</option><option value="pt">Português</option><option value="ru">Русский</option><option value="ja">日本語</option><option value="zh">中文</option><option value="ko">한국어</option><option value="ar">العربية</option><option value="hi">हिन्दी</option><option value="nl">Nederlands</option><option value="pl">Polski</option><option value="tr">Türkçe</option><option value="sv">Svenska</option><option value="ro">Română</option><option value="cs">Čeština</option><option value="el">Ελληνικά</option><option value="yue">廣東話</option><option value="id">Bahasa Indonesia</option><option value="th">ไทย</option><option value="vi">Tiếng Việt</option><option value="ms">Bahasa Melayu</option><option value="da">Dansk</option><option value="fi">Suomi</option><option value="fil">Filipino</option><option value="fa">فارسی</option><option value="hu">Magyar</option><option value="mk">Македонски</option>
+                <option value="auto">Automatic — detect the speaker’s language</option>
           </select>
             </label>
             <p class="device-note">Automatically selects a compatible installed voice and speech recognition. Discord keeps multilingual speaker detection.</p>
@@ -264,7 +263,7 @@
                 <select id="character-voice" name="voiceId"><option value="">Host default</option></select>
               </label>
             </div>
-            <label id="clone-detail-option" hidden><span><input id="clone-reference-detail" type="checkbox"> Prefer reference detail for cloned voices</span>
+            <label id="clone-detail-option" class="clone-detail-option" hidden><span class="clone-detail-check"><input id="clone-reference-detail" type="checkbox"><span>Prefer reference detail for cloned voices</span></span>
               <small class="device-note">Off: use the fast local GPU clone when available. On: keep the reference-conditioned Base engine, which may preserve more of the original speaking style but uses more CPU.</small>
             </label>
             <p class="device-note">Automatic follows the character language. Explicit selections take precedence. Packages must be installed before Talk.</p>
@@ -364,17 +363,28 @@
         <button type="button" id="refresh-models" class="button button-secondary">Refresh</button>
       </div>
       <p class="feedback" id="models-feedback" role="status"></p>
+      <div class="package-tabs" role="tablist" aria-label="Package categories">
+        <button type="button" class="package-tab" role="tab" id="package-tab-llm" aria-controls="package-section-llm" aria-selected="true">Language models</button>
+        <button type="button" class="package-tab" role="tab" id="package-tab-stt" aria-controls="package-section-stt" aria-selected="false">Speech recognition</button>
+        <button type="button" class="package-tab" role="tab" id="package-tab-tts" aria-controls="package-section-tts" aria-selected="false">Voices</button>
+      </div>
       <div id="model-list" class="package-groups" aria-label="Package catalog">
-        <section class="package-group" aria-labelledby="packages-llm-title">
+        <section class="package-group" id="package-section-llm" role="tabpanel" aria-labelledby="package-tab-llm">
           <header><span class="package-tag">01</span><div><h3 id="packages-llm-title">Language models (LLMs)</h3><p class="detail">Think and respond. Choose a model that fits your computer.</p></div></header>
+          <label class="package-search" for="package-search-llm"><span class="package-search-label">Search language models</span><input type="search" id="package-search-llm" placeholder="Search language models" autocomplete="off"></label>
+          <p id="package-empty-llm" class="detail package-empty" role="status" hidden>No matching packages.</p>
           <ul class="model-list" id="packages-llm" aria-label="Language models"></ul>
         </section>
-        <section class="package-group" aria-labelledby="packages-stt-title">
+        <section class="package-group" id="package-section-stt" role="tabpanel" aria-labelledby="package-tab-stt" hidden>
           <header><span class="package-tag">02</span><div><h3 id="packages-stt-title">Transcription</h3><p class="detail">Turn your speech into text.</p></div></header>
+          <label class="package-search" for="package-search-stt"><span class="package-search-label">Search speech recognition</span><input type="search" id="package-search-stt" placeholder="Search transcription packages" autocomplete="off"></label>
+          <p id="package-empty-stt" class="detail package-empty" role="status" hidden>No matching packages.</p>
           <ul class="model-list" id="packages-stt" aria-label="Transcription packages"></ul>
         </section>
-        <section class="package-group" aria-labelledby="packages-tts-title">
+        <section class="package-group" id="package-section-tts" role="tabpanel" aria-labelledby="package-tab-tts" hidden>
           <header><span class="package-tag">03</span><div><h3 id="packages-tts-title">Voices</h3><p class="detail">Read replies aloud in your character’s voice.</p></div></header>
+          <label class="package-search" for="package-search-tts"><span class="package-search-label">Search voices</span><input type="search" id="package-search-tts" placeholder="Search voices by name or language" autocomplete="off"></label>
+          <p id="package-empty-tts" class="detail package-empty" role="status" hidden>No matching packages.</p>
           <ul class="model-list" id="packages-tts" aria-label="Voice packages"></ul>
         </section>
       </div>

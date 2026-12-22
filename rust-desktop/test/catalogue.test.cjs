@@ -126,3 +126,55 @@ test('download, cancel, progress and host-installed status are distinct',async()
   assert.equal(progress.hidden,true);
 });
 
+
+test('character selectors list installed usable packs and supported languages only; saved missing override is preserved',async()=>{
+  const models=[
+    {id:'llm-ready',kind:'llm',title:'Ready language model',status:'installed'},
+    {id:'llm-download',kind:'llm',title:'Download language model',status:'available'},
+    {id:'whisper-base-multilingual',kind:'stt',title:'Whisper',status:'installed',languages:[]},
+    {id:'whisper-pending',kind:'stt',title:'Pending ASR',status:'downloading',languages:['fr']},
+    {id:'piper-it-paola-medium',kind:'tts',title:'Paola',status:'installed',languages:['it-IT']},
+    {id:'linnet-en-f1',kind:'tts',title:'Linnet female',status:'installed',languages:['en']},
+    {id:'linnet-en-35m',kind:'tts',title:'Linnet engine package',status:'installed',languages:['en']},
+    {id:'piper-fr-siwis-medium',kind:'tts',title:'Siwis',status:'available',languages:['fr-FR']},
+  ];
+  const shell=setup({characters:async()=>({activeId:'a',items:[{id:'a',name:'Aurel',soul:'Be steady.',modelId:'llm-download',language:'de'}]}),models:async()=>models});
+  await tick();shell.buttons[1].click();await tick();await tick();
+  const options=id=>shell.el.get(id).children;
+  assert.deepEqual(options('character-model').map(o=>o.value),['','llm-ready','llm-download']);
+  assert.equal(options('character-model').at(-1).disabled,true);
+  assert.equal(shell.el.get('character-model').value,'llm-download');
+  assert.deepEqual(options('character-stt').map(o=>o.value),['','whisper-base-multilingual']);
+  assert.deepEqual(options('character-voice').map(o=>o.value),['','piper-it-paola-medium','linnet-en-f1']);
+  assert.deepEqual(options('character-language').map(o=>o.value),['auto','it','en','de']);
+  assert.equal(options('character-language').at(-1).disabled,true);
+  shell.emit({...models.at(-1),status:'installed'});
+  assert.deepEqual(options('character-language').map(o=>o.value),['auto','it','en','fr','de']);
+  assert.deepEqual(options('character-voice').map(o=>o.value),['','piper-it-paola-medium','linnet-en-f1','piper-fr-siwis-medium']);
+});
+
+test('three package tabs retain independent searches; downloads remain discoverable',async()=>{
+  const shell=setup({models:async()=>[
+    {id:'llm-ready',kind:'llm',title:'Qwen model',status:'installed'},
+    {id:'whisper-base-multilingual',kind:'stt',title:'Whisper',status:'installed'},
+    {id:'piper-it-paola-medium',kind:'tts',title:'Paola',status:'available',languages:['it-IT']},
+    {id:'linnet-en-f1',kind:'tts',title:'Linnet female',status:'installed',languages:['en']},
+  ]});
+  await tick();shell.buttons[2].click();await tick();
+  assert.equal(shell.el.get('package-section-llm').hidden,false);
+  assert.equal(shell.el.get('package-section-tts').hidden,true);
+  shell.el.get('package-tab-tts').click();
+  assert.equal(shell.el.get('package-section-tts').hidden,false);
+  assert.equal(shell.el.get('package-section-llm').hidden,true);
+  const search=shell.el.get('package-search-tts'),rows=shell.el.get('packages-tts').children;
+  search.value='italiano';search.dispatchEvent(new Event('input'));
+  assert.equal(rows[0].hidden,false);assert.equal(rows[1].hidden,true);
+  assert.equal(rows[0].children[1].textContent,'Download');
+  shell.el.get('package-tab-stt').click();
+  const sttSearch=shell.el.get('package-search-stt');
+  sttSearch.value='no match';sttSearch.dispatchEvent(new Event('input'));
+  assert.equal(shell.el.get('package-empty-stt').hidden,false);
+  shell.el.get('package-tab-tts').click();assert.equal(search.value,'italiano');
+  search.value='';search.dispatchEvent(new Event('input'));
+  assert.ok(rows.every(row=>!row.hidden));
+});

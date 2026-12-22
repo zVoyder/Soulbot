@@ -888,3 +888,19 @@ body { min-width:0; }
 .button.button-danger:not(:disabled):hover{background:#41262a;border-color:#f3a5a9;}
 
 #soul-description-count[data-error=true],#soul-pillars-count[data-error=true],#soul-limit-note{color:#f3a5a9;}
+
+
+/* Installed choices remain uncluttered; the catalogue has its own search. */
+#clone-detail-option {display:grid;gap:6px;margin-top:12px;min-width:0;}
+#clone-detail-option .clone-detail-check {display:flex;align-items:center;justify-content:flex-start;gap:9px;min-width:0;line-height:1.35;}
+#clone-detail-option input[type="checkbox"] {width:16px;height:16px;flex:0 0 16px;min-width:16px;max-width:16px;margin:0;padding:0;accent-color:var(--accent);}
+#clone-detail-option .device-note {margin:0 0 0 25px;line-height:1.5;}
+.package-tabs {display:flex;gap:5px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin:4px 0 12px;padding-bottom:7px;}
+.package-tab {border:1px solid transparent;border-radius:7px;padding:8px 12px;color:var(--secondary);background:transparent;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer;white-space:nowrap;}
+.package-tab:hover {background:#202a24;color:#edf5ee;}
+.package-tab[aria-selected="true"] {background:#263b30;border-color:#41614e;color:var(--accent);}
+.package-search {display:grid;gap:5px;margin:0 0 13px;max-width:560px;}
+.package-search-label {font-size:.77rem;color:var(--secondary);}
+.package-search input {width:100%;min-width:0;box-sizing:border-box;padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:#111a15;color:#edf5ee;font:inherit;}
+.package-search input:focus-visible {outline:1px solid var(--accent);outline-offset:1px;}
+.package-empty {padding:8px 0;color:var(--secondary);}

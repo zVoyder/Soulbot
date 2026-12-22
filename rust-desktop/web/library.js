@@ -9,10 +9,23 @@
     'character-list','characters-empty','character-name','character-family','character-display','character-soul','soul-description-count','soul-pillars-count','soul-limit-note',
     'character-language','character-advanced','clone-detail-option','clone-reference-detail','character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
     'save-character','activate-character','delete-character','open-profile','open-soul','open-memory','core-character-name','core-character-status','export-menu','export-character','export-profile','export-with-memory','import-character','import-character-file','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
+    'package-tab-llm','package-tab-stt','package-tab-tts','package-section-llm','package-section-stt','package-section-tts','package-search-llm','package-search-stt','package-search-tts','package-empty-llm','package-empty-stt','package-empty-tts',
   ].map(id=>[id,byId(id)]));
   const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice','character-pillars','character-language'];
   const downloadStates={available:'Available',downloading:'Downloading',installed:'Installed',error:'Download error'};
   const kindLabels={llm:'Language model',stt:'Speech recognition',tts:'Voice'};
+  const packageKinds=['llm','stt','tts'];
+  const languageChoices=[
+    ['it','Italiano','Italian'],['en','English','English'],['de','Deutsch','German'],['fr','Français','French'],['es','Español','Spanish'],
+    ['pt','Português','Portuguese'],['ru','Русский','Russian'],['ja','日本語','Japanese'],['zh','中文','Chinese'],['ko','한국어','Korean'],
+    ['ar','العربية','Arabic'],['hi','हिन्दी','Hindi'],['nl','Nederlands','Dutch'],['pl','Polski','Polish'],['tr','Türkçe','Turkish'],
+    ['sv','Svenska','Swedish'],['ro','Română','Romanian'],['cs','Čeština','Czech'],['el','Ελληνικά','Greek'],['yue','廣東話','Cantonese'],
+    ['id','Bahasa Indonesia','Indonesian'],['th','ไทย','Thai'],['vi','Tiếng Việt','Vietnamese'],['ms','Bahasa Melayu','Malay'],
+    ['da','Dansk','Danish'],['fi','Suomi','Finnish'],['fil','Filipino','Filipino'],['fa','فارسی','Persian'],['hu','Magyar','Hungarian'],['mk','Македонски','Macedonian'],
+  ];
+  const qwenCloneLanguages=['zh','en','ja','ko','de','fr','ru','pt','es','it'];
+  const engineOnly=new Set(['qwen3-tts-base-1.7b','qwen-native-tts-0.6b-q4','qwen-native-tts-base-1.7b-q4','qwen3-tts-llama-base-1.7b-q4','linnet-en-35m']);
+  let activePackageKind='llm';
   const isFn=name=>typeof api?.[name]==='function';
   let coreView='profile';
   let activeTab='talk', snapshot={activeId:null,items:[]};
@@ -199,24 +212,57 @@
     controls['avatar-note'].textContent=saved ? 'Choose a local PNG or JPEG up to 2 MB.' : 'Save a new character before choosing an avatar.';
     avatar(controls['avatar-preview'],item||{name:controls['character-name'].value||'New'});
   }
+  function installedOptions(kind){
+    return [...models.values()].filter(item=>item.kind===kind&&item.status==='installed'&&!engineOnly.has(item.id));
+  }
+  function retainSavedSelection(options,selected,label){
+    // Avoid silently discarding an existing character override when a package
+    // is missing or the catalogue is still loading. The disabled placeholder
+    // represents ONLY that prior selection, not an available download choice.
+    const unavailable=new Option(label,selected);unavailable.disabled=true;options.push(unavailable);
+  }
   function selectModels(target,kind,selected) {
     const options=[new Option('Automatic','')];
-    const visible=[...models.values()].filter(item=>item.kind===kind&&item.id!=="qwen3-tts-base-1.7b"&&item.id!=="qwen-native-tts-0.6b-q4"&&item.id!=="qwen-native-tts-base-1.7b-q4"&&item.id!=="qwen3-tts-llama-base-1.7b-q4"&&item.id!=="linnet-en-35m");
-    for(const item of visible) {
-      const tag=item.status==='installed'?'':' (not installed)';
-      options.push(new Option((item.title||item.id)+tag,item.id));
-    }
-    if(selected&&!visible.some(item=>item.id===selected)) options.push(new Option(selected+' (not in catalog)',selected));
+    const visible=installedOptions(kind);
+    for(const item of visible)options.push(new Option(item.title||item.id,item.id));
+    if(selected&&!visible.some(item=>item.id===selected))retainSavedSelection(options,selected,'Saved selection unavailable');
     target.replaceChildren(...options);
     target.value=selected||'';
   }
+  const baseLanguage=tag=>String(tag||'').trim().toLowerCase().split(/[-_]/)[0];
+  function availableLanguages(){
+    const recognition=installedOptions('stt'),voices=installedOptions('tts');
+    const voiceLanguages=new Set();
+    for(const voice of voices){
+      const tags=Array.isArray(voice.languages)?voice.languages:[];
+      // The private clone's model supports the same explicit languages as Qwen TTS.
+      for(const tag of tags.length?tags:/^clone-[a-f0-9]{32}$/.test(voice.id)?qwenCloneLanguages:[])voiceLanguages.add(baseLanguage(tag));
+    }
+    return languageChoices.filter(([code])=>voiceLanguages.has(code)&&recognition.some(item=>{
+      const tags=Array.isArray(item.languages)?item.languages:[];
+      // Existing verified Whisper/Qwen ASR packs are multilingual and list
+      // no tags; their supported language choice is bounded by the backend.
+      return tags.length?tags.some(tag=>baseLanguage(tag)===code):/^(whisper-|qwen3?-asr-)/.test(item.id);
+    }));
+  }
+  function selectLanguages(selected='auto'){
+    const target=controls['character-language'],options=[new Option('Automatic — detect the speaker’s language','auto')];
+    const available=availableLanguages();
+    for(const [code,label] of available)options.push(new Option(label,code));
+    if(selected&&selected!=='auto'&&!available.some(([code])=>code===selected)){
+      const label=languageChoices.find(([code])=>code===selected)?.[1]||'Current language';
+      retainSavedSelection(options,selected,label+' — saved selection');
+    }
+    target.replaceChildren(...options);target.value=selected||'auto';
+  }
   function modelPickers(force=false) {
-    const signature=[...models.values()].map(item=>[item.id,item.kind,item.title,item.status==='installed'].join('|')).join('\n');
+    const signature=[...models.values()].map(item=>[item.id,item.kind,item.title,item.status==='installed',(item.languages||[]).join(',')].join('|')).join('\n');
     if(!force&&signature===modelSignature)return;
     modelSignature=signature;
     selectModels(controls['character-model'],'llm',controls['character-model'].value);
     selectModels(controls['character-stt'],'stt',controls['character-stt'].value);
     selectModels(controls['character-voice'],'tts',controls['character-voice'].value);
+    selectLanguages(controls['character-language'].value||'auto');
   }
   function fillEditor(item) {
     draftId=item?.id||null;
@@ -232,8 +278,7 @@
     controls['character-pillars'].value=split>=0?soulText.slice(split+delimiter.length):'';
     let previousLanguage='auto';
     try{previousLanguage=localStorage.getItem('soulbot:speech-language')||'auto';}catch{}
-    controls['character-language'].value=item?.language||(item?previousLanguage:'auto');
-    if(!controls['character-language'].value)controls['character-language'].value='auto';
+    selectLanguages(item?.language||(item?previousLanguage:'auto'));
     controls['character-advanced'].open=Boolean(item?.sttId||item?.voiceId||item?.modelId);
     controls['clone-reference-detail'].checked=Boolean(item?.preferReferenceDetail);
     selectModels(controls['character-model'],'llm',item?.modelId||'');
@@ -359,6 +404,38 @@
     if(value>=1024)return Math.round(value/1024)+' KiB';
     return Math.round(value)+' B';
   }
+  function searchText(value){return String(value??'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');}
+  function packageMatches(item,query){
+    const words=searchText(query).trim().split(/\s+/).filter(Boolean);
+    if(!words.length)return true;
+    const tags=Array.isArray(item.languages)?item.languages:[];
+    const languageNames=tags.flatMap(tag=>languageChoices.find(([code])=>code===baseLanguage(tag))||[]);
+    const haystack=searchText([item.id,item.title,item.kind,item.engine,item.status,downloadStates[item.status],item.language,item.license,item.routingPreset,...tags,...languageNames].join(' '));
+    return words.every(word=>haystack.includes(word));
+  }
+  function filterPackages(kind){
+    const query=controls['package-search-'+kind]?.value||'';
+    let count=0;
+    for(const item of models.values()){
+      if(item.kind!==kind)continue;
+      const visible=packageMatches(item,query);
+      const row=modelCards.get(item.id)?.row;
+      if(row)row.hidden=!visible;
+      if(visible)count++;
+    }
+    const empty=controls['package-empty-'+kind];
+    if(empty){empty.hidden=count!==0;empty.textContent=query.trim()?'No matching packages.':'No packages available.';}
+  }
+  function setPackageKind(kind){
+    if(!packageKinds.includes(kind))return;
+    activePackageKind=kind;
+    for(const entry of packageKinds){
+      const active=entry===kind,tab=controls['package-tab-'+entry],section=controls['package-section-'+entry];
+      if(tab){tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;}
+      if(section)section.hidden=!active;
+    }
+    filterPackages(kind);
+  }
   function paintModel(item) {
     let parts=modelCards.get(item.id);
     if(!parts) {
@@ -394,6 +471,7 @@
     button.disabled=downloading ? !isFn('cancelModel')||action==='cancel' :
       !isFn('downloadModel')||!!action||item.status==='installed'||!Object.hasOwn(downloadStates,item.status);
     controls['models-empty'].hidden=models.size>0;
+    filterPackages(item.kind);
   }
   function setModel(item,rev) {
     if(!item||typeof item.id!=='string'||!item.id||!Object.hasOwn(kindLabels,item.kind)||
@@ -418,6 +496,14 @@
         const result=await api.models();
         if(!Array.isArray(result))throw new Error('The desktop host did not return a package catalog.');
         for(const entry of result)setModel(entry,rev);
+        const returned=new Set(result.map(entry=>entry?.id));
+        for(const id of models.keys()){
+          if(!returned.has(id)&&(modelRevisions.get(id)||0)<=rev){
+            modelCards.get(id)?.row.remove?.();modelCards.delete(id);models.delete(id);modelRevisions.delete(id);
+          }
+        }
+        modelPickers();for(const kind of packageKinds)filterPackages(kind);
+        controls['models-empty'].hidden=models.size>0;
         if(!models.size)controls['models-empty'].textContent='No packages found.';
         feedback('models','');
       } catch(error) {
@@ -449,7 +535,16 @@
 
   for(const button of nav)button.addEventListener('click',()=>showPage(button.dataset.screen));
   window.addEventListener('soulbot:open-settings',()=>showPage('settings'));
-  window.addEventListener('soulbot:open-packages',()=>showPage('models'));
+  window.addEventListener('soulbot:open-packages',()=>{setPackageKind('tts');showPage('models');});
+  for(const kind of packageKinds){
+    controls['package-tab-'+kind]?.addEventListener('click',()=>setPackageKind(kind));
+    controls['package-search-'+kind]?.addEventListener('input',()=>filterPackages(kind));
+    controls['package-tab-'+kind]?.addEventListener('keydown',event=>{
+      const at=packageKinds.indexOf(kind),target=event.key==='ArrowRight'?packageKinds[(at+1)%3]:event.key==='ArrowLeft'?packageKinds[(at+2)%3]:event.key==='Home'?packageKinds[0]:event.key==='End'?packageKinds.at(-1):null;
+      if(target){event.preventDefault();setPackageKind(target);controls['package-tab-'+target]?.focus();}
+    });
+  }
+  setPackageKind(activePackageKind);
   window.addEventListener('soulbot:voice-studio-updated',event=>{
     const ids=new Set((event.detail?.voices||[]).map(voice=>voice.id));
     for(const id of models.keys()){
