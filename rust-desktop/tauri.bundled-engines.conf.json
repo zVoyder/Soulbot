@@ -1,7 +1,0 @@
-{
-  "bundle": {
-    "resources": {
-      "provisioned/engines/": "engines/"
-    }
-  }
-}
