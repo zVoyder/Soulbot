@@ -323,7 +323,7 @@ fn run_engine(
 ) -> Result<(), EngineError> {
     check_cancel(cancel)?;
     command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
-    let mut child = Running(command.spawn().map_err(|err| io_at("Could not launch the local engine", err))?);
+    let mut child = Running(crate::owned_worker::spawn(&mut command).map_err(|err| io_at("Could not launch the local engine", err))?);
     let writer = input.map(|bytes| {
         let mut stdin = child.0.stdin.take().expect("stdin was piped");
         let (send, receive) = std::sync::mpsc::sync_channel(1);
@@ -751,7 +751,7 @@ impl LlamaRuntime {
             // The CPU runtime is independent, including its projector.
             cmd.args(["--n-gpu-layers","0","--no-mmproj-offload"]);
         }
-        let mut child=Running(cmd.spawn().map_err(|e|io_at("Could not launch local llama-server",e))?);
+        let mut child=Running(crate::owned_worker::spawn(&mut cmd).map_err(|e|io_at("Could not launch local llama-server",e))?);
         let start=Instant::now();
         loop {
             check_cancel(cancel)?;

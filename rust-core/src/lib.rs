@@ -39,3 +39,6 @@ pub mod pocket_tts;
 pub mod voice_reply;
 
 pub mod call_intent;
+
+/// Lifetime management for application-owned local workers.
+pub mod owned_worker;

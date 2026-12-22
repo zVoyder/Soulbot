@@ -102,7 +102,7 @@ impl Pipes {
             cmd.creation_flags(0x08000000);
             for key in ["SystemRoot","WINDIR"] {if let Some(v)=std::env::var_os(key){cmd.env(key,v);}}
         }
-        let mut child=cmd.spawn().map_err(|_|Error::NotInstalled)?;
+        let mut child=crate::owned_worker::spawn(&mut cmd).map_err(|_|Error::NotInstalled)?;
         let mut stdin=child.stdin.take().expect("piped stdin");
         let mut stdout=child.stdout.take().expect("piped stdout");
         let (input,inbox)=mpsc::sync_channel::<Vec<u8>>(1);

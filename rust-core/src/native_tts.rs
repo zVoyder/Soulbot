@@ -182,7 +182,7 @@ impl Process {
             }
         }
         let _ = engine_dir;
-        let mut child = command.spawn().map_err(|_| "Could not launch local native speech sidecar.")?;
+        let mut child = crate::owned_worker::spawn(&mut command).map_err(|_| "Could not launch local native speech sidecar.")?;
         let Some(input) = child.stdin.take() else {
             let _ = child.kill(); let _ = child.wait();
             return Err("Native speech subprocess stdin unavailable.".into());

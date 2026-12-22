@@ -2258,6 +2258,8 @@ fn main() {
         } = event
         {
             api.prevent_exit();
+        } else if matches!(event, RunEvent::Exit) {
+            soulbot_core::owned_worker::shutdown();
         }
     });
 }

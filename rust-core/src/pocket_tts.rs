@@ -212,7 +212,7 @@ impl PocketTts {
             command.creation_flags(0x08000000);
             if let Some(root)=std::env::var_os("SystemRoot") { let root=PathBuf::from(root); checked(&root,true)?; command.env("SystemRoot",root); }
         }
-        let mut child=ChildGuard(command.spawn().map_err(|_|"Could not launch Pocket TTS.")?);
+        let mut child=ChildGuard(crate::owned_worker::spawn(&mut command).map_err(|_|"Could not launch Pocket TTS.")?);
         let mut input=child.0.stdin.take().ok_or("Pocket TTS stdin unavailable.")?;
         let output=child.0.stdout.take().ok_or("Pocket TTS stdout unavailable.")?;
         let writer=thread::Builder::new().name("pocket-input".into()).spawn(move||input.write_all(text.as_bytes()))
