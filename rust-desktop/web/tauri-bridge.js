@@ -76,6 +76,8 @@
     onStopListening(callback) { return listen('soulbot:stop-listening',callback); },
     discordStatus() { return app.core.invoke('discord_status'); },
     discordInvite() { return app.core.invoke('discord_invite'); },
+    discordConfigure() { return app.core.invoke('discord_configure'); },
+    discordPortal() { return app.core.invoke('discord_open_portal'); },
     onDiscordCaption(callback) { return listen('soulbot:discord-caption', callback); },
     characters() { return app.core.invoke('characters'); },
     saveCharacter(draft) { return app.core.invoke('save_character',{draft}); },

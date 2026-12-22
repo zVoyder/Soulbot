@@ -1277,6 +1277,19 @@ fn discord_error(error:discord_service::DiscordFailure)->&'static str{
     }
 }
 #[tauri::command]
+async fn discord_open_portal(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<(),String>{
+    require_main(&window)?;
+    #[cfg(all(feature="discord",windows))]
+    {
+        let service=Arc::clone(&desktop.discord);
+        let activity=desktop.protect_activity()?;
+        tauri::async_runtime::spawn_blocking(move||{let _activity=activity;service.open_developer_portal()}).await
+            .map_err(|_|"Could not open Discord Developer Portal.".to_owned())?.map_err(|e|discord_error(e).to_owned())
+    }
+    #[cfg(not(all(feature="discord",windows)))]
+    {let _=desktop;Err("Discord hosting is not included in this build.".into())}
+}
+#[tauri::command]
 async fn discord_configure(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<bool,String>{
     require_main(&window)?;
     #[cfg(all(feature="discord",windows))]
@@ -1395,7 +1408,7 @@ fn main() {
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
             person_memory_snapshot, person_alias_save, person_alias_forget, person_fact_forget,
-            discord_status, discord_invite
+            discord_status, discord_invite, discord_configure, discord_open_portal
         ])
         .setup(|app| {
             // An unsigned preview has no updater plugin config or verification key.

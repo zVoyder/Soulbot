@@ -46,6 +46,8 @@
     "allow-person-alias-forget",
     "allow-person-fact-forget",
     "allow-discord-status",
-    "allow-discord-invite"
+    "allow-discord-invite",
+    "allow-discord-configure",
+    "allow-discord-open-portal"
   ]
 }

@@ -97,7 +97,12 @@ impl DiscordService {
     }
     pub fn configure_native(&self) -> Result<bool, DiscordFailure> {
         let _reservation=self.reserve_credentials()?;
-        native::prompt_and_save()
+        let saved=native::prompt_and_save()?;
+        if saved {if let Ok(mut state)=self.state.lock(){state.retry_credential=false;}}
+        Ok(saved)
+    }
+    pub fn open_developer_portal(&self) -> Result<(),DiscordFailure>{
+        native::open_browser(DEVELOPER_PORTAL)
     }
     pub fn forget_credential(&self) -> Result<(), DiscordFailure> {
         let _reservation=self.reserve_credentials()?;

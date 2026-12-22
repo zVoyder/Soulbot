@@ -22,6 +22,8 @@ async function build(available, phase='off'){
       commands.push([name,body]);
       if(name==='discord_status')return {available,phase};
       if(name==='discord_invite')return 'Invite opened. Choose your server in Discord.';
+      if(name==='discord_configure')return true;
+      if(name==='discord_open_portal')return null;
     }},
     event:{listen:async(name,cb)=>{events.set(name,cb);return ()=>events.delete(name);}},
   },setInterval(){}};
@@ -37,12 +39,14 @@ test('supported and unsupported builds do not start or invite Discord on open',a
     assert.equal(shell.tab.hidden,!enabled);
   }
 });
-test('the entire Discord page has one action and no IDs, credentials, settings or transcript',()=>{
+test('Discord page has a three-step guide and never exposes a renderer credential input',()=>{
   const panel=markup.match(/<section id="screen-discord"[\s\S]*?<\/section>/)[0];
-  assert.equal((panel.match(/<button\b/g)||[]).length,1);
+  assert.equal((panel.match(/<button\b/g)||[]).length,3);
   assert.match(panel,/Invite to Server/);
   assert.doesNotMatch(panel,/<(?:input|textarea|select|form)\b/);
-  assert.doesNotMatch(panel,/Allowed server|Allowed voice|token|Live transcript/i);
+  assert.match(panel,/Enter bot token/);
+  assert.match(panel,/Developer Portal/);
+  assert.doesNotMatch(panel,/Allowed server|Allowed voice|Live transcript/i);
 });
 test('Invite opens native official setup without passing guilds, owner, token or voice rooms',async()=>{
   const shell=await build(true);
@@ -62,4 +66,16 @@ test('no invite while stopping',async()=>{
   assert.equal(shell.get('discord-invite').disabled,true);
   shell.get('discord-invite').dispatchEvent(new Event('click'));await ticks();
   assert.equal(shell.commands.filter(([cmd])=>cmd==='discord_invite').length,0);
+});
+
+
+test('guide opens only fixed official portal and protected native credential prompt, never sends a token',async()=>{
+  const shell=await build(true);
+  shell.get('discord-portal').dispatchEvent(new Event('click'));await ticks();
+  shell.get('discord-configure').dispatchEvent(new Event('click'));await ticks();
+  assert.equal(shell.commands.find(([cmd])=>cmd==='discord_open_portal')[1],undefined);
+  assert.equal(shell.commands.find(([cmd])=>cmd==='discord_configure')[1],undefined);
+  assert.match(shell.get('discord-status').textContent,/token saved securely/);
+  const hosting=await build(true,'gatewayTaskRunning');
+  assert.equal(hosting.get('discord-configure').disabled,true);
 });

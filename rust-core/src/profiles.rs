@@ -205,17 +205,29 @@ impl ProfileStore {
         self.snapshot=next;
         Ok(self.snapshot())
     }
-    /// One local starter only for an empty catalogue. The old fallback ID
-    /// retains any existing local notes and History for the default persona.
+    /// Keep a single starter across upgrades without overwriting user-authored
+    /// characters, their selection, or the legacy default's private memory.
     pub fn seed_souly(&mut self, mascot: &[u8])->Result<(),String>{
-        if !self.snapshot.items.is_empty(){return Ok(());}
-        let id="desktop-default".to_owned();
+        if self.snapshot.items.len()>=MAX_PROFILES || self.snapshot.items.iter().any(|p|
+            matches!(p.id.as_str(),"desktop-default"|"desktop-starter-souly")
+            || p.name.eq_ignore_ascii_case("Souly")) {return Ok(());}
+        let id=if self.snapshot.items.is_empty(){"desktop-default"}else{"desktop-starter-souly"}.to_owned();
         let starter=Profile{
             id:id.clone(),name:"Souly".into(),family_name:None,display_name:None,
-            soul:"You are Souly, a friendly, neutral and practical voice assistant. Reply naturally in the speaker's language. Be concise, honest about uncertainty, and helpful without making up facts.".into(),
+            soul:"Description:
+You are Souly, a friendly, neutral and practical voice assistant.
+
+Core pillars:
+- Reply naturally in the speaker's language.
+- Be concise, curious and respectful.
+- Be honest about uncertainty and never invent facts.
+- Respect the speaker's autonomy and privacy.".into(),
             model_id:None,stt_id:None,voice_id:None,avatar_data_url:Some(avatar_data_url(mascot)?),
         };
-        self.persist(ProfileSnapshot{active_id:Some(id),items:vec![starter]})?;
+        let mut next=self.snapshot();
+        if next.active_id.is_none(){next.active_id=Some(id);}
+        next.items.insert(0,starter);
+        self.persist(next)?;
         Ok(())
     }
 
@@ -397,6 +409,27 @@ mod tests{
         assert_eq!(store.snapshot().items.len(),1);
         assert_eq!(store.active().unwrap().name,"My Soul");
         assert_eq!(store.active().unwrap().soul,"My own rules");
+    }
+
+    #[test]
+    fn upgrade_adds_missing_starter_once_without_replacing_active_persona() {
+        let folder=tempfile::tempdir().unwrap();
+        let p=folder.path().join("characters.json");
+        let mut store=ProfileStore::open(&p).unwrap();
+        let existing=store.save(ProfileDraft{name:"Nova".into(),soul:"Original personality".into(),..Default::default()}).unwrap();
+        let original_id=existing.active_id.unwrap();
+        let img=image::DynamicImage::new_rgba8(16,16);
+        let mut bytes=Cursor::new(Vec::new());
+        img.write_to(&mut bytes,ImageFormat::Png).unwrap();
+        store.seed_souly(bytes.get_ref()).unwrap();
+        let snapshot=store.snapshot();
+        assert_eq!(snapshot.items.len(),2);
+        assert_eq!(snapshot.items[0].id,"desktop-starter-souly");
+        assert_eq!(snapshot.items[0].name,"Souly");
+        assert_eq!(snapshot.active_id.as_deref(),Some(original_id.as_str()));
+        assert_eq!(store.active().unwrap().soul,"Original personality");
+        store.seed_souly(b"not needed").unwrap();
+        assert_eq!(store.snapshot().items.len(),2);
     }
 
     #[test]

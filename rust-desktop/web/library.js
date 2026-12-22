@@ -5,16 +5,16 @@
   const nav=[...document.querySelectorAll('#workspace-nav [data-screen]')];
   const pages=Object.fromEntries(nav.map(button=>[button.dataset.screen,byId('screen-'+button.dataset.screen)]));
   const controls=Object.fromEntries([
-    'talk-character','talk-avatar','sidebar-character-list','sidebar-characters-empty','sidebar-character-feedback','character-form','character-fields','character-editor-title','character-feedback','new-character',
+    'talk-character','talk-avatar','sidebar-character-list','sidebar-characters-empty','sidebar-character-feedback','character-form','character-fields','character-editor-title','character-profile-panel','character-soul-panel','character-pillars','character-feedback','new-character',
     'character-list','characters-empty','character-name','character-family','character-display','character-soul',
     'character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
-    'save-character','activate-character','open-soul','open-memory','core-character-name','core-character-status','export-menu','export-character','export-profile','export-with-memory','import-character','import-character-file','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
+    'save-character','activate-character','open-profile','open-soul','open-memory','core-character-name','core-character-status','export-menu','export-character','export-profile','export-with-memory','import-character','import-character-file','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
   ].map(id=>[id,byId(id)]));
-  const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice'];
+  const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice','character-pillars'];
   const downloadStates={available:'Available',downloading:'Downloading',installed:'Installed',error:'Download error'};
   const kindLabels={llm:'Language model',stt:'Speech recognition',tts:'Voice'};
   const isFn=name=>typeof api?.[name]==='function';
-  let coreView='soul';
+  let coreView='profile';
   let activeTab='talk', snapshot={activeId:null,items:[]};
   let draftId=null, draftReady=false, dirty=false, busy=false, loadingCharacters;
   let loadingModels, revisions=0, modelSignature;
@@ -149,18 +149,23 @@
     if(controls['talk-avatar']) avatar(controls['talk-avatar'],current||{name:'Soulbot'});
   }
   function showCore(view, focus=false) {
-    if(!['soul','memory'].includes(view)||view==='memory'&&!find(draftId))return;
+    if(!['profile','soul','memory'].includes(view)||view==='memory'&&!find(draftId))return;
     coreView=view;
-    controls['character-form'].hidden=view!=='soul';
+    controls['character-form'].hidden=view==='memory';
+    controls['character-profile-panel'].hidden=view!=='profile';
+    controls['character-soul-panel'].hidden=view!=='soul';
+    controls['open-profile'].setAttribute('aria-pressed',String(view==='profile'));
+    controls['character-editor-title'].textContent=(view==='soul'?'Soul':'Profile')+' · '+(find(draftId)?display(find(draftId)):'New character');
     controls['character-form'].dataset.coreView=view;
     controls['open-soul'].setAttribute('aria-pressed',String(view==='soul'));
     controls['open-memory'].setAttribute('aria-pressed',String(view==='memory'));
     window.dispatchEvent(new Event('soulbot:character-core-view'));
-    if(focus)controls[view==='soul'?'character-editor-title':'open-memory'].scrollIntoView?.({block:'nearest'});
+    if(focus)controls[view==='memory'?'open-memory':'character-editor-title'].scrollIntoView?.({block:'nearest'});
   }
   function editorButtons() {
     const item=find(draftId), saved=!!item;
     setSidebarBusy();
+    controls['open-profile'].disabled=busy||!draftReady;
     controls['open-soul'].disabled=busy||!draftReady;
     controls['open-memory'].disabled=busy||!saved;
     controls['import-character'].disabled=busy||!draftReady||!isFn('importCharacter');
@@ -170,7 +175,7 @@
     controls['export-character'].setAttribute('aria-disabled',String(!canExport));
     if(!canExport)controls['export-menu'].open=false;
     controls['core-character-name'].textContent=saved?display(item):(controls['character-name'].value.trim()||'New character');
-    controls['core-character-status'].textContent=saved?(dirty?'Unsaved Soul changes':item.id===snapshot.activeId?'Active companion':'Saved companion'):'Save the Soul to unlock Memory.';
+    controls['core-character-status'].textContent=saved?(dirty?'Unsaved character changes':item.id===snapshot.activeId?'Active companion':'Saved companion'):'Save this character to unlock Memory.';
     controls['character-fields'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['new-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['save-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
@@ -207,13 +212,17 @@
     controls['character-name'].value=item?.name||'';
     controls['character-family'].value=item?.familyName||'';
     controls['character-display'].value=item?.displayName||'';
-    controls['character-soul'].value=item?.soul||'';
+    const soulText=item?.soul||'A friendly, helpful companion.';
+    const delimiter='\n\nCore pillars:\n';
+    const split=soulText.startsWith('Description:\n')?soulText.indexOf(delimiter):-1;
+    controls['character-soul'].value=split>=0?soulText.slice('Description:\n'.length,split):soulText;
+    controls['character-pillars'].value=split>=0?soulText.slice(split+delimiter.length):'';
     selectModels(controls['character-model'],'llm',item?.modelId||'');
     selectModels(controls['character-stt'],'stt',item?.sttId||'');
     selectModels(controls['character-voice'],'tts',item?.voiceId||'');
     paintCharacters();editorButtons();
     controls['character-form'].dataset.personaId=draftId||'';
-    showCore(item?coreView:'soul');
+    showCore(item?coreView:'profile');
     window.dispatchEvent(new Event('soulbot:character-editor-changed'));
   }
   function chooseEditor(id) {
@@ -264,7 +273,7 @@
         const created=snapshot.items.filter(item=>!knownIds.has(item.id));
         const saved=find(input.id)||(created.length===1?created[0]:created.find(item=>item.name===input.name&&item.soul===input.soul));
         if(!saved)throw new Error('The saved character was not returned by the host.');
-        if(method==='importCharacter')coreView='soul';
+        if(method==='importCharacter')coreView='profile';
         fillEditor(saved);
       } else {
         paintCharacters();
@@ -434,8 +443,9 @@
       controls['character-name'].focus();
       return;
     }
-    chooseEditor(null);showCore('soul');controls['character-name'].focus();
+    chooseEditor(null);showCore('profile');controls['character-name'].focus();
   });
+  controls['open-profile'].addEventListener('click',()=>showCore('profile',true));
   controls['open-soul'].addEventListener('click',()=>showCore('soul',true));
   controls['open-memory'].addEventListener('click',()=>showCore('memory',true));
   controls['export-character'].addEventListener('click',event=>{
@@ -455,8 +465,11 @@
   });
   controls['character-form'].addEventListener('submit',event=>{
     event.preventDefault();
-    const [name,familyName,displayName,soul,modelId,sttId,voiceId]=fieldIds.map(id=>controls[id].value.trim());
-    if(!name||!soul){feedback('character','Enter a name and a Soul before saving.',true);return;}
+    const [name,familyName,displayName,description,modelId,sttId,voiceId,pillars]=fieldIds.map(id=>controls[id].value.trim());
+    if(!name){showCore('profile');controls['character-name'].focus();feedback('character','Enter a character name.',true);return;}
+    if(!description){showCore('soul');controls['character-soul'].focus();feedback('character','Describe this character’s Soul before saving.',true);return;}
+    const soul=pillars?'Description:\n'+description+'\n\nCore pillars:\n'+pillars:description;
+    if(Array.from(soul).reduce((count,char)=>{const point=char.codePointAt(0);return count+(point<128?1:point<2048?2:point<65536?3:4);},0)>8000){showCore('soul');feedback('character','The Soul is too long. Use fewer than 8,000 UTF-8 bytes.',true);return;}
     void characterAction('saveCharacter',{...(draftId?{id:draftId}:{}),name,familyName,displayName,soul,
       modelId:modelId||null,sttId:sttId||null,voiceId:voiceId||null},'Character saved.');
   });

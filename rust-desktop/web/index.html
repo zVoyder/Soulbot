@@ -201,9 +201,13 @@
             </details>
           </div>
           <div class="core-portals" aria-label="Character core sections">
-            <button type="button" id="open-soul" class="core-portal portal-soul" aria-controls="character-form" aria-pressed="true">
+            <button type="button" id="open-profile" class="core-portal portal-profile" aria-controls="character-profile-panel" aria-pressed="true">
+              <span class="portal-symbol" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="24" cy="15" r="8"/><path d="M10 40v-4a14 14 0 0 1 28 0v4"/></svg></span>
+              <span class="portal-copy"><strong>Profile</strong><small>Identity &amp; models</small></span><span class="portal-arrow" aria-hidden="true">›</span>
+            </button>
+            <button type="button" id="open-soul" class="core-portal portal-soul" aria-controls="character-soul-panel" aria-pressed="false">
               <span class="portal-symbol" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none"><path d="M25 4c3 9-1 11 6 17 6 5 8 13 3 18a15 15 0 0 1-22-20c4-4 8-8 7-14 5 3 6 6 6 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M24 41c-6-2-9-8-5-13l5-6 5 6c4 5 1 11-5 13Z" fill="currentColor" opacity=".6"/></svg></span>
-              <span class="portal-copy"><strong>Soul</strong><small>Identity, personality &amp; voice</small></span><span class="portal-arrow" aria-hidden="true">›</span>
+              <span class="portal-copy"><strong>Soul</strong><small>Essence &amp; core pillars</small></span><span class="portal-arrow" aria-hidden="true">›</span>
             </button>
             <button type="button" id="open-memory" class="core-portal portal-memory" aria-controls="desktop-memory-panel" aria-pressed="false" disabled>
               <span class="portal-symbol" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none"><path d="M24 4 42 14v20L24 44 6 34V14L24 4Z" stroke="currentColor" stroke-width="2"/><path d="m6 14 18 10 18-10M24 24v20M15 9l18 10v20M33 9 15 19v20" stroke="currentColor" stroke-width="1.4" opacity=".65"/><circle cx="24" cy="24" r="3" fill="currentColor"/></svg></span>
@@ -211,10 +215,11 @@
             </button>
           </div>
         </section>
-        <form id="character-form" class="card character-form" autocomplete="off">
+        <form id="character-form" class="card character-form" autocomplete="off" novalidate>
           <fieldset id="character-fields" disabled>
-            <legend id="character-editor-title">Soul</legend>
-            <p class="core-intro">Shape how this character thinks, sounds, and responds. Their Soul stays distinct from what they remember.</p>
+            <legend id="character-editor-title">Profile</legend>
+            <div id="character-profile-panel" class="character-profile-panel">
+            <p class="core-intro">Set this character’s identity and the models they use. Enter Soul to shape who they are.</p>
             <div class="avatar-line">
               <div id="avatar-preview" class="avatar avatar-large" aria-hidden="true"></div>
               <div>
@@ -237,10 +242,6 @@
                 <input id="character-display" name="displayName" type="text" maxlength="100">
               </label>
             </div>
-            <label for="character-soul">Soul
-              <textarea id="character-soul" name="soul" rows="6" maxlength="12000" required aria-describedby="soul-help" placeholder="How should this character think, speak, and behave?"></textarea>
-            </label>
-            <p id="soul-help" class="device-note">Soul describes personality and boundaries. It is not the character’s memory.</p>
             <div class="field-grid">
               <label for="character-model">Language model
                 <select id="character-model" name="modelId"><option value="">Host default</option></select>
@@ -253,6 +254,22 @@
               </label>
             </div>
             <p class="device-note">A catalog model must be installed before it can be used in Talk.</p>
+            </div>
+            <section id="character-soul-panel" class="character-soul-panel" aria-labelledby="soul-panel-title" hidden>
+              <div class="soul-sanctum">
+                <span class="soul-sanctum-flame" aria-hidden="true">✦</span>
+                <p class="eyebrow">THE INNER SELF</p>
+                <h3 id="soul-panel-title">Enter the Soul</h3>
+                <p class="detail">The essence of this character: what drives them, what they believe and how they relate to others.</p>
+              </div>
+              <label for="character-soul">Description
+                <textarea id="character-soul" name="soul" rows="5" maxlength="7900" aria-describedby="soul-help" placeholder="Who are they, deep down?"></textarea>
+              </label>
+              <label for="character-pillars">Core pillars
+                <textarea id="character-pillars" rows="6" maxlength="7900" placeholder="One principle per line. What will they always stand for?"></textarea>
+              </label>
+              <p id="soul-help" class="device-note">These are their personality, values and boundaries. Soul is distinct from stored memories and technical settings.</p>
+            </section>
             <div class="button-group editor-actions">
               <button type="submit" class="button button-primary" id="save-character">Save character</button>
               <button type="button" class="button button-secondary" id="activate-character">Set active</button>
@@ -441,8 +458,17 @@
       <div class="page-heading"><div>
         <p class="eyebrow">OPTIONAL INTEGRATION</p><h2 id="discord-title">Discord</h2>
       </div></div>
-      <div class="card history-controls">
-        <button type="button" id="discord-invite" class="button" disabled>Invite to Server</button>
+      <div class="discord-setup card">
+        <header class="discord-setup-heading">
+          <img src="./assets/discord-logo.png" alt="" width="44" height="44" aria-hidden="true">
+          <div><h3>Bring your character to Discord</h3><p class="detail">Your bot runs privately from Soulbot on this PC.</p></div>
+        </header>
+        <ol class="discord-steps">
+          <li><div><strong>Create your bot</strong><p class="detail">Open the Discord Developer Portal, create a personal application, then open its Bot page.</p></div><button id="discord-portal" class="button button-secondary" type="button" disabled>Developer Portal</button></li>
+          <li><div><strong>Connect your bot token</strong><p class="detail">Copy the bot token from its Bot page and paste it into the protected Windows Security prompt. Never share it in chat.</p></div><button id="discord-configure" class="button button-secondary" type="button" disabled>Enter bot token</button></li>
+          <li><div><strong>Invite to your server</strong><p class="detail">Choose a server in Discord and grant the permissions there. Use slash commands or mention your character.</p></div><button id="discord-invite" class="button button-primary" type="button" disabled>Invite to Server</button></li>
+        </ol>
+        <p class="device-note">Your token stays in Windows Credential Manager. You can update it here when the bot is not hosting.</p>
         <p class="feedback" id="discord-status" role="status">Invite your Soulbot to any server you manage.</p>
       </div>
     </section>

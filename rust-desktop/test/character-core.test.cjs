@@ -35,7 +35,7 @@ async function build(){
     memoryClear:async({personaId})=>{calls.push(['clear',personaId]);notes[personaId]=[];return window.soulbot.memorySnapshot({personaId});},
     exportCharacter:async({id,includeMemory})=>{calls.push(['export',id,includeMemory]);return JSON.stringify({name:profiles.find(x=>x.id===id).name,...(includeMemory?{notes:notes[id]}:{})});},
     importCharacter:async({json,includeMemory})=>{calls.push(['import',json,includeMemory]);const data=JSON.parse(json);profiles.push({id:'imported',name:data.name,soul:'Imported core.'});return snapshot();},
-    saveCharacter:async()=>snapshot(),activateCharacter:async()=>snapshot(),
+    saveCharacter:async(input)=>{calls.push(['saveCharacter',input]);const p=profiles.find(x=>x.id===input.id);if(p)Object.assign(p,input);return snapshot();},activateCharacter:async()=>snapshot(),
   };
   const document={
     body, getElementById:byId,
@@ -93,7 +93,7 @@ test('portable export excludes Memory by default and requires explicit approval 
   assert.equal(el('core-character-name').textContent,'Friend');
   assert.equal(el('character-soul').value,'Imported core.');
   assert.equal(el('talk-character').textContent,'Souly');
-  assert.equal(el('open-soul').attrs['aria-pressed'],'true');
+  assert.equal(el('open-profile').attrs['aria-pressed'],'true');
 });
 
 test('structured or legacy Memory import requires explicit confirmation; denial still imports profile only',async()=>{
@@ -112,4 +112,30 @@ test('structured or legacy Memory import requires explicit confirmation; denial 
       assert.equal(el('talk-character').textContent,'Souly');
     }
   }
+});
+
+
+test('Profile and Soul are distinct views; description and pillars save together without altering model settings',async()=>{
+  const shell=await build(),el=shell.byId;
+  shell.nav[1].click();
+  assert.equal(el('character-profile-panel').hidden,false);
+  assert.equal(el('character-soul-panel').hidden,true);
+  el('character-model').value='model-a';
+  el('open-soul').click();
+  assert.equal(el('character-profile-panel').hidden,true);
+  assert.equal(el('character-soul-panel').hidden,false);
+  el('character-soul').value='A calm companion.';
+  el('character-pillars').value='Respect privacy.\nBe curious.';
+  el('character-form').dispatchEvent(new Event('submit',{cancelable:true}));
+  await ticks();await ticks();
+  const saved=shell.calls.find(([cmd])=>cmd==='saveCharacter')[1];
+  assert.equal(saved.soul,'Description:\nA calm companion.\n\nCore pillars:\nRespect privacy.\nBe curious.');
+  assert.equal(saved.modelId,'model-a');
+  el('open-profile').click();
+  assert.equal(el('character-soul-panel').hidden,true);
+  assert.equal(el('character-profile-panel').hidden,false);
+  assert.equal(el('character-model').value,'model-a');
+  el('open-soul').click();
+  assert.equal(el('character-soul').value,'A calm companion.');
+  assert.equal(el('character-pillars').value,'Respect privacy.\nBe curious.');
 });

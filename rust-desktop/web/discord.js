@@ -5,6 +5,8 @@
   const tab=document.querySelector('[data-screen="discord"]');
   const invite=document.getElementById('discord-invite');
   const status=document.getElementById('discord-status');
+  const configure=document.getElementById('discord-configure');
+  const portal=document.getElementById('discord-portal');
   const live=document.getElementById('discord-live-history');
   const captions=document.getElementById('discord-captions');
   if (![tab,invite,status].every(Boolean)) return;
@@ -18,7 +20,9 @@
   let busy=false,phase='off',available=false,localMessage='';
   function render(){
     invite.disabled=!available||busy||phase==='stopping';
-    invite.textContent=busy?'Opening Discord…':'Invite to Server';
+    invite.textContent=busy?'Please wait…':'Invite to Server';
+    if(configure)configure.disabled=!available||busy||!api.discordConfigure||!['off','error'].includes(phase);
+    if(portal)portal.disabled=!available||busy||!api.discordPortal;
   }
   async function refresh(){
     try{
@@ -31,6 +35,20 @@
       render();
     }catch{/* Older builds may not include native Discord hosting. */}
   }
+  configure?.addEventListener('click',async()=>{
+    if(configure.disabled||!api.discordConfigure)return;
+    busy=true;localMessage='';render();
+    try{localMessage=await api.discordConfigure()?'Bot token saved securely. You can now invite your bot.':'Token entry cancelled.';}
+    catch(error){localMessage=String(error?.message||error||'Could not open Windows Security.').slice(0,320);}
+    finally{busy=false;await refresh();render();}
+  });
+  portal?.addEventListener('click',async()=>{
+    if(portal.disabled||!api.discordPortal)return;
+    busy=true;localMessage='';render();
+    try{await api.discordPortal();localMessage='Developer Portal opened. Create your bot there, then enter its token here.';}
+    catch(error){localMessage=String(error?.message||error||'Could not open Discord.').slice(0,320);}
+    finally{busy=false;await refresh();render();}
+  });
   invite.addEventListener('click',async()=>{
     if(!available||busy||phase==='stopping')return;
     busy=true;localMessage='';render();

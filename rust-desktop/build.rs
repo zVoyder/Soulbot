@@ -11,7 +11,7 @@ fn main() {
             "archive_history", "archive_set_consent", "archive_delete", "archive_clear",
             "memory_snapshot", "memory_set_consent", "memory_save_note", "memory_forget_note", "memory_clear",
             "person_memory_snapshot", "person_alias_save", "person_alias_forget", "person_fact_forget",
-            "discord_status", "discord_invite",
+            "discord_status", "discord_invite", "discord_configure", "discord_open_portal",
         ]),
     ))
     .expect("failed to generate Soulbot command ACL");
