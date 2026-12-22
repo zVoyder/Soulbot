@@ -6,6 +6,7 @@ mod archive;
 mod bundled_engines;
 use bundled_engines::EnginePaths;
 mod library;
+mod qwen_speech;
 mod desktop_memory;
 #[cfg(feature = "discord")]
 mod discord_service;
@@ -19,6 +20,7 @@ use soulbot_core::{
     ChatMessage, TalkCoordinator, TalkRuntime,
     catalogue::ModelKind,
     profiles::{Profile, ProfileDraft, ProfileSnapshot},
+    qwen_provider::{Kind as SpeechKind, QwenSpeechWorker},
     engines::{LlamaConfig, LlamaRouter, PiperConfig, RoutingCandidate, WhisperConfig},
 };
 use std::{
@@ -221,8 +223,8 @@ fn available_memory() -> u64 { 0 }
 
 struct DesktopVoiceRuntime {
     _activity: Arc<ActivityLease>,
-    whisper: WhisperConfig,
-    piper: PiperConfig,
+    transcriber: Transcriber,
+    voice: VoiceSynthesis,
     llama_path: PathBuf,
     legacy_model: Option<PathBuf>,
     candidates: Vec<RoutingCandidate>,
@@ -230,9 +232,18 @@ struct DesktopVoiceRuntime {
     router: LlamaRouter,
 }
 
+enum Transcriber { Whisper(WhisperConfig), Qwen(QwenSpeechWorker) }
+enum VoiceSynthesis {
+    Piper(PiperConfig),
+    Qwen { worker: QwenSpeechWorker, speaker: &'static str },
+}
+
 impl TalkRuntime for DesktopVoiceRuntime {
     fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, String> {
-        self.whisper.transcribe(wav, cancel).map_err(|error| error.to_string())
+        match &self.transcriber {
+            Transcriber::Whisper(config)=>config.transcribe(wav,cancel).map_err(|e|e.to_string()),
+            Transcriber::Qwen(worker)=>worker.transcribe(wav,None,cancel).map_err(|e|e.to_string()),
+        }
     }
 
     fn reply(&self, messages: &[ChatMessage], cancel: &AtomicBool) -> Result<String, String> {
@@ -242,7 +253,11 @@ impl TalkRuntime for DesktopVoiceRuntime {
     }
 
     fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
-        self.piper.synthesize(text, cancel).map_err(|error| error.to_string())
+        match &self.voice {
+            VoiceSynthesis::Piper(config)=>config.synthesize(text,cancel).map_err(|e|e.to_string()),
+            VoiceSynthesis::Qwen{worker,speaker}=>worker.synthesize(text,"Italian",speaker,None,cancel)
+                .map_err(|e|e.to_string()),
+        }
     }
 }
 
@@ -277,7 +292,11 @@ impl DesktopVoiceRuntime {
 }
 
 fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:&AtomicBool, activity:Arc<ActivityLease>, engine_resources: Option<PathBuf>) -> Result<ActiveRuntime, String> {
-    let whisper_model = match character.as_ref().and_then(|p| p.stt_id.as_deref()) {
+    let stt_id=character.as_ref().and_then(|p|p.stt_id.as_deref());
+    let voice_id=character.as_ref().and_then(|p|p.voice_id.as_deref());
+    let qwen_stt=stt_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Asr));
+    let qwen_voice=voice_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Tts));
+    let whisper_model = if qwen_stt.is_some(){None}else{Some(match stt_id {
         Some(id) => library.resolve(id, ModelKind::Stt, cancel)?.primary_model,
         None => match development_file("SOULBOT_WHISPER_MODEL")? {
             Some(path) => path,
@@ -285,7 +304,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
                 "Download Whisper Turbo or Base in Packages, or select an installed transcription model in Characters."
             )?.primary_model,
         },
-    };
+    })};
     let preferred = character.as_ref().and_then(|p| p.model_id.as_deref());
     let mut packs = library.installed_llms().collect::<Vec<_>>();
     packs.sort_by_key(|pack| (
@@ -313,7 +332,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
     if !candidates.iter().any(|candidate| candidate.minimum_available_bytes <= memory) {
         return Err("Install a local model that fits the currently available RAM in Models before starting Talk.".into());
     }
-    let (piper_model, piper_config) = match character.as_ref().and_then(|p| p.voice_id.as_deref()) {
+    let piper_model = if qwen_voice.is_some(){None}else{Some(match voice_id {
         Some(id) => {
             let voice=library.resolve(id, ModelKind::Tts, cancel)?;
             (voice.primary_model, voice.config_file)
@@ -326,16 +345,24 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, cancel:
                 (voice.primary_model, voice.config_file)
             }
         },
-    };
+    })};
     let EnginePaths { whisper: whisper_executable, llama: llama_executable, piper: piper_executable } =
         configured_engines(engine_resources.as_deref())?;
+    let transcriber=match (qwen_stt,whisper_model){
+        (Some(choice),None)=>Transcriber::Qwen(library.qwen_worker(choice,cancel)?),
+        (None,Some(model))=>Transcriber::Whisper(WhisperConfig{executable:whisper_executable,model,
+            language:development_text("SOULBOT_WHISPER_LANGUAGE")}),
+        _=>return Err("Speech recognition configuration is unavailable.".into()),
+    };
+    let voice=match (qwen_voice,piper_model){
+        (Some(choice),None)=>VoiceSynthesis::Qwen{worker:library.qwen_worker(choice,cancel)?,
+            speaker:choice.speaker.ok_or("Qwen preset is unavailable.")?},
+        (None,Some((model,config)))=>VoiceSynthesis::Piper(PiperConfig{executable:piper_executable,model,config}),
+        _=>return Err("Voice configuration is unavailable.".into()),
+    };
     let engine = DesktopVoiceRuntime {
         _activity: activity,
-        whisper: WhisperConfig {
-            executable: whisper_executable, model: whisper_model,
-            language: development_text("SOULBOT_WHISPER_LANGUAGE"),
-        },
-        piper: PiperConfig { executable: piper_executable, model: piper_model, config: piper_config },
+        transcriber, voice,
         llama_path: llama_executable, legacy_model, candidates, library, router: LlamaRouter::default(),
     };
     let soul = match character {
@@ -732,9 +759,11 @@ fn remove_avatar(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Resu
     desktop.library.avatar(&id,None)
 }
 #[tauri::command]
-fn models(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Vec<ModelView>,String>{
+async fn models(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Vec<ModelView>,String>{
     require_main(&window)?;
-    Ok(desktop.library.models())
+    let library=desktop.library.clone();
+    tauri::async_runtime::spawn_blocking(move||library.models())
+        .await.map_err(|_|"Packages could not be read.".to_owned())
 }
 #[tauri::command]
 fn download_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<(),String>{

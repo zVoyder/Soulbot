@@ -1,0 +1,77 @@
+# Managed optional Qwen speech packages for Windows
+
+**Feature gate:** the desktop only displays Qwen presets after runtime + model
+verification. An ordinary build has no trusted Qwen runtime pin, so no Qwen
+package, voice, or ASR option is advertised as available. Existing Whisper and
+Piper remain selectable; Turbo is an independent, supported Whisper pack.
+
+## Pinned inputs verified so far
+
+| Input | Evidence |
+|---|---|
+| [Official CPython 3.13.14 x64 embeddable ZIP](https://www.python.org/downloads/release/python-31314/) | Downloaded on the cloud developer host; verified full publisher SHA-256 `90b4e5b9898b72d744650524bff92377c367f44bd5fbd09e3148656c080ad907`. Filename `python-3.13.14-embed-amd64.zip`. No Windows install. |
+| [PyPI python-sox 1.5.0](https://pypi.org/project/sox/1.5.0/#files) | No published binary wheel. The official sdist SHA-256 `12c7be5bb1f548d891fe11e82c08cf5f1a1d74e225298f60082e5aeb2469ada0` matched. An offline build with Python 3.12 builder, wheel 0.48.0, setuptools 84.2.1 and `SOURCE_DATE_EPOCH=1710892800` made universal wheel SHA-256 `334a51501f6a26c97392b26e78cc28dab6b2439a9606c73bd5b94dcfae977a77`. The wrapper wheel does not include the external SoX program. Determine whether the exact ASR/CustomVoice inference routes invoke that program before exposing the package. |
+| Official Qwen weights + config files | `models/qwen-speech-manifest.preview.json` contains four pinned HEAD revisions, exact file lengths/commit blob hashes, and upstream LFS weight SHA-256 pointers. The model weights themselves were not downloaded. |
+
+## Release builder (never user setup)
+
+Build two independent runtime wheelhouses. ASR uses `qwen-asr==0.0.6` and
+`transformers==4.57.6`; TTS uses `qwen-tts==0.1.1` and
+`transformers==4.57.3`. An audited lock must pin every package/version to one
+exact Windows x64 CPython 3.13 compatible wheel of the selected CPU/CUDA flavor,
+using declarations such as `package==version --hash=sha256:<digest>`. Lock
+platform dependencies explicitly, including exact matching official Torch and
+torchaudio for TTS, numpy, soundfile/native codec path, and the reproducibly
+built Python SoX wheel. No direct URLs or pip options in the install lock.
+Use official PyPI and the appropriate official PyTorch index during the
+CI-only resolution step; record native runtime/license conditions.
+
+From a release builder with pip (the user's app never runs pip):
+
+```sh
+python tools/stage_qwen_windows_runtime.py \
+  --provider qwen-tts --device cpu \
+  --python-zip python-3.13.14-embed-amd64.zip \
+  --python-sha256 90b4e5b9898b72d744650524bff92377c367f44bd5fbd09e3148656c080ad907 \
+  --wheelhouse reviewed-wheelhouse-tts --lock windows-x64-cpu-tts.lock \
+  --destination runtime-tts
+```
+
+It verifies the Python archive, stages only hash-pinned local binary wheels,
+creates isolated Python import roots, copies the reviewed worker, and emits a
+deterministic per-file runtime lock before atomic promotion in the build
+workspace. It never invokes the produced interpreter. The build output is
+not approved until it is tested; its lock hash must not be fed to production
+with a fabricated fixture or unverified dependency set.
+
+## Gate before implementing the Packages download
+
+- Build/test the real locked Windows ASR and TTS wheels under embedded Python
+  while disconnected to catch missing dependencies, ABI mismatch, external
+  program calls, path behavior and hidden downloads. The first meaningful
+  tests are full package import/warm and synthetic 1.7B Italian generation
+  with a verified official preset, then end-to-end current-user app Talk on a
+  consented test machine. Capture load latency, first audio, real-time factor,
+  interruption and peak RAM/VRAM. No Windows runtime proof exists yet.
+- Pin the exact trusted runtime **manifest** SHA in the release build. Current
+  Windows CPU dispatch recognizes that release-time pin
+  (`SOULBOT_QWEN_TTS_RUNTIME_LOCK_SHA256` or
+  `SOULBOT_QWEN_ASR_RUNTIME_LOCK_SHA256`). These are release-builder inputs,
+  never user-editable configuration. The host verifies all runtime/model assets
+  inside the app data tree before exposing presets, then rechecks before
+  starting a worker. No runtime pin means nothing to download or activate.
+- Add one explicit Packages action containing the approved runtime lock and
+  model revision. Native Rust downloads into a private stage, verifies staged
+  bytes/file list and then atomically promotes into
+  `speech-providers/{qwen-tts,qwen-asr}/runtime/cpu`,
+  `models/{quality,compact}/<revision>` and an app-owned `cache/{quality,compact}`
+  under that provider root. Keep runtime shared between profiles. Do not
+  implement an arbitrary URL downloader, fallback to system Python, or
+  install anything on a user machine by default.
+
+The resolver, provider transport, ready-gated desktop dispatch and release
+builder are implemented. **The complete audited Windows wheel locks,
+real offline hardware smoke, and end-user installer download step remain
+unfinished.** Therefore the real app still does not offer Qwen as a working
+download. The locked build and synthetic tooling tests prove their respective
+code boundaries, not voice quality or shipping readiness.

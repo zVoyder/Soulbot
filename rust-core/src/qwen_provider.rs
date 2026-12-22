@@ -13,7 +13,7 @@ pub const SPEAKERS: &[&str] = &["Vivian","Serena","Uncle_Fu","Dylan","Eric","Rya
 pub const TTS_LANGUAGES: &[&str] = &["Chinese","English","Japanese","Korean","German","French","Russian","Portuguese","Spanish","Italian"];
 pub const EXTRA_ASR_LANGUAGES: &[&str] = &["Cantonese","Arabic","Indonesian","Thai","Vietnamese","Turkish","Hindi","Malay",
     "Dutch","Swedish","Danish","Finnish","Polish","Czech","Filipino","Persian","Greek","Hungarian","Macedonian","Romanian"];
-const REQUEST_MAX: usize = 600_000;
+const REQUEST_MAX: usize = 1_400_000;
 const RESPONSE_MAX: usize = 7_000_000;
 const WAV_MAX: usize = 4_000_044;
 const POLL: Duration = Duration::from_millis(12);
@@ -133,7 +133,7 @@ impl QwenSpeechWorker {
     }
     pub fn transcribe(&self,wav:&[u8],lang:Option<&str>,cancel:&AtomicBool)->Result<String,Error>{
         let info=validate_wave(wav).map_err(|_|Error::InvalidInput)?;
-        if self.config.kind!=Kind::Asr || info.channels!=1 || info.sample_rate!=16_000 || !(320..=192_000).contains(&info.frames)
+        if self.config.kind!=Kind::Asr || info.channels!=1 || info.sample_rate!=16_000 || !(320..=480_000).contains(&info.frames)
             || lang.is_some_and(|s|!TTS_LANGUAGES.contains(&s)&&!EXTRA_ASR_LANGUAGES.contains(&s)){return Err(Error::InvalidInput)}
         self.call(json!({"op":"transcribe","audio":STANDARD.encode(wav),"language":lang}),cancel,|v|{
             let text=v.get("transcript").and_then(Value::as_str).ok_or(Error::Transport)?;

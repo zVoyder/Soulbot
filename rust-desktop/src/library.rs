@@ -1,8 +1,10 @@
 use crate::update_service::ActivityLease;
+use crate::qwen_speech::{Choice, ManagedSpeech};
 use serde::Serialize;
 use soulbot_core::{
     catalogue::{InstallStatus, InstalledModel, ModelCatalogue, ModelKind, ModelPackage},
     profiles::{Profile, ProfileDraft, ProfileSnapshot, ProfileStore},
+    qwen_provider::{Kind as SpeechKind, QwenSpeechWorker},
 };
 use std::{
     collections::HashMap,
@@ -37,6 +39,7 @@ pub struct Library {
     profiles: Mutex<ProfileStore>,
     catalogue: ModelCatalogue,
     models_dir: PathBuf,
+    speech: ManagedSpeech,
     downloads: Mutex<HashMap<String, Download>>,
     failures: Mutex<HashMap<String, String>>,
 }
@@ -58,6 +61,7 @@ impl Library {
             profiles: Mutex::new(profiles),
             catalogue: ModelCatalogue::bundled().map_err(|e| e.to_string())?,
             models_dir: root.join("models"),
+            speech: ManagedSpeech::new(root.join("speech-providers")),
             downloads: Mutex::default(),
             failures: Mutex::default(),
         })
@@ -71,7 +75,13 @@ impl Library {
     pub fn save(&self, draft: ProfileDraft) -> Result<ProfileSnapshot, String> {
         for (requested, kind) in [(&draft.model_id, ModelKind::Llm), (&draft.stt_id, ModelKind::Stt), (&draft.voice_id, ModelKind::Tts)] {
             if let Some(id) = requested.as_ref().filter(|v| !v.is_empty()) {
-                if !self.catalogue.package(id).is_some_and(|p| p.kind == kind) {
+                let qwen = match kind {
+                    ModelKind::Stt => Choice::lookup(id, SpeechKind::Asr),
+                    ModelKind::Tts => Choice::lookup(id, SpeechKind::Tts),
+                    ModelKind::Llm => None,
+                };
+                if !self.catalogue.package(id).is_some_and(|p| p.kind == kind)
+                    && !qwen.is_some_and(|choice| self.speech.ready(choice)) {
                     return Err("Choose models and a voice from the appropriate catalogue section.".into());
                 }
             }
@@ -85,11 +95,18 @@ impl Library {
         locked(&self.profiles).avatar(id, data)
     }
     pub fn models(&self) -> Vec<ModelView> {
-        self.catalogue
-            .packages()
-            .iter()
-            .map(|pkg| self.view(pkg))
-            .collect()
+        let mut items = self.catalogue.packages().iter().map(|package| self.view(package)).collect::<Vec<_>>();
+        items.extend(self.speech.refresh(&AtomicBool::new(false)).into_iter().map(|choice| ModelView {
+            id:choice.id(), title:choice.title(),
+            kind:if choice.kind==SpeechKind::Asr {"stt"} else {"tts"},
+            license:"Apache-2.0 (model)".into(), bytes:choice.bytes(),
+            status:"installed", received_bytes:None, message:None, routing_preset:None,
+            languages:if choice.kind==SpeechKind::Tts {vec!["it-IT".into()]} else {Vec::new()},
+        }));
+        items
+    }
+    pub fn qwen_worker(&self, choice:Choice, cancel:&AtomicBool) -> Result<QwenSpeechWorker,String> {
+        self.speech.worker(choice,cancel)
     }
     fn view(&self, pkg: &ModelPackage) -> ModelView {
         let receipt = locked(&self.downloads)
