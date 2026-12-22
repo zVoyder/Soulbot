@@ -93,9 +93,13 @@
         <div>
           <p class="eyebrow">PERSONA STUDIO</p>
           <h2 id="library-title">Character Library</h2>
-          <p class="detail">Choose who speaks and edit their Soul, voice, and appearance.</p>
+          <p class="detail">Choose who speaks. Explore the Soul and the memories that make them themselves.</p>
         </div>
-        <button id="new-character" type="button" class="button button-primary">New character</button>
+        <div class="button-group character-library-actions">
+          <input type="file" id="import-character-file" accept=".json,application/json" hidden aria-label="Import a character JSON file">
+          <button id="import-character" type="button" class="button button-secondary">Import character</button>
+          <button id="new-character" type="button" class="button button-primary">New character</button>
+        </div>
       </div>
       <p class="feedback" id="character-feedback" role="status"></p>
       <div class="character-grid">
@@ -105,9 +109,37 @@
           <p id="characters-empty" class="detail">Loading characters…</p>
         </aside>
         <div class="character-editor-stack">
+        <section class="character-core" aria-label="Character core">
+          <div class="core-heading">
+            <div>
+              <p class="eyebrow">CHARACTER CORE</p>
+              <h3 id="core-character-name">Your character</h3>
+              <p id="core-character-status" class="detail">Choose a character to enter their core.</p>
+            </div>
+            <details class="core-export" id="export-menu">
+              <summary class="button button-secondary" id="export-character">Export</summary>
+              <div class="core-export-options">
+                <p class="detail">Portable character data, without models, Discord transcripts or credentials.</p>
+                <button id="export-profile" type="button" class="button button-secondary button-small" disabled>Character only</button>
+                <button id="export-with-memory" type="button" class="button button-secondary button-small" disabled>Include private Memory</button>
+              </div>
+            </details>
+          </div>
+          <div class="core-portals" aria-label="Character core sections">
+            <button type="button" id="open-soul" class="core-portal portal-soul" aria-controls="character-form" aria-pressed="true">
+              <span class="portal-symbol" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none"><path d="M25 4c3 9-1 11 6 17 6 5 8 13 3 18a15 15 0 0 1-22-20c4-4 8-8 7-14 5 3 6 6 6 9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M24 41c-6-2-9-8-5-13l5-6 5 6c4 5 1 11-5 13Z" fill="currentColor" opacity=".6"/></svg></span>
+              <span class="portal-copy"><strong>Soul</strong><small>Identity, personality &amp; voice</small></span><span class="portal-arrow" aria-hidden="true">›</span>
+            </button>
+            <button type="button" id="open-memory" class="core-portal portal-memory" aria-controls="desktop-memory-panel" aria-pressed="false" disabled>
+              <span class="portal-symbol" aria-hidden="true"><svg viewBox="0 0 48 48" fill="none"><path d="M24 4 42 14v20L24 44 6 34V14L24 4Z" stroke="currentColor" stroke-width="2"/><path d="m6 14 18 10 18-10M24 24v20M15 9l18 10v20M33 9 15 19v20" stroke="currentColor" stroke-width="1.4" opacity=".65"/><circle cx="24" cy="24" r="3" fill="currentColor"/></svg></span>
+              <span class="portal-copy"><strong>Memory</strong><small>Approved notes &amp; preferences</small></span><span class="portal-arrow" aria-hidden="true">›</span>
+            </button>
+          </div>
+        </section>
         <form id="character-form" class="card character-form" autocomplete="off">
           <fieldset id="character-fields" disabled>
-            <legend id="character-editor-title">Character details</legend>
+            <legend id="character-editor-title">Soul</legend>
+            <p class="core-intro">Shape how this character thinks, sounds, and responds. Their Soul stays distinct from what they remember.</p>
             <div class="avatar-line">
               <div id="avatar-preview" class="avatar avatar-large" aria-hidden="true"></div>
               <div>
@@ -152,14 +184,14 @@
             </div>
           </fieldset>
         </form>
-        <p id="memory-inactive" class="card detail" hidden>Set this character as active to manage their local Memory.</p>
+        <p id="memory-inactive" class="card detail" hidden>Save this character before opening their Memory.</p>
       <section id="desktop-memory-panel" class="card history-controls" aria-labelledby="desktop-memory-title" hidden>
         <div class="panel-heading">
           <div><p class="eyebrow">PERSONAL NOTES</p><h3 id="desktop-memory-title">Memory</h3></div>
           <button type="button" class="button button-secondary" id="memory-clear" disabled>Clear memory</button>
         </div>
         <p id="memory-persona" class="detail"></p>
-        <p class="detail">Notes you save help this character remember your preferences. Memory is separate from captions in History and from Discord.</p>
+        <p class="detail">These are all approved local memories for this character. Memory follows their identity and is separate from captions in History and from Discord.</p>
         <details class="privacy-controls">
           <summary>Memory privacy</summary>
           <p class="device-note">Clearing memory deletes notes for this character without changing History.</p>

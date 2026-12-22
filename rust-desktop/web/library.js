@@ -8,12 +8,13 @@
     'talk-character','talk-avatar','character-form','character-fields','character-editor-title','character-feedback','new-character',
     'character-list','characters-empty','character-name','character-family','character-display','character-soul',
     'character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
-    'save-character','activate-character','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
+    'save-character','activate-character','open-soul','open-memory','core-character-name','core-character-status','export-menu','export-character','export-profile','export-with-memory','import-character','import-character-file','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
   ].map(id=>[id,byId(id)]));
   const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice'];
   const downloadStates={available:'Available',downloading:'Downloading',installed:'Installed',error:'Download error'};
   const kindLabels={llm:'Language model',stt:'Speech recognition',tts:'Voice'};
   const isFn=name=>typeof api?.[name]==='function';
+  let coreView='soul';
   let activeTab='talk', snapshot={activeId:null,items:[]};
   let draftId=null, draftReady=false, dirty=false, busy=false, loadingCharacters;
   let loadingModels, revisions=0, modelSignature;
@@ -74,8 +75,28 @@
     controls['talk-character'].textContent=current?display(current):'Your local voice companion';
     if(controls['talk-avatar']) avatar(controls['talk-avatar'],current||{name:'Soulbot'});
   }
+  function showCore(view, focus=false) {
+    if(!['soul','memory'].includes(view)||view==='memory'&&!find(draftId))return;
+    coreView=view;
+    controls['character-form'].hidden=view!=='soul';
+    controls['character-form'].dataset.coreView=view;
+    controls['open-soul'].setAttribute('aria-pressed',String(view==='soul'));
+    controls['open-memory'].setAttribute('aria-pressed',String(view==='memory'));
+    window.dispatchEvent(new Event('soulbot:character-core-view'));
+    if(focus)controls[view==='soul'?'character-editor-title':'open-memory'].scrollIntoView?.({block:'nearest'});
+  }
   function editorButtons() {
     const item=find(draftId), saved=!!item;
+    controls['open-soul'].disabled=busy||!draftReady;
+    controls['open-memory'].disabled=busy||!saved;
+    controls['import-character'].disabled=busy||!draftReady||!isFn('importCharacter');
+    const canExport=saved&&!dirty&&!busy&&isFn('exportCharacter');
+    controls['export-profile'].disabled=!canExport;
+    controls['export-with-memory'].disabled=!canExport;
+    controls['export-character'].setAttribute('aria-disabled',String(!canExport));
+    if(!canExport)controls['export-menu'].open=false;
+    controls['core-character-name'].textContent=saved?display(item):(controls['character-name'].value.trim()||'New character');
+    controls['core-character-status'].textContent=saved?(dirty?'Unsaved Soul changes':item.id===snapshot.activeId?'Active companion':'Saved companion'):'Save the Soul to unlock Memory.';
     controls['character-fields'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['new-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['save-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
@@ -108,7 +129,7 @@
   function fillEditor(item) {
     draftId=item?.id||null;
     draftReady=true;dirty=false;
-    controls['character-editor-title'].textContent=item?'Edit character':'New character';
+    controls['character-editor-title'].textContent=item?'Soul · '+display(item):'Create a Soul';
     controls['character-name'].value=item?.name||'';
     controls['character-family'].value=item?.familyName||'';
     controls['character-display'].value=item?.displayName||'';
@@ -118,6 +139,7 @@
     selectModels(controls['character-voice'],'tts',item?.voiceId||'');
     paintCharacters();editorButtons();
     controls['character-form'].dataset.personaId=draftId||'';
+    showCore(item?coreView:'soul');
     window.dispatchEvent(new Event('soulbot:character-editor-changed'));
   }
   function chooseEditor(id) {
@@ -162,10 +184,11 @@
       const knownIds=new Set(snapshot.items.map(item=>item.id));
       const next=await api[method](input);
       acceptSnapshot(next);
-      if(method==='saveCharacter') {
+      if(method==='saveCharacter'||method==='importCharacter') {
         const created=snapshot.items.filter(item=>!knownIds.has(item.id));
         const saved=find(input.id)||(created.length===1?created[0]:created.find(item=>item.name===input.name&&item.soul===input.soul));
         if(!saved)throw new Error('The saved character was not returned by the host.');
+        if(method==='importCharacter')coreView='soul';
         fillEditor(saved);
       } else {
         paintCharacters();
@@ -176,6 +199,46 @@
     } finally { busy=false;editorButtons(); }
   }
 
+  async function exportSelected(includeMemory) {
+    const item=find(draftId);
+    if(!item||busy||dirty||!isFn('exportCharacter'))return;
+    if(includeMemory&&window.confirm('This export contains the character’s private local Memory notes. Keep the file private and share it only with trusted people. Include these notes?')!==true)return;
+    controls['export-menu'].open=false;
+    busy=true;editorButtons();feedback('character','Preparing portable character…');
+    try {
+      const json=await api.exportCharacter({id:item.id,includeMemory});
+      if(typeof json!=='string')throw new Error('The desktop host did not return a character file.');
+      const blob=new Blob([json],{type:'application/json'});
+      if(!blob.size||blob.size>4*1024*1024)throw new Error('The character file exceeded the 4 MiB limit.');
+      const url=URL.createObjectURL(blob);
+      const anchor=document.createElement('a');
+      const safeName=display(item).normalize('NFKD').replace(/[^A-Za-z0-9_-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,64)||'character';
+      anchor.download=safeName+'.soulbot.json';anchor.href=url;
+      document.body.append(anchor);
+      anchor.click();anchor.remove();
+      // Allow the WebView time to start the download before releasing the Blob.
+      setTimeout(()=>URL.revokeObjectURL(url),30000);
+      feedback('character',includeMemory?'Character exported with private Memory.':'Character exported without Memory.');
+    } catch(error){feedback('character',cleanError(error),true);}
+    finally{busy=false;editorButtons();}
+  }
+  async function importSelectedFile(file) {
+    if(!file||busy||!isFn('importCharacter'))return;
+    if(!/\.json$/i.test(file.name)||!file.size||file.size>4*1024*1024){
+      feedback('character','Choose a nonempty JSON character file up to 4 MiB.',true);return;
+    }
+    if(dirty&&!window.confirm('Importing selects the imported character. Discard the current unsaved Soul changes?'))return;
+    busy=true;editorButtons();
+    try {
+      const json=await file.text();
+      if(typeof json!=='string'||new Blob([json]).size>4*1024*1024)throw new Error('The character file exceeded the 4 MiB limit.');
+      // The native validator owns the schema and creates a fresh local identity.
+      // Never interpret imported text as code or HTML.
+      busy=false;
+      await characterAction('importCharacter',{json},'Character imported. Its original identity and settings remain separate.');
+    } catch(error){feedback('character',cleanError(error),true);}
+    finally{busy=false;editorButtons();}
+  }
   function bytes(value) {
     if(!Number.isFinite(value)||value<0)return '';
     if(value>=1024**3)return (value/(1024**3)).toFixed(2)+' GiB';
@@ -278,7 +341,24 @@
       controls['character-name'].focus();
       return;
     }
-    chooseEditor(null);controls['character-name'].focus();
+    chooseEditor(null);showCore('soul');controls['character-name'].focus();
+  });
+  controls['open-soul'].addEventListener('click',()=>showCore('soul',true));
+  controls['open-memory'].addEventListener('click',()=>showCore('memory',true));
+  controls['export-character'].addEventListener('click',event=>{
+    if(controls['export-profile'].disabled)event.preventDefault();
+  });
+  controls['export-profile'].addEventListener('click',()=>void exportSelected(false));
+  controls['export-with-memory'].addEventListener('click',()=>void exportSelected(true));
+  controls['import-character'].addEventListener('click',()=>{
+    if(controls['import-character'].disabled)return;
+    controls['import-character-file'].value='';
+    controls['import-character-file'].click();
+  });
+  controls['import-character-file'].addEventListener('change',()=>{
+    const file=controls['import-character-file'].files?.[0];
+    controls['import-character-file'].value='';
+    void importSelectedFile(file);
   });
   controls['character-form'].addEventListener('submit',event=>{
     event.preventDefault();

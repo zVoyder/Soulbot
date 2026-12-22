@@ -1,0 +1,97 @@
+const vm=require('node:vm');
+const fs=require('node:fs');
+const path=require('node:path');
+const assert=require('node:assert/strict');
+const test=require('node:test');
+const sources=['library.js','memory.js'].map(name=>fs.readFileSync(path.join(__dirname,'..','web',name),'utf8'));
+class Element extends EventTarget {
+  value='';hidden=false;textContent='';disabled=false;children=[];dataset={};attrs={};open=false;
+  replaceChildren(...items){this.children=items;}
+  append(...items){this.children.push(...items);}
+  setAttribute(key,val){this.attrs[key]=String(val);}
+  removeAttribute(key){delete this.attrs[key];}
+  focus(){this.focused=true;}
+  scrollIntoView(){}
+  click(){if(!this.disabled)this.dispatchEvent(new Event('click',{cancelable:true}));}
+  remove(){}
+}
+const ticks=()=>new Promise(resolve=>setImmediate(resolve));
+async function build(){
+  const elements=new Map(),calls=[],downloads=[],blobs=[];
+  const byId=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
+  const nav=['talk','characters','models','history','discord'].map(screen=>Object.assign(new Element(),{dataset:{screen}}));
+  const profiles=[{id:'souly',name:'Souly',soul:'Friendly, neutral companion.'},{id:'nova',name:'Nova',soul:'Curious explorer.'}];
+  const notes={souly:[{label:'style',summary:'Prefer concise replies.'}],nova:[{label:'language',summary:'Italian conversation.'}]};
+  const body=new Element();
+  const window=Object.assign(new EventTarget(),{confirm:()=>true});
+  const snapshot=()=>({activeId:'souly',items:profiles.slice()});
+  window.soulbot={
+    characters:async()=>snapshot(),
+    models:async()=>[],
+    memorySnapshot:async({personaId}={})=>{
+      calls.push(['memorySnapshot',personaId]);const id=personaId||'souly';
+      return {personaId:id,personaName:profiles.find(p=>p.id===id).name,enabled:true,notes:notes[id]||[]};
+    },
+    memoryClear:async({personaId})=>{calls.push(['clear',personaId]);notes[personaId]=[];return window.soulbot.memorySnapshot({personaId});},
+    exportCharacter:async({id,includeMemory})=>{calls.push(['export',id,includeMemory]);return JSON.stringify({name:profiles.find(x=>x.id===id).name,...(includeMemory?{notes:notes[id]}:{})});},
+    importCharacter:async({json})=>{calls.push(['import',json]);const data=JSON.parse(json);profiles.push({id:'imported',name:data.name,soul:'Imported core.'});return snapshot();},
+    saveCharacter:async()=>snapshot(),activateCharacter:async()=>snapshot(),
+  };
+  const document={
+    body, getElementById:byId,
+    querySelectorAll:()=>nav,querySelector:()=>nav[1],
+    createDocumentFragment:()=>new Element(),
+    createElement:tag=>{
+      const el=new Element();
+      if(tag==='a')el.click=()=>downloads.push({name:el.download,blob:blobs.at(-1)});
+      return el;
+    },
+  };
+  vm.runInNewContext(sources[0],{window,document,Event,Option:class{constructor(label,value){this.label=label;this.value=value;}},Blob,Uint8Array,URL:{createObjectURL:blob=>{blobs.push(blob);return 'blob:fixture';},revokeObjectURL(){}},setTimeout:()=>0});
+  vm.runInNewContext(sources[1],{window,document,Event});
+  await ticks();await ticks();
+  return {byId,window,nav,calls,downloads,choose(index){
+    byId('character-list').children[0].children[index].children[0].click();
+  }};
+}
+test('Soul and Memory portals load the selected inactive persona, not the active owner',async()=>{
+  const shell=await build(),el=shell.byId;
+  shell.nav[1].click();
+  assert.equal(el('core-character-name').textContent,'Souly');
+  assert.equal(el('character-form').hidden,false);assert.equal(el('desktop-memory-panel').hidden,true);
+  shell.choose(1);await ticks();
+  assert.equal(el('character-soul').value,'Curious explorer.');
+  el('open-memory').click();await ticks();
+  assert.equal(el('open-memory').attrs['aria-pressed'],'true');
+  assert.equal(el('character-form').hidden,true);assert.equal(el('desktop-memory-panel').hidden,false);
+  assert.equal(el('memory-notes').children[0].children[1].textContent,'Italian conversation.');
+  assert.ok(shell.calls.some(([cmd,id])=>cmd==='memorySnapshot'&&id==='nova'));
+  el('memory-clear').click();await ticks();
+  assert.ok(shell.calls.some(([cmd,id])=>cmd==='clear'&&id==='nova'));
+  shell.choose(0);await ticks();
+  assert.equal(el('memory-notes').children[0].children[1].textContent,'Prefer concise replies.');
+  el('open-soul').click();assert.equal(el('desktop-memory-panel').hidden,true);
+  assert.equal(el('character-form').hidden,false);
+});
+test('portable export excludes Memory by default and requires explicit approval for private notes; safe import selects new profile',async()=>{
+  const shell=await build(),el=shell.byId;
+  shell.choose(1);await ticks();
+  el('export-profile').click();await ticks();
+  assert.equal(shell.downloads[0].name,'Nova.soulbot.json');
+  assert.deepEqual(JSON.parse(await shell.downloads[0].blob.text()),{name:'Nova'});
+  shell.window.confirm=()=>false;
+  el('export-with-memory').click();await ticks();
+  assert.equal(shell.calls.filter(([cmd,id,include])=>cmd==='export'&&include).length,0);
+  shell.window.confirm=()=>true;
+  el('export-with-memory').click();await ticks();
+  assert.equal(JSON.parse(await shell.downloads[1].blob.text()).notes[0].summary,'Italian conversation.');
+  el('import-character-file').files=[{name:'large.json',size:4*1024*1024+1,text:async()=>'{ }'}];
+  el('import-character-file').dispatchEvent(new Event('change'));await ticks();
+  assert.equal(shell.calls.some(([cmd])=>cmd==='import'),false);
+  el('import-character-file').files=[{name:'friend.soulbot.json',size:17,text:async()=>'{"name":"Friend"}'}];
+  el('import-character-file').dispatchEvent(new Event('change'));await ticks();await ticks();
+  assert.equal(el('core-character-name').textContent,'Friend');
+  assert.equal(el('character-soul').value,'Imported core.');
+  assert.equal(el('talk-character').textContent,'Souly');
+  assert.equal(el('open-soul').attrs['aria-pressed'],'true');
+});

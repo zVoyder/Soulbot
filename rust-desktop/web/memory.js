@@ -18,24 +18,29 @@
   function cleanDraft(){
     editing=null;label.value='';summary.value='';label.readOnly=false;save.textContent='Save note';
   }
+  function selectedId(){return byId('character-form')?.dataset.personaId;}
+  function selectedView(){return byId('character-form')?.dataset.coreView;}
   function apply(snapshot){
-    if (!snapshot||typeof snapshot.personaId!=='string') return;
+    if (!snapshot||typeof snapshot.personaId!=='string'||(selectedId()!==undefined&&selectedId()!==snapshot.personaId)) return;
     if (current?.personaId!==snapshot.personaId) {
       cleanDraft();
     }
     current=snapshot;
-    panel.hidden=false;
-    character.textContent='Active character: '+String(snapshot.personaName);
+    character.textContent='Memory of '+String(snapshot.personaName);
     render();
   }
   function render(){
-    const selected=byId('character-form')?.dataset.personaId;
+    const selected=selectedId(), view=selectedView();
     const available=!!current && (selected===undefined || selected===current.personaId);
-    panel.hidden=!available;
+    const visible=view===undefined||view==='memory';
+    // Keep the selected character's panel mounted while loading so errors are readable.
+    panel.hidden=!visible||selected==='';
+    if(!available)character.textContent=selected?'Loading selected character’s Memory…':'Choose a saved character.';
+
     const inactive=byId('memory-inactive');
-    if(inactive) inactive.hidden=!current||!selected||available;
+    if(inactive) inactive.hidden=!visible||selected!=='';
     const enabled=available && !!current?.enabled;
-    const notes=Array.isArray(current?.notes)?current.notes:[];
+    const notes=available&&Array.isArray(current?.notes)?current.notes:[];
     consent.textContent=enabled?'Disable Memory and delete notes':'Enable Memory';
     consent.disabled=!available||working;
     for(const field of [label,summary,save,cancel])field.disabled=!enabled||working;
@@ -65,14 +70,15 @@
     }
   }
   async function refresh(){
-    const version=++seq;
+    const version=++seq, id=selectedId();
+    if(id===''){current=null;render();return;}
     try{
-      const data=await api.memorySnapshot();
-      if(version===seq)apply(data);
+      const data=await api.memorySnapshot(id===undefined?undefined:{personaId:id});
+      if(version===seq&&selectedId()===id)apply(data);
     }catch(error){if(version===seq)notice(errorText(error),true);}
   }
   async function action(run,success){
-    if(!current||working)return;
+    if(!current||working||selectedId()!==undefined&&selectedId()!==current.personaId)return;
     const id=current.personaId,version=++seq;
     working=true;render();notice('');
     try{
@@ -85,10 +91,10 @@
   consent.addEventListener('click',()=>{
     if(!current)return;
     const enable=!current.enabled;
-    if(!enable&&window.confirm?.('Turn off Memory and permanently delete the active character’s local Memory notes?')!==true)return;
+    if(!enable&&window.confirm?.('Turn off Memory and permanently delete this character’s local Memory notes?')!==true)return;
     void action(id=>api.memoryConsent({personaId:id,enabled:enable}),enable
       ?'Memory is enabled. Add notes you want this character to remember.'
-      :'Memory is off and the active character’s local notes were deleted.');
+      :'Memory is off and this character’s local notes were deleted.');
   });
   form.addEventListener('submit',event=>{
     event.preventDefault();
@@ -104,7 +110,13 @@
     if(window.confirm?.('Delete all local memory notes for this character? History and other characters will not change.')!==true)return;
     void action(id=>api.memoryClear({personaId:id}),'Memory cleared for this character.');
   });
-  window.addEventListener('soulbot:character-editor-changed',()=>{cleanDraft();render();});
+  window.addEventListener('soulbot:character-editor-changed',()=>{
+    ++seq;current=null;cleanDraft();notice('');render();void refresh();
+  });
+  window.addEventListener('soulbot:character-core-view',()=>{
+    render();
+    if(selectedView()==='memory'&&current?.personaId!==selectedId())void refresh();
+  });
   document.querySelector('[data-screen="characters"]')?.addEventListener('click',()=>{void refresh();});
   window.addEventListener('soulbot:characters-updated',()=>{
     ++seq;current=null;cleanDraft();notice('');render();void refresh();
