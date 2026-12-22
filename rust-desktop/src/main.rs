@@ -682,12 +682,12 @@ impl DesktopVoiceRuntime {
     }
     fn stream_for_request(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
         let plan=soulbot_core::voice_reply::voice_reply_plan(messages,request);
-        let tier=if plan.purpose==soulbot_core::voice_reply::ReplyPurpose::GroupDecision{Tier::Fast}else{requested_tier(request,Mode::Auto,false)};
+        let tier=if matches!(plan.purpose,soulbot_core::voice_reply::ReplyPurpose::GroupDecision|soulbot_core::voice_reply::ReplyPurpose::Opening){Tier::Fast}else{requested_tier(request,Mode::Auto,false)};
         self.router.reply_stream_bounded(tier,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),&plan.messages,cancel,plan.max_tokens,emit)
     }
     fn reply_for_request(&self, messages:&[ChatMessage], request:&str, cancel:&AtomicBool)->Result<String,String> {
         let plan=soulbot_core::voice_reply::voice_reply_plan(messages,request);
-        let tier=if plan.purpose==soulbot_core::voice_reply::ReplyPurpose::GroupDecision{Tier::Fast}else{requested_tier(request,Mode::Auto,false)};
+        let tier=if matches!(plan.purpose,soulbot_core::voice_reply::ReplyPurpose::GroupDecision|soulbot_core::voice_reply::ReplyPurpose::Opening){Tier::Fast}else{requested_tier(request,Mode::Auto,false)};
         self.router.reply_bounded(tier, &self.candidates, available_memory, |id, cancel| {
             let model = if id == LEGACY_MODEL {
                 self.legacy_model.clone().ok_or("Missing manually configured local model.")?
@@ -866,7 +866,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     let opening_language=preferred_language.map(|l|l.native).unwrap_or_else(||match &voice{
         VoiceSynthesis::Pocket(_)=>"it",VoiceSynthesis::Linnet{..}=>"en",
         VoiceSynthesis::Piper(config)=>opening_piper_language(&config.model),
-        _=>"en",
+        _=>"auto",
     });
     let engine = DesktopVoiceRuntime {
         _activity: activity,
@@ -925,6 +925,14 @@ fn with_call_intent(mut messages:Vec<ChatMessage>)->Vec<ChatMessage>{
 
 impl TalkRuntime for CaptureRuntime<'_> {
     fn ending_call(&self)->bool { self.call_end.load(Ordering::Acquire) }
+
+    fn opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
+        self.check()?;
+        let prompt=self.prompt(messages)?;
+        let result=self.runtime.reply_for_request(&prompt,"",cancel)?;
+        self.check()?;
+        Ok(result)
+    }
 
     fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, String> {
         self.check()?;
@@ -1267,64 +1275,30 @@ fn opening_piper_language(path:&Path)->&'static str{
     let code=path.file_name().and_then(|x|x.to_str()).and_then(|x|x.split('_').next()).unwrap_or("en");
     local_speech_language(Some(code)).ok().flatten().map(|l|l.native).unwrap_or("en")
 }
-/// Brief varied opening in the configured language, deliberately without a name
-/// or repeated capabilities introduction. No LLM round trip is needed.
-fn opening_phrase(language:&str,capture_id:u64)->&'static str{
-    let variants:[&str;2]=match language{
-        "it"=>["Ehi, ciao! Come va?","Ciao! Tutto bene?"],
-        "en"=>["Hey, hello! How's it going?","Hi there! How are you?"],
-        "de"=>["Hey, hallo! Wie geht's?","Hallo! Alles gut?"],
-        "fr"=>["Salut ! Comment ça va ?","Coucou ! Ça va bien ?"],
-        "es"=>["¡Hola! ¿Cómo estás?","¡Buenas! ¿Qué tal?"],
-        "pt"=>["Olá! Como vai?","Oi! Tudo bem?"],
-        "nl"=>["Hé, hallo! Hoe gaat het?","Hoi! Alles goed?"],
-        "ru"=>["Привет! Как дела?","Привет! Всё хорошо?"],
-        "ja"=>["こんにちは！元気？","やあ！調子はどう？"],
-        "zh"=>["你好！最近怎么样？","嗨！你好吗？"],
-        "ko"=>["안녕! 잘 지냈어?","안녕하세요! 잘 지내요?"],
-        "ar"=>["مرحباً! كيف حالك؟","أهلاً! كيف الأمور؟"],
-        "hi"=>["नमस्ते! कैसे हो?","हैलो! सब ठीक है?"],
-        "pl"=>["Cześć! Jak się masz?","Hej! Co słychać?"],
-        "tr"=>["Merhaba! Nasılsın?","Selam! Nasıl gidiyor?"],
-        "sv"=>["Hej! Hur mår du?","Hallå! Hur går det?"],
-        "ro"=>["Salut! Ce mai faci?","Bună! Cum merge?"],
-        "cs"=>["Ahoj! Jak se máš?","Čau! Jak to jde?"],
-        "el"=>["Γεια! Τι κάνεις;","Γεια σου! Πώς είσαι;"],
-        "uk"=>["Привіт! Як справи?","Вітаю! Як ти?"],
-        "yue"=>["你好！最近點呀？","嗨！你好嗎？"],
-        "id"=>["Hai! Apa kabar?","Halo! Bagaimana kabarmu?"],
-        "th"=>["สวัสดี! สบายดีไหม?","หวัดดี! เป็นอย่างไรบ้าง?"],
-        "vi"=>["Chào bạn! Bạn khỏe không?","Xin chào! Dạo này thế nào?"],
-        "ms"=>["Hai! Apa khabar?","Helo! Semuanya baik?"],
-        "da"=>["Hej! Hvordan går det?","Hallo! Alt godt?"],
-        "fi"=>["Hei! Mitä kuuluu?","Moi! Miten menee?"],
-        "fil"=>["Kumusta! Ayos ka lang?","Hello! Kumusta ka?"],
-        "fa"=>["سلام! حالت چطوره؟","سلام! خوبی؟"],
-        "hu"=>["Szia! Hogy vagy?","Helló! Hogy megy?"],
-        "mk"=>["Здраво! Како си?","Еј! Како оди?"],
-        _=>["Hey, hello! How's it going?","Hi there! How are you?"],
-    };
-    variants[(capture_id as usize)%variants.len()]
-}
-
 #[tauri::command]
 async fn companion_greet(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64,request_id:String)->Result<Reply,String>{
     validate_talk_callback(&window,&request_id)?;
     if capture_id==0||!request_id.starts_with("greet-"){return Err("Invalid opening greeting request.".into());}
-    let (runtime,coordinator,language)={
+    let (runtime,coordinator,language,soul,recall,ticket,identity)={
         let slot=desktop.runtime_slot();
         if desktop.active_capture.load(Ordering::SeqCst)!=capture_id{return Err("Talk was stopped.".into());}
         let live=slot.as_ref().ok_or("No local Talk runtime is active.")?;
-        (Arc::clone(&live.engine),Arc::clone(&live.coordinator),live.opening_language)
+        (Arc::clone(&live.engine),Arc::clone(&live.coordinator),live.opening_language,Arc::clone(&live.soul),live.memory_recall.clone(),live.conversation_ticket.clone(),live.person_identity.clone())
     };
     let active=Arc::clone(&desktop.active_capture);
+    let memory=Arc::clone(&desktop.memory);
     tauri::async_runtime::spawn_blocking(move||{
         let no_end=AtomicBool::new(false);
-        let scoped=CaptureRuntime{runtime:&runtime,capture:&active,id:capture_id,memory:None,conversation:None,person:None,call_end:&no_end};
+        let person=match identity{Some(id)=>memory.person_recall(id)?,None=>None};
+        let scoped=CaptureRuntime{runtime:&runtime,capture:&active,id:capture_id,
+            memory:recall.as_deref().map(|r|(memory.as_ref(),r)),
+            conversation:ticket.as_deref().map(|r|(memory.as_ref(),r)),
+            person:person.as_ref().map(|r|(memory.as_ref(),r)),call_end:&no_end};
         scoped.check()?;
-        let greeting=opening_phrase(language,capture_id);
+        let language=local_speech_language(Some(language))?.map(|l|l.qwen).unwrap_or("the companion profile or remembered conversation language; otherwise English");
+        let greeting=soulbot_core::voice_reply::opening_messages(&soul,language,false,false);
         let mut chunks=0;let mut last_voice_label=None;
-        let reply=coordinator.opening_greeting_streaming(&scoped,&request_id,greeting,&mut |sequence,wav|{
+        let reply=coordinator.opening_greeting_streaming(&scoped,&request_id,&greeting,&mut |sequence,wav|{
             scoped.check()?;
             let label=runtime.spoken_engine_label();
             if last_voice_label!=Some(label){last_voice_label=Some(label);let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:voice-engine",label);}
@@ -2112,7 +2086,7 @@ fn transfer_discord_host(app:&AppHandle,desktop:&Desktop,profile:Option<Profile>
                     .and_then(|engine|{engine.engine.warm(&cancel)?;Ok(engine)});
                 let result=prepared.map(|engine|{
                     let runtime:Arc<dyn TalkRuntime>=engine.engine;
-                    let config=soulbot_discord::turn_bridge::VoiceTurnConfig{character_name:identity.name,soul:engine.soul.to_string()};
+                    let config=soulbot_discord::turn_bridge::VoiceTurnConfig{character_name:identity.name,soul:engine.soul.to_string(),opening_language:local_speech_language(Some(engine.opening_language)).ok().flatten().map(|l|l.qwen).unwrap_or("the companion profile or remembered conversation language; otherwise English").into()};
                     let memory=discord_service::MemoryConfig {path:data.join("character-memory.sqlite3"),persona:identity.id};
                     (runtime,config,activity,memory)
                 });
@@ -2177,7 +2151,7 @@ async fn start_discord_host(app:AppHandle,desktop:&Desktop,application:soulbot_d
         service.start_discovered(
             application,
             engine.engine,
-            soulbot_discord::turn_bridge::VoiceTurnConfig{character_name,soul:engine.soul.to_string()},
+            soulbot_discord::turn_bridge::VoiceTurnConfig{character_name,soul:engine.soul.to_string(),opening_language:local_speech_language(Some(engine.opening_language)).ok().flatten().map(|l|l.qwen).unwrap_or("the companion profile language; otherwise English").into()},
             Arc::new(DiscordEvents(app)),
             activity,
             discord_service::MemoryConfig {path:memory_path,persona},

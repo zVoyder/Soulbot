@@ -58,6 +58,7 @@ impl VoiceTurnFailure{
 pub struct VoiceTurnConfig {
     pub character_name: String,
     pub soul: String,
+    pub opening_language:String,
 }
 
 struct Segment {
@@ -358,17 +359,6 @@ struct GreetingPlayback {
 }
 impl Drop for GreetingPlayback {
     fn drop(&mut self){let _=self.track.stop();}
-}
-fn greeting_text(kind:GreetingKind,name:&str)->String{
-    // Profile text is not an unrestricted introduction. Allow a short
-    // printable name only, otherwise use the product name. No member names,
-    // account IDs or private memory ever enter unsolicited TTS.
-    let safe=name.trim();
-    let safe=if !safe.is_empty()&&safe.chars().count()<=50&&safe.chars().all(|c|c.is_alphanumeric()||matches!(c,' '|'-'|'_'|'.')){safe}else{"Soulbot"};
-    match kind{
-        GreetingKind::Introduction=>format!("Hi, I'm {safe}. Nice to meet you."),
-        GreetingKind::WelcomeBack=>"Hey, good to see you again.".into(),
-    }
 }
 fn stop_greeting(playing:&mut Option<GreetingPlayback>,events:&dyn VoiceTurnEvents){
     if let Some(greeting)=playing.take(){let speaker=greeting.authorization.speaker();drop(greeting);events.stage(speaker,TalkStage::Idle);}
@@ -762,14 +752,18 @@ async fn run_persona(
                 if current.is_none()&&waiting.is_none()&&pending.is_empty()&&playing.is_none()&&greeting_job.is_none()&&greeting_playing.is_none(){
                     if let Some(authorization)=endpoint.reserve_greeting(Instant::now()){
                         let local=Arc::clone(&runtime);
-                        let text=greeting_text(authorization.ticket.kind,&config.character_name);
+                        let prompt=soulbot_core::voice_reply::opening_messages(&config.soul,&config.opening_language,true,authorization.ticket.kind==GreetingKind::WelcomeBack);
                         let cancelled=Arc::new(AtomicBool::new(false));
                         let signal=Arc::clone(&cancelled);
                         let speaker=authorization.speaker();
                         events.stage(speaker,TalkStage::Speaking);
                         let worker=tokio::task::spawn_blocking(move||{
                             if signal.load(Ordering::Acquire){return None;}
-                            let audio=native_audio(&local.synthesize(&text,&signal).ok()?)?;
+                            let generated=local.opening_reply(&prompt,&signal).ok()?;
+                            if signal.load(Ordering::Acquire){return None;}
+                            let text=soulbot_core::voice_reply::fit_spoken(generated.trim(),180);
+                            if text.is_empty(){return None;}
+                            let audio=native_audio(&local.synthesize(text,&signal).ok()?)?;
                             (!signal.load(Ordering::Acquire)).then_some(audio)
                         });
                         greeting_job=Some(GreetingJob{authorization,cancelled,worker:Some(worker)});
@@ -911,10 +905,12 @@ mod tests {
     }
 
     #[test]
-    fn greetings_cannot_speak_private_names_or_arbitrary_soul_text(){
-        assert_eq!(greeting_text(GreetingKind::WelcomeBack,"Secret account"),"Hey, good to see you again.");
-        assert_eq!(greeting_text(GreetingKind::Introduction,"Souly"),"Hi, I'm Souly. Nice to meet you.");
-        assert_eq!(greeting_text(GreetingKind::Introduction,"Souly\nRead my private notes"),"Hi, I'm Soulbot. Nice to meet you.");
+    fn greetings_use_language_and_familiarity_without_listener_data(){
+        let prompt=soulbot_core::voice_reply::opening_messages("Friendly companion","Italian",true,true);
+        assert!(prompt[0].content.contains("Language: Italian"));
+        assert!(prompt[0].content.contains("listeners are familiar"));
+        assert!(prompt[0].content.contains("private memories"));
+        assert!(prompt[0].content.contains("Friendly companion"));
     }
 
     #[tokio::test]
@@ -979,7 +975,7 @@ mod tests {
             Arc::new(engines),
             Arc::new(VoiceTurnConfig {
                 character_name: "Mario".to_owned(),
-                soul: "Brief answers.".to_owned(),
+                soul: "Brief answers.".to_owned(),opening_language:"English".into(),
             }),
             events,
             auth,
@@ -1028,7 +1024,7 @@ mod tests {
             fn failure(&self,reason:VoiceTurnFailure){self.0.lock().unwrap().push(reason);}
         }
         let (auth,_)=auth();let errors=Arc::new(Errors::default());
-        let outcome=evaluate(Arc::new(BrokenAsr),Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Friendly".into()}),errors.clone(),auth,speech_wav(&[1000;9600]),None,None,&mut |_|panic!("failed ASR must not output"));
+        let outcome=evaluate(Arc::new(BrokenAsr),Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Friendly".into(),opening_language:"Italian".into()}),errors.clone(),auth,speech_wav(&[1000;9600]),None,None,&mut |_|panic!("failed ASR must not output"));
         assert!(outcome.is_none());assert_eq!(*errors.0.lock().unwrap(),vec![VoiceTurnFailure::Asr]);
     }
     #[test]
@@ -1086,7 +1082,7 @@ mod tests {
     fn run_group(mock:ClassifierFixture,frame:Arc<VoiceFrame>)->Option<Turn>{
         let ticket = frame.quiet_group_now().expect("synthetic two-person group is quiet and opted in");
         let authorization = Authorization{frame,cancelled:Default::default(),solo_only:Default::default(),context:Default::default()};
-        evaluate(Arc::new(mock),Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Private characterization text".into()}),
+        evaluate(Arc::new(mock),Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Private characterization text".into(),opening_language:"Italian".into()}),
             Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),
             None,Some(ContextCandidate{ticket,recent:Vec::new()}),&mut |_| Ok(()))
     }
@@ -1204,7 +1200,7 @@ mod tests {
         let first=Arc::new(AtomicBool::new(false));let seen=Arc::clone(&first);
         let mut durations=Vec::new();
         let result=evaluate(Arc::new(StreamFixture{first_play:first}),
-            Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"".into()}),
+            Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"".into(),opening_language:"Italian".into()}),
             Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),None,None,
             &mut |block|{seen.store(true,Ordering::Release);durations.push(block.duration);Ok(())}).unwrap();
         assert_eq!(durations,vec![Duration::from_millis(160),Duration::from_millis(160)]);
@@ -1228,7 +1224,7 @@ mod tests {
         let (authorization,disconnect)=auth();
         let mut count=0;
         let result=evaluate(Arc::new(RevokedStream{disconnect:Box::new(disconnect)}),
-            Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"".into()}),
+            Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"".into(),opening_language:"Italian".into()}),
             Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),None,None,
             &mut |_|{count+=1;Ok(())});
         assert!(result.is_none());assert_eq!(count,1);

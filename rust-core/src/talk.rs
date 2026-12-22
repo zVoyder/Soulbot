@@ -39,6 +39,10 @@ pub trait TalkRuntime: Send+Sync {
         emit(&reply)?;
         Ok(reply)
     }
+    /// Internal opening request, not user speech or a call-ending instruction.
+    fn opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
+        self.reply(messages,cancel)
+    }
     fn synthesize(&self, text:&str, cancel:&AtomicBool)->Result<Vec<u8>,String>;
     /// Engines capable of emitting live audio override this method. Legacy
     /// engines deliver their whole phrase as one valid, independently playable
@@ -247,15 +251,12 @@ impl TalkCoordinator {
     )->Result<TalkReply,TalkError>{
         self.talk_inner(runtime,request_id,wave,soul,notify,Some(emit))
     }
-    /// One short opening utterance after explicit capture start. No ASR, LLM
-    /// request, invented user turn, or long-term summary is generated.
-    pub fn opening_greeting_streaming(&self,runtime:&impl TalkRuntime,request_id:&str,greeting:&str,
+    /// Generate one natural opening, without ASR or a durable fake user turn.
+    pub fn opening_greeting_streaming(&self,runtime:&impl TalkRuntime,request_id:&str,prompt:&[ChatMessage],
         emit:&mut dyn FnMut(u32,&[u8])->Result<(),String>)->Result<TalkReply,TalkError>{
         if request_id.is_empty()||request_id.len()>90||!request_id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){
             return Err(TalkError::InvalidRequest);
         }
-        let spoken=normalize_spoken_text(greeting);
-        if spoken.is_empty()||spoken.chars().count()>100{return Err(TalkError::InvalidRequest);}
         let job=Job{id:request_id.to_owned(),cancelled:Arc::new(AtomicBool::new(false))};
         {
             let mut state=self.state();
@@ -268,6 +269,11 @@ impl TalkCoordinator {
         let mut sequence=0u32;let mut total=0usize;
         let result=(||->Result<TalkReply,TalkError>{
             self.verify(&job)?;
+            let generated=runtime.opening_reply(prompt,job.flags()).map_err(TalkError::Engine)?;
+            self.verify(&job)?;
+            let normalized=normalize_spoken_text(&generated);
+            let spoken=crate::voice_reply::fit_spoken(&normalized,180).trim().to_owned();
+            if spoken.is_empty(){return Err(TalkError::Engine("Opening speech was not available.".into()));}
             runtime.synthesize_stream(&spoken,job.flags(),&mut |wav|{
                 self.verify(&job).map_err(|e|e.to_string())?;
                 validate_wave(wav).map_err(|e|e.to_string())?;
@@ -580,6 +586,7 @@ mod continuity_tests {
         fn ending_call(&self)->bool{self.end}
         fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok(self.user.into())}
         fn reply(&self, prompt:&[ChatMessage],_:&AtomicBool)->Result<String,String>{
+            if prompt[0].content.starts_with(crate::voice_reply::OPENING_POLICY){return Ok("Ciao!".into());}
             assert_eq!(prompt[0].content.starts_with(crate::call_continuity::CONTINUING),self.continuing);
             assert_eq!(prompt.last().unwrap().content,self.user);
             assert!(prompt[0].content.contains("always introduce yourself"));
@@ -604,10 +611,10 @@ mod continuity_tests {
     fn opening_once_and_six_actual_turns_with_repetitive_persona() {
         let call=TalkCoordinator::new();
         let opening=Runtime{user:"",answer:"",continuing:false,end:false,heard:Mutex::default()};
-        let now=call.opening_greeting_streaming(&opening,"opening","Ciao!",&mut|_,_|Ok(())).unwrap();
+        let now=call.opening_greeting_streaming(&opening,"opening",&crate::voice_reply::opening_messages("Soul","Italian",false,false),&mut|_,_|Ok(())).unwrap();
         assert_eq!(now.reply,"Ciao!");
         call.output_finished("opening");
-        let later=call.opening_greeting_streaming(&opening,"another","Ciao!",&mut|_,_|Ok(())).unwrap();
+        let later=call.opening_greeting_streaming(&opening,"another",&crate::voice_reply::opening_messages("Soul","Italian",false,false),&mut|_,_|Ok(())).unwrap();
         assert!(later.reply.is_empty());
         for (i,(user,answer,continuing,end,expected)) in [
             ("Dimmi il risultato","Ciao ciao ciao! Mi chiamo Souly. Il risultato è quattro.",true,false,"Il risultato è quattro."),

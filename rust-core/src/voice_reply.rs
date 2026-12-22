@@ -1,13 +1,23 @@
 //! Separate real-time spoken output budgets from non-spoken memory summaries.
 use crate::ChatMessage;
 
+pub const OPENING_POLICY:&str="A live voice call has just begun. You are speaking first; no person has spoken yet. Generate an original, natural opening utterance in the specified companion language. Use the companion personality as internal guidance, never recite the profile. Say one short complete sentence or two very short ones, then stop. Output only the spoken words, no role labels, markup, stage directions or control tokens.";
+pub fn opening_messages(soul:&str,language:&str,shared_room:bool,welcome_back:bool)->Vec<ChatMessage>{
+    let scope=if shared_room {
+        if welcome_back {"The consented listeners are familiar. Greet them naturally, without identifying or mentioning personal details, private memories, or implying a specific past event."}
+        else {"Greet the consented room naturally; introduce yourself only if useful. Never mention private memories, personal details, or listener identities."}
+    }else{"If relevant prior local conversations or authorized recollections are provided, naturally pick up a recent topic; do not invent facts or list memories. Otherwise give a natural greeting."};
+    vec![ChatMessage{role:"system",content:format!("{OPENING_POLICY} Language: {language}. {scope}\n\n{}",soul.chars().take(8000).collect::<String>())},
+        ChatMessage{role:"user",content:"Internal call-start event: speak the opening now.".into()}]
+}
+
 pub const CONVERSATION_TOKENS:usize=160;
 pub const EXPLICIT_DETAIL_TOKENS:usize=256;
 pub const DECISION_TOKENS:usize=6;
 pub const MEMORY_SUMMARY_TOKENS:usize=512;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum ReplyPurpose{Conversation,GroupDecision,MemorySummary}
+pub enum ReplyPurpose{Conversation,Opening,GroupDecision,MemorySummary}
 pub struct VoiceReplyPlan{
     pub messages:Vec<ChatMessage>,
     pub max_tokens:usize,
@@ -84,6 +94,12 @@ pub fn voice_reply_plan(messages:&[ChatMessage],request:&str)->VoiceReplyPlan{
     let system=messages.first().filter(|m|m.role=="system").map(|m|m.content.as_str()).unwrap_or("");
     // Internal, explicitly recognizable requests must retain their output
     // contracts. Classifier text is not spoken; summaries are not voice turns.
+    if system.starts_with(OPENING_POLICY){
+        // Keep the native streaming sentence-boundary safeguards, but do not
+        // interpret the internal call-start event as English user speech.
+        scoped[0].content=format!("{SPOKEN_POLICY} The opening policy below takes precedence over speaker-language and follow-up rules.\n\n{}",scoped[0].content);
+        return VoiceReplyPlan{messages:scoped,max_tokens:64,purpose:ReplyPurpose::Opening};
+    }
     if system.starts_with("You are a silent conversational turn-taking classifier"){
         return VoiceReplyPlan{messages:scoped,max_tokens:DECISION_TOKENS,purpose:ReplyPurpose::GroupDecision};
     }
@@ -115,6 +131,15 @@ mod tests{
         assert!(plan.messages[0].content.contains("one or two short sentences"));assert!(plan.messages[0].content.contains("transcribed speech, not typed chat"));assert!(plan.messages[0].content.contains("without restarting the conversation or restating your name"));assert!(plan.messages[0].content.contains("internal guidance"));assert!(plan.messages[0].content.contains("do not recite"));assert_eq!(m[0].content,"Soul");
         assert_eq!(voice_reply_plan(&m,"Spiegami nel dettaglio").max_tokens,256);
         assert_eq!(voice_reply_plan(&m,"Spiegami nel dettaglio ma non troppo lungo").max_tokens,160);
+    }
+    #[test]fn opening_has_its_own_short_budget_and_language_not_event_language(){
+        let m=opening_messages("Kind companion","Italian",false,false);
+        let p=voice_reply_plan(&m,"");
+        assert_eq!(p.purpose,ReplyPurpose::Opening);
+        assert_eq!(p.max_tokens,64);
+        assert!(p.messages[0].content.contains("Language: Italian"));
+        assert!(p.messages[0].content.contains("no person has spoken yet"));
+        assert!(spoken_request(&p.messages));
     }
     #[test]fn internal_summary_and_classifier_are_not_given_spoken_style(){
         let m=messages("You are a silent conversational turn-taking classifier for a voice assistant.","question");

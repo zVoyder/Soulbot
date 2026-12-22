@@ -243,36 +243,38 @@ fn full_call_keeps_older_relevant_exchanges_and_checkpoints_confirmed_output(){
     assert!(c.finish_conversation().is_none());
 }
 #[test]
-fn opening_greeting_is_once_direct_speech_and_only_confirmed_call_context(){
+fn opening_greeting_is_generated_once_and_only_confirmed_call_context(){
     let c=TalkCoordinator::new();let runtime=LocalFixture::default();let mut blocks=0;
-    let greet=c.opening_greeting_streaming(&runtime,"greet-one","Ehi, ciao! Come va?",&mut |seq,wav|{
+    let opening=soulbot_core::voice_reply::opening_messages("Kind companion","Italian",false,false);
+    let greet=c.opening_greeting_streaming(&runtime,"greet-one",&opening,&mut |seq,wav|{
         assert_eq!(seq,0);assert_eq!(wav,wave());blocks+=1;Ok(())
     }).unwrap();
-    assert_eq!(blocks,1);assert!(greet.transcript.is_empty());assert_eq!(greet.reply,"Ehi, ciao! Come va?");
-    assert!(runtime.0.lock().unwrap().is_empty());
+    assert_eq!(blocks,1);assert!(greet.transcript.is_empty());assert_eq!(greet.reply,"Ciao");
+    assert_eq!(*runtime.0.lock().unwrap(),opening);
+    assert!(opening[0].content.contains("Language: Italian"));
+    assert!(opening[0].content.contains("prior local conversations"));
     assert!(c.conversation_checkpoint().is_none());
     c.output_finished("greet-one");
-    let again=c.opening_greeting_streaming(&runtime,"greet-two","Repeated",&mut |_,_|panic!("repeated greeting")).unwrap();
+    let again=c.opening_greeting_streaming(&runtime,"greet-two",&opening,&mut |_,_|panic!("repeated greeting")).unwrap();
     assert!(again.reply.is_empty());
     c.talk(&runtime,"user-turn",&wave(),"Soul",|_,_|{}).unwrap();
     let prompt=runtime.0.lock().unwrap();
-    // The actual opening was delivered once, but its literal wording is not
-    // inserted into each subsequent prompt (which encouraged imitation).
-    assert!(!prompt[0].content.contains("Ehi, ciao! Come va?"));
+    assert!(!prompt[0].content.contains("Internal call-start event"));
     assert_eq!(prompt.iter().filter(|x|x.role=="user").count(),1);
     assert_eq!(prompt.iter().filter(|x|x.role=="assistant").count(),0);
     drop(prompt);c.output_finished("user-turn");
-    assert!(!c.finish_conversation().unwrap().semantic_input.contains("Ehi, ciao! Come va?"));
+    assert!(!c.finish_conversation().unwrap().semantic_input.contains("Internal call-start event"));
 }
 #[test]
 fn interrupted_opening_is_not_remembered_or_repeated_and_greeting_only_is_not_saved(){
     let c=TalkCoordinator::new();let runtime=LocalFixture::default();
-    c.opening_greeting_streaming(&runtime,"greet","Unheard greeting",&mut |_,_|Ok(())).unwrap();
+    let opening=soulbot_core::voice_reply::opening_messages("Soul","Italian",false,false);
+    c.opening_greeting_streaming(&runtime,"greet",&opening,&mut |_,_|Ok(())).unwrap();
     c.interrupt("greet");c.output_finished("greet");
-    assert!(c.opening_greeting_streaming(&runtime,"again","Again",&mut |_,_|panic!("repeated greeting")).unwrap().reply.is_empty());
+    assert!(c.opening_greeting_streaming(&runtime,"again",&opening,&mut |_,_|panic!("repeated greeting")).unwrap().reply.is_empty());
     c.talk(&runtime,"real-user",&wave(),"Soul",|_,_|{}).unwrap();
-    assert!(!runtime.0.lock().unwrap()[0].content.contains("Unheard greeting"));
+    assert!(!runtime.0.lock().unwrap()[0].content.contains("Internal call-start event"));
     c.stop();
-    c.opening_greeting_streaming(&runtime,"new-greet","Hello there",&mut |_,_|Ok(())).unwrap();
+    c.opening_greeting_streaming(&runtime,"new-greet",&opening,&mut |_,_|Ok(())).unwrap();
     c.output_finished("new-greet");assert!(c.finish_conversation().is_none());
 }
