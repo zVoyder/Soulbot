@@ -149,7 +149,7 @@
       "id": "qwen-native-tts-0.6b-q4",
       "kind": "tts",
       "engine": "qwentts.cpp",
-      "title": "Qwen3-TTS 0.6B Native \u00b7 Fast preset voices",
+      "title": "Qwen3-TTS 0.6B Native · Fast preset voices",
       "source": "Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "license": "Apache-2.0 (converted model)",
@@ -182,7 +182,7 @@
       "id": "qwen-native-tts-base-1.7b-q4",
       "kind": "tts",
       "engine": "qwentts.cpp",
-      "title": "Qwen3-TTS 1.7B Native Base \u00b7 Fast voice cloning",
+      "title": "Qwen3-TTS 1.7B Native Base · Fast voice cloning",
       "source": "Serveurperso/Qwen3-TTS-GGUF",
       "revision": "b7ee2e8c7459c3bea99da23e3d178125a7d1713c",
       "license": "Apache-2.0 (converted model)",
@@ -229,6 +229,39 @@
           "path": "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf",
           "bytes": 214392544,
           "sha256": "3b5e371a03e7d14bc1b5a66f38ff3c5eec3a99b3f96deb72b3814da9adafb16d"
+        }
+      ]
+    },
+    {
+      "id": "qwen3-tts-llama-base-1.7b-q4",
+      "kind": "tts",
+      "engine": "llama.cpp",
+      "title": "Qwen3-TTS 1.7B Base · Vulkan capable Voice Studio",
+      "source": "ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF",
+      "revision": "ca27d74bc954b73dadab5b71ca265d87fc861a7c",
+      "license": "Apache-2.0 (converted model)",
+      "languages": [
+        "zh",
+        "en",
+        "ja",
+        "ko",
+        "de",
+        "fr",
+        "ru",
+        "pt",
+        "es",
+        "it"
+      ],
+      "files": [
+        {
+          "path": "Qwen3-TTS-12Hz-1.7B-Base-Q4_K_M.gguf",
+          "bytes": 1035965280,
+          "sha256": "8d18c94acb2addd042f97da63c98be144eafa76d0d9495177eab65130cf85129"
+        },
+        {
+          "path": "mmproj-Qwen3-TTS-12Hz-1.7B-Base-Q8_0.gguf",
+          "bytes": 446422912,
+          "sha256": "6fd65188839bcd6ecc91b277ad471e22a0edfada4699a0fe82f1165c18cfcce2"
         }
       ]
     }

@@ -56,6 +56,7 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 pub const NATIVE_TTS_PACK:&str="qwen-native-tts-0.6b-q4";
 pub const NATIVE_BASE_PACK:&str="qwen-native-tts-base-1.7b-q4";
+pub const LLAMA_CLONE_PACK:&str="qwen3-tts-llama-base-1.7b-q4";
 pub const NATIVE_ASR_PACK:&str="qwen3-asr-native-0.6b-q8";
 pub fn native_speaker(id:&str)->Option<&'static str>{
     SPEAKERS.iter().copied().find(|speaker|id==format!("qwen-native-fast-{}",speaker.to_ascii_lowercase()))
@@ -99,7 +100,9 @@ impl Library {
         // Known portable choices can be restored before their packages are installed.
         for (requested,kind) in [(&data.model_id,ModelKind::Llm),(&data.stt_id,ModelKind::Stt),(&data.voice_id,ModelKind::Tts)]{
             if let Some(id)=requested.as_ref().filter(|v|!v.is_empty()){
+                if matches!(id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK|LLAMA_CLONE_PACK){return Err("Choose a voice preset instead of an engine package.".into())}
                 if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
+        if id==LLAMA_CLONE_PACK&&!self.llama_clone_enabled(){return Err("This release has no qualified llama.cpp cloning engine.".into())}
                 let qwen=match kind{
                     ModelKind::Stt=>Choice::lookup(id,SpeechKind::Asr).is_some(),
                     ModelKind::Tts=>Choice::lookup(id,SpeechKind::Tts).is_some(),
@@ -119,13 +122,14 @@ impl Library {
         for (requested, kind) in [(&draft.model_id, ModelKind::Llm), (&draft.stt_id, ModelKind::Stt), (&draft.voice_id, ModelKind::Tts)] {
             if let Some(id) = requested.as_ref().filter(|v| !v.is_empty()) {
                 if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
+        if id==LLAMA_CLONE_PACK&&!self.llama_clone_enabled(){return Err("This release has no qualified llama.cpp cloning engine.".into())}
                 if kind==ModelKind::Tts&&native_speaker(id).is_some(){
                     if !self.native_ready(){return Err("Install the verified Native Qwen fast voice package first.".into())}
                     continue;
                 }
-                if matches!(id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK){return Err("Choose a preset or a saved Voice Studio voice, not the engine package.".into())}
+                if matches!(id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK|LLAMA_CLONE_PACK){return Err("Choose a preset or a saved Voice Studio voice, not the engine package.".into())}
                 if kind==ModelKind::Tts&&is_clone_id(id){
-                    if !(self.native_base_ready()||self.speech.ready(Choice::clone_base()))||!locked(&self.voices).list()?.iter().any(|v|v.id==*id){
+                    if !(self.llama_clone_ready()||self.native_base_ready()||self.speech.ready(Choice::clone_base()))||!locked(&self.voices).list()?.iter().any(|v|v.id==*id){
                         return Err("Choose an existing Voice Studio voice and install its Base package.".into())
                     }
                     continue;
@@ -151,13 +155,13 @@ impl Library {
         locked(&self.profiles).avatar(id, data)
     }
     pub fn models(&self) -> Vec<ModelView> {
-        let mut items = self.catalogue.packages().iter().filter(|package|match package.id.as_str(){NATIVE_TTS_PACK=>self.native_bin.is_some(),NATIVE_BASE_PACK=>self.native_base_enabled(),NATIVE_ASR_PACK=>self.native_asr_enabled(),_=>true}).map(|package| self.view(package)).collect::<Vec<_>>();
+        let mut items = self.catalogue.packages().iter().filter(|package|match package.id.as_str(){NATIVE_TTS_PACK=>self.native_bin.is_some(),NATIVE_BASE_PACK=>self.native_base_enabled(),NATIVE_ASR_PACK=>self.native_asr_enabled(),LLAMA_CLONE_PACK=>self.llama_clone_enabled(),_=>true}).map(|package| self.view(package)).collect::<Vec<_>>();
         if self.native_ready(){
             items.extend(SPEAKERS.iter().map(|&speaker|self.native_view(speaker)));
         }
         self.speech.refresh(&AtomicBool::new(false));
         items.extend(self.speech.catalogue().into_iter().map(|choice|self.qwen_view(choice)));
-        if self.native_base_ready()||self.speech.ready(Choice::clone_base()){
+        if self.llama_clone_ready()||self.native_base_ready()||self.speech.ready(Choice::clone_base()){
             if let Ok(voices)=locked(&self.voices).list(){
                 items.extend(voices.into_iter().map(|v|ModelView{id:v.id,kind:"tts",title:format!("{} · Local cloned voice",v.name),
                     license:"Private local voice".into(),bytes:0,status:"installed",received_bytes:None,message:None,routing_preset:None,languages:Vec::new()}));
@@ -165,6 +169,8 @@ impl Library {
         }
         items
     }
+    pub fn llama_clone_enabled(&self)->bool{option_env!("SOULBOT_LLAMA_CLONE_TESTED")==Some("1")}
+    pub fn llama_clone_ready(&self)->bool{self.llama_clone_enabled()&&matches!(self.catalogue.status(&self.models_dir,LLAMA_CLONE_PACK),Ok(InstallStatus::Installed))}
     pub fn native_asr_enabled(&self)->bool{option_env!("SOULBOT_NATIVE_ASR_TESTED")==Some("1")}
     pub fn native_asr_ready(&self)->bool{
         self.native_asr_enabled()&&matches!(self.catalogue.status(&self.models_dir,NATIVE_ASR_PACK),Ok(InstallStatus::Installed))
@@ -195,9 +201,9 @@ impl Library {
     }
     pub fn studio_snapshot(&self)->Result<VoiceStudioSnapshot,String>{
         let native=self.native_base_ready();
-        let available=native||self.speech.ready(Choice::clone_base())||self.speech.refresh_clone(&AtomicBool::new(false));
+        let available=self.llama_clone_ready()||native||self.speech.ready(Choice::clone_base())||self.speech.refresh_clone(&AtomicBool::new(false));
         Ok(VoiceStudioSnapshot{available,voices:locked(&self.voices).list()?,
-            message:if native{"Native Qwen Base (Q4) engine ready; reference conditioning stays in memory during Talk.".into()}else if available{"Qwen Base quality engine ready. Voice cloning runs locally.".into()}else{"Install a verified Qwen3-TTS 1.7B Base package in Packages.".into()}})
+            message:if self.llama_clone_ready(){"Qualified llama.cpp Qwen Base engine ready. Voice cloning runs locally.".into()}else if native{"Native Qwen Base (Q4) engine ready; reference conditioning stays in memory during Talk.".into()}else if available{"Qwen Base quality engine ready. Voice cloning runs locally.".into()}else{"Install a verified Qwen3-TTS 1.7B Base package in Packages.".into()}})
     }
     pub fn studio_reference(&self,id:&str)->Result<VoiceReference,String>{locked(&self.voices).get(id)}
     pub fn studio_create(&self,name:&str,wav:&[u8],transcript:Option<&str>,consent:bool)->Result<VoiceStudioSnapshot,String>{
@@ -313,6 +319,7 @@ impl Library {
         if let Some(choice)=Self::qwen_choice(&id){return self.start_qwen(window,choice,activity);}
         if (id==NATIVE_TTS_PACK&&self.native_bin.is_none())||(id==NATIVE_BASE_PACK&&!self.native_base_enabled()){return Err("This release has no verified native Qwen engine.".into())}
         if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
+        if id==LLAMA_CLONE_PACK&&!self.llama_clone_enabled(){return Err("This release has no qualified llama.cpp cloning engine.".into())}
         if self.catalogue.package(&id).is_none() {
             return Err("Choose a model from the Soulbot catalogue.".into());
         }
@@ -370,6 +377,7 @@ impl Library {
     }
     pub fn resolve(&self,id:&str,kind:ModelKind,cancel:&AtomicBool)->Result<InstalledModel,String>{
         if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
+        if id==LLAMA_CLONE_PACK&&!self.llama_clone_enabled(){return Err("This release has no qualified llama.cpp cloning engine.".into())}
         let package=self.catalogue.package(id).ok_or("The selected model is no longer in the catalogue.")?;
         if package.kind!=kind{return Err("The selected model has the wrong type.".into());}
         self.catalogue.resolve_cancellable(&self.models_dir,id,cancel).map_err(|_|format!("Install or repair {} from Models before starting Talk.", package.title))
@@ -382,7 +390,7 @@ impl Library {
     }
 
     pub fn installed_default(&self,kind:ModelKind,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
-        if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==kind&&!matches!(p.id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK)
+        if let Some(pkg)=self.catalogue.packages().iter().find(|p|p.kind==kind&&!matches!(p.id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK|LLAMA_CLONE_PACK)
             &&matches!(self.catalogue.status(&self.models_dir,&p.id),Ok(InstallStatus::Installed))){
             self.resolve(&pkg.id,kind,cancel).map(Some)
         }else{Ok(None)}
@@ -390,7 +398,7 @@ impl Library {
 
     pub fn automatic_piper_voice(&self, language:Option<&str>,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
         for package in self.catalogue.packages().iter().filter(|p|p.kind==ModelKind::Tts &&
-            !matches!(p.id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK) &&
+            !matches!(p.id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK|LLAMA_CLONE_PACK) &&
             language.is_none_or(|lang|p.languages.iter().any(|tag|tag.split('-').next()==Some(lang)))) {
             if matches!(self.catalogue.status(&self.models_dir,&package.id),Ok(InstallStatus::Installed)){
                 match self.resolve(&package.id,ModelKind::Tts,cancel){

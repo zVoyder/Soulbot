@@ -188,7 +188,7 @@
   }
   function selectModels(target,kind,selected) {
     const options=[new Option('Automatic','')];
-    const visible=[...models.values()].filter(item=>item.kind===kind&&item.id!=="qwen3-tts-base-1.7b"&&item.id!=="qwen-native-tts-0.6b-q4"&&item.id!=="qwen-native-tts-base-1.7b-q4");
+    const visible=[...models.values()].filter(item=>item.kind===kind&&item.id!=="qwen3-tts-base-1.7b"&&item.id!=="qwen-native-tts-0.6b-q4"&&item.id!=="qwen-native-tts-base-1.7b-q4"&&item.id!=="qwen3-tts-llama-base-1.7b-q4");
     for(const item of visible) {
       const tag=item.status==='installed'?'':' (not installed)';
       options.push(new Option((item.title||item.id)+tag,item.id));

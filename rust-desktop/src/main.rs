@@ -14,7 +14,7 @@ mod discord_service;
 
 use archive::{ArchiveTicket, DesktopArchive, DesktopPersona, HistorySnapshot};
 
-use library::{Library, ModelView, VoiceStudioSnapshot,native_speaker,NATIVE_ASR_PACK};
+use library::{Library, ModelView, VoiceStudioSnapshot,native_speaker,NATIVE_ASR_PACK,LLAMA_CLONE_PACK};
 use desktop_memory::{DesktopMemory, DesktopMemoryIdentity, DesktopMemorySnapshot, DesktopRecall, DesktopPersonRecall, PersonMemorySnapshot};
 use serde::Serialize;
 use soulbot_core::{
@@ -334,8 +334,62 @@ enum VoiceSynthesis {
     Qwen { worker: QwenSpeechWorker, speaker: &'static str },
     Clone {worker:QwenSpeechWorker,reference:VoiceReference},
     Native(NativeVoice),
+    LlamaClone(LlamaCloneVoice),
 }
 
+struct LlamaCloneVoice{
+    runtime:LlamaRuntime,
+    reference:Vec<u8>,
+    transcript:Option<String>,
+    language:&'static str,
+    fallback:Option<NativeVoice>,
+}
+impl LlamaCloneVoice{
+    fn new(library:&Library,executable:&Path,accelerated:Option<&PathBuf>,reference:Vec<u8>,
+        transcript:Option<String>,language:SpeechLanguage,cancel:&AtomicBool)->Result<Self,String>{
+        let pack=library.resolve(LLAMA_CLONE_PACK,ModelKind::Tts,cancel)?;
+        let codec=pack.config_file.ok_or("Local cloned voice codec is missing.")?;
+        let native_lang=qwen_voice_language(Some(language)).ok_or("The selected language is not supported by this cloned voice model.")?.0;
+        let config=LlamaConfig{
+            executable:executable.to_path_buf(),
+            accelerated_executable:if option_env!("SOULBOT_LLAMA_CLONE_VULKAN_TESTED")==Some("1"){accelerated.cloned()}else{None},
+            model:pack.primary_model,model_id:pack.id,context_size:Some(4096),thinking:false};
+        let runtime=LlamaRuntime::new_audio(config,codec).map_err(|e|e.to_string())?;
+        let fallback=if library.native_base_ready(){
+            NativeVoice::new_base(library,&reference,transcript.as_deref(),cancel).ok().map(|voice|voice.with_language(native_lang))
+        }else{None};
+        Ok(Self{runtime,reference,transcript,language:language.native,fallback})
+    }
+    fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
+        match self.runtime.warm(cancel){
+            Ok(())=>Ok(()),
+            Err(error) if !cancel.load(Ordering::Acquire)=>self.fallback.as_ref().map_or_else(||Err(error.to_string()),|voice|voice.warm(cancel)),
+            Err(error)=>Err(error.to_string()),
+        }
+    }
+    fn stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
+        let mut began=false;
+        let result=self.runtime.synthesize_clone_audio_stream(text,Some(self.language),&self.reference,self.transcript.as_deref(),cancel,&mut |part|{
+            began=true;emit(part).map_err(|_|soulbot_core::engines::EngineError::Cancelled)
+        }).map_err(|e|e.to_string());
+        if result.is_err()&&!began&&!cancel.load(Ordering::Acquire){
+            if let Some(voice)=&self.fallback{return voice.stream(text,cancel,emit)}
+        }
+        result
+    }
+    fn speak(&self,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
+        let mut result=Vec::new();
+        self.stream(text,cancel,&mut |part|{
+            if result.is_empty(){result.extend_from_slice(part);}else{result.extend_from_slice(&part[44..]);}
+            Ok(())
+        })?;
+        if result.len()<44{return Err("Cloned voice produced no playable WAV.".into());}
+        let n=(result.len()-44) as u32;
+        result[4..8].copy_from_slice(&(36+n).to_le_bytes());
+        result[40..44].copy_from_slice(&n.to_le_bytes());
+        Ok(result)
+    }
+}
 struct NativeVoice{
     cpu:NativeTtsWorker,
     accelerated:Option<NativeTtsWorker>,
@@ -436,10 +490,12 @@ impl TalkRuntime for DesktopVoiceRuntime {
             VoiceSynthesis::Clone{worker,reference}=>worker.synthesize_clone(text,self.tts_language,&reference.wav,reference.transcript.as_deref(),cancel)
                 .map_err(|e|e.to_string()),
             VoiceSynthesis::Native(voice)=>voice.speak(text,cancel),
+            VoiceSynthesis::LlamaClone(voice)=>voice.speak(text,cancel),
         }
     }
     fn synthesize_stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
         if let VoiceSynthesis::Native(voice)=&self.voice{return voice.stream(text,cancel,emit)}
+        if let VoiceSynthesis::LlamaClone(voice)=&self.voice{return voice.stream(text,cancel,emit)}
         let wav=self.synthesize(text,cancel)?;
         emit(&wav)
     }
@@ -462,6 +518,7 @@ impl DesktopVoiceRuntime {
         };
         let warm_voice=||->Result<(),String>{
             if let VoiceSynthesis::Native(voice)=&self.voice{voice.warm(cancel)?;}
+            if let VoiceSynthesis::LlamaClone(voice)=&self.voice{voice.warm(cancel)?;}
             if let VoiceSynthesis::Qwen{worker,..}|VoiceSynthesis::Clone{worker,..}=&self.voice{
                 worker.warm(cancel).map_err(|e|e.to_string())?;
             }
@@ -473,6 +530,7 @@ impl DesktopVoiceRuntime {
         // after both allocations have settled.
         if option_env!("SOULBOT_NATIVE_ASR_VULKAN_TESTED")==Some("1")&&
             option_env!("SOULBOT_NATIVE_QWENTTS_VULKAN_TESTED")!=Some("1")&&
+            !matches!(&self.voice,VoiceSynthesis::LlamaClone(_))&&
             matches!(&self.transcriber,Transcriber::Native{..}){
             std::thread::scope(|scope|{
                 let asr=scope.spawn(warm_asr);
@@ -629,6 +687,10 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         _=>return Err("Speech recognition configuration is unavailable.".into()),
     }};
     let voice=if let Some(speaker)=native_choice { VoiceSynthesis::Native(NativeVoice::new(&library,speaker,cancel)?.with_language(native_language)) }
+    else if let Some(reference)=clone_reference.as_ref().filter(|_|library.llama_clone_ready()&&preferred_language.is_some()&&voice_language.is_some()){
+        VoiceSynthesis::LlamaClone(LlamaCloneVoice::new(&library,&llama_executable,llama_accelerated.as_ref(),
+            reference.wav.clone(),reference.transcript.clone(),preferred_language.expect("qualified language"),cancel)?)
+    }
     else if let Some(reference)=clone_reference.as_ref().filter(|_|library.native_base_ready()){
         VoiceSynthesis::Native(NativeVoice::new_base(&library,&reference.wav,reference.transcript.as_deref(),cancel)?.with_language(native_language))
     }else{match (qwen_voice,piper_model){
@@ -999,7 +1061,7 @@ async fn talk(
                 &mut |sequence,wav| {
                     scoped_runtime.check()?;
                     window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:audio-chunk",
-                        AudioChunk{request_id:&request_id,sequence,wav,streaming:matches!(&runtime.voice,VoiceSynthesis::Native(_))})
+                        AudioChunk{request_id:&request_id,sequence,wav,streaming:matches!(&runtime.voice,VoiceSynthesis::Native(_)|VoiceSynthesis::LlamaClone(_))})
                         .map_err(|e|e.to_string())?;
                     chunks=sequence+1;
                     Ok(())
@@ -1185,12 +1247,18 @@ async fn voice_studio_create(window:WebviewWindow,desktop:State<'_,Desktop>,name
     if name.trim().is_empty()||name.trim().len()>80||name.chars().any(char::is_control){return Err("Enter a short voice name.".into())}
     let library=Arc::clone(&desktop.library);
     let activity=desktop.protect_activity()?;
+    let resources=desktop.engine_resources.clone();
     // Verify that the actual Base model accepts this reference before adding it.
     // No sample is persisted when inference fails. It never leaves this process.
     tauri::async_runtime::spawn_blocking(move||{
         let _activity=activity;
         let cancel=AtomicBool::new(false);
-        if library.native_base_ready(){
+        if library.llama_clone_ready(){
+            let engines=configured_engines(resources.as_deref())?;
+            let language=local_speech_language(Some("en"))?.expect("English preview");
+            LlamaCloneVoice::new(&library,&engines.llama,engines.llama_accelerated.as_ref(),wav.clone(),transcript.clone(),language,&cancel)?
+                .speak("Hello, this is a voice preview.",&cancel)?;
+        }else if library.native_base_ready(){
             NativeVoice::new_base(&library,&wav,transcript.as_deref(),&cancel)?.speak("Hello, this is a voice preview.",&cancel)?;
         }else{
             let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
@@ -1209,12 +1277,19 @@ async fn voice_studio_preview(window:WebviewWindow,desktop:State<'_,Desktop>,id:
     if text.trim().is_empty()||text.chars().count()>300||text.contains('\0'){return Err("Enter up to 300 characters to preview.".into())}
     let library=Arc::clone(&desktop.library);
     let activity=desktop.protect_activity()?;
+    let resources=desktop.engine_resources.clone();
     let wav=tauri::async_runtime::spawn_blocking(move||{
         let _activity=activity;
         let reference=library.studio_reference(&id)?;
         let cancel=AtomicBool::new(false);
-        if library.native_base_ready(){
+        let language=local_speech_language(library.active().as_ref().and_then(|profile|profile.language.as_deref()))?;
+        if library.llama_clone_ready()&&language.is_some()&&qwen_voice_language(language).is_some(){
+            let engines=configured_engines(resources.as_deref())?;
+            LlamaCloneVoice::new(&library,&engines.llama,engines.llama_accelerated.as_ref(),reference.wav,reference.transcript,language.expect("qualified language"),&cancel)?.speak(&text,&cancel)
+        }else if library.native_base_ready(){
             NativeVoice::new_base(&library,&reference.wav,reference.transcript.as_deref(),&cancel)?.speak(&text,&cancel)
+        }else if library.llama_clone_ready(){
+            Err("Choose a supported language for your active character to preview the new cloned voice.".into())
         }else{
             let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
             worker.synthesize_clone(&text,"Auto",&reference.wav,reference.transcript.as_deref(),&cancel).map_err(|e|e.to_string())

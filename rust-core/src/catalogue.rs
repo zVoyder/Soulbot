@@ -152,6 +152,17 @@ fn model_layout(package:&ModelPackage)->Result<(&str,Option<String>),CatalogueEr
         return Ok((&talker.path,Some(codec.path.clone())))
     }
 
+    if package.kind==ModelKind::Tts&&package.engine=="llama.cpp"{
+        let prefix="Qwen3-TTS-12Hz-1.7B-Base-";
+        let mut decoders=package.files.iter().filter(|f|f.path.starts_with(prefix)&&f.path.ends_with(".gguf"));
+        let mut projectors=package.files.iter().filter(|f|f.path.starts_with("mmproj-Qwen3-TTS-12Hz-1.7B-Base-")&&f.path.ends_with(".gguf"));
+        let decoder=decoders.next().ok_or(CatalogueError::InvalidCatalogue("missing clone model"))?;
+        let projector=projectors.next().ok_or(CatalogueError::InvalidCatalogue("missing clone codec"))?;
+        if decoders.next().is_some()||projectors.next().is_some()||package.files.iter().filter(|f|f.path.ends_with(".gguf")).count()!=2{
+            return Err(CatalogueError::InvalidCatalogue("invalid clone GGUF pair"))
+        }
+        return Ok((&decoder.path,Some(projector.path.clone())))
+    }
     if package.kind==ModelKind::Stt&&package.engine=="llama.cpp"{
         let is_gguf=|f:&&ModelFile|f.path.ends_with(".gguf");
         let mut decoders=package.files.iter().filter(|f|f.path.starts_with("Qwen3-ASR-")&&f.path.ends_with(".gguf"));
@@ -177,7 +188,7 @@ fn model_layout(package:&ModelPackage)->Result<(&str,Option<String>),CatalogueEr
     }else{Ok((main,None))}
 }
 fn validate_package(package:&ModelPackage)->Result<(),CatalogueError>{
-    let engine=match package.kind{ModelKind::Llm=>"llama.cpp",ModelKind::Stt if package.engine=="llama.cpp"=>"llama.cpp",ModelKind::Stt=>"whisper.cpp",ModelKind::Tts if package.engine=="qwentts.cpp"=>"qwentts.cpp",ModelKind::Tts=>"Piper"};
+    let engine=match package.kind{ModelKind::Llm=>"llama.cpp",ModelKind::Stt if package.engine=="llama.cpp"=>"llama.cpp",ModelKind::Stt=>"whisper.cpp",ModelKind::Tts if package.engine=="llama.cpp"=>"llama.cpp",ModelKind::Tts if package.engine=="qwentts.cpp"=>"qwentts.cpp",ModelKind::Tts=>"Piper"};
     let source=package.source.split('/').collect::<Vec<_>>();
     if !clean_id(&package.id)||!path_segment(&package.id)||package.title.trim().is_empty()||package.engine!=engine||
         package.license.trim().is_empty()||source.len()!=2||!source.iter().all(|s|path_segment(s))||
@@ -188,7 +199,7 @@ fn validate_package(package:&ModelPackage)->Result<(),CatalogueError>{
     for file in &package.files {
         let segments:Vec<_>=file.path.split('/').collect();
         if file.path.len()>512||segments.len()>9||!segments.iter().all(|s|path_segment(s))||
-            !segments.last().is_some_and(|name|allowed_asset(name,package.kind)||((package.kind==ModelKind::Tts&&engine=="qwentts.cpp"||package.kind==ModelKind::Stt&&engine=="llama.cpp")&&name.ends_with(".gguf")))||
+            !segments.last().is_some_and(|name|allowed_asset(name,package.kind)||((package.kind==ModelKind::Tts&&matches!(engine,"qwentts.cpp"|"llama.cpp")||package.kind==ModelKind::Stt&&engine=="llama.cpp")&&name.ends_with(".gguf")))||
             file.bytes==0||file.bytes>MAX_FILE_BYTES||!hex(&file.sha256,64) {
             return Err(CatalogueError::InvalidCatalogue("invalid or unsafe model file"));
         }

@@ -627,6 +627,18 @@ impl LlamaRouter {
     }
 }
 
+fn tts_pcm_wave(pcm:&[u8])->Result<Vec<u8>,EngineError>{
+    if pcm.is_empty()||pcm.len()%2!=0||pcm.len()>8*1024*1024{return Err(EngineError::Protocol("Invalid TTS PCM packet."));}
+    let length=pcm.len() as u32;
+    let mut wav=Vec::with_capacity(44+pcm.len());
+    wav.extend_from_slice(b"RIFF");wav.extend_from_slice(&(36+length).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&24000u32.to_le_bytes());wav.extend_from_slice(&48000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");wav.extend_from_slice(&length.to_le_bytes());wav.extend_from_slice(pcm);
+    Ok(wav)
+}
 pub struct LlamaRuntime {
     config:LlamaConfig,
     client:Client,
@@ -799,6 +811,94 @@ impl LlamaRuntime {
             return result;
         }
         Err(EngineError::Protocol("Local audio acceleration and CPU fallback failed."))
+    }
+
+    /// Private, authenticated PCM streaming for a separately loaded TTS model.
+    /// Reference data is an explicitly selected local voice, never a URL.
+    /// Only call after qualifying the exact model/backend pair.
+    pub fn synthesize_clone_audio_stream(&self,text:&str,language:Option<&str>,reference:&[u8],
+        transcript:Option<&str>,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),EngineError>)->Result<(),EngineError>{
+        use base64::{Engine as _,engine::general_purpose::STANDARD};
+        check_cancel(cancel)?;
+        let text=text.trim();
+        let fmt=crate::validate_wave(reference).map_err(|_|EngineError::InvalidInput("Invalid local voice reference."))?;
+        if self.audio_projector.is_none()||fmt.channels!=1||!matches!(fmt.sample_rate,16000|24000)
+            ||fmt.frames<3*fmt.sample_rate as usize||fmt.frames>30*fmt.sample_rate as usize
+            ||text.is_empty()||text.len()>800||text.chars().any(char::is_control)
+            ||transcript.is_some_and(|t|t.len()>1500||t.chars().any(char::is_control))
+            ||language.is_some_and(|l|!matches!(l,"it"|"en"|"de"|"fr"|"es"|"pt"|"ru"|"ja"|"ko"|"zh")){
+            return Err(EngineError::InvalidInput("Invalid local cloned voice request."));
+        }
+        let mut body=json!({"model":self.config.model_id,"input":text,"speaker_ref_b64":STANDARD.encode(reference),
+            "response_format":"pcm","stream_format":"audio"});
+        if let Some(lang)=language{body["lang"]=json!(lang);}
+        if let Some(transcript)=transcript.filter(|t|!t.trim().is_empty()){body["speaker_ref_text"]=json!(transcript);}
+        for _ in 0..2 {
+            self.warm(cancel)?;
+            let mut state=self.lock(cancel)?;
+            let live=state.as_ref().ok_or(EngineError::Protocol("Local voice server is not ready."))?;
+            let accelerated=live.accelerated;
+            let (endpoint,api_key,client,body)=(live.endpoint.clone(),live.api_key.clone(),self.client.clone(),body.clone());
+            let (send,recv)=mpsc::sync_channel(8);
+            thread::Builder::new().name("soulbot-local-tts-stream".into()).spawn(move||{
+                let result=(||->Result<(),EngineError>{
+                    let mut response=client.post(format!("{endpoint}/v1/audio/speech")).bearer_auth(api_key)
+                        .json(&body).send().map_err(|_|EngineError::Protocol("Local voice inference request failed."))?;
+                    if !response.status().is_success(){return Err(EngineError::HttpStatus(response.status().as_u16()));}
+                    let mime=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|h|h.to_str().ok()).unwrap_or("");
+                    let normalized=mime.to_ascii_lowercase().replace(' ',"");
+                    // Qwen3-TTS generates 24 kHz mono. Refuse float or mismatched
+                    // PCM since interpreting bytes as samples would corrupt speech.
+                    let parts=normalized.split(';').collect::<Vec<_>>();
+                    if parts.first()!=Some(&"audio/pcm")||!parts.contains(&"rate=24000")
+                        ||parts.iter().any(|p|(p.starts_with("channels=")&&*p!="channels=1")||
+                          (p.starts_with("bits=")&&*p!="bits=16")||(p.starts_with("encoding=")&&*p!="encoding=signed-int")){
+                        return Err(EngineError::Protocol("Local voice server returned an unexpected PCM format."));
+                    }
+                    let mut total=0usize;
+                    let mut buf=[0u8;8192];
+                    let mut carry=None;
+                    loop{
+                        let n=response.read(&mut buf).map_err(|_|EngineError::Protocol("Could not read local speech stream."))?;
+                        if n==0{break;}
+                        total=total.checked_add(n).filter(|n|*n<=8*1024*1024)
+                            .ok_or(EngineError::Protocol("Local speech stream exceeded its limit."))?;
+                        let mut pcm=Vec::with_capacity(n+1);
+                        if let Some(byte)=carry.take(){pcm.push(byte);}
+                        pcm.extend_from_slice(&buf[..n]);
+                        if pcm.len()%2!=0{carry=pcm.pop();}
+                        if !pcm.is_empty(){
+                            send.send(Ok(Some(tts_pcm_wave(&pcm)?))).map_err(|_|EngineError::Cancelled)?;
+                        }
+                    }
+                    if total==0||carry.is_some(){return Err(EngineError::Protocol("Local voice stream was empty or truncated."));}
+                    Ok(())
+                })();
+                let _=send.send(result.map(|()|None));
+            }).map_err(|e|io_at("Could not start local TTS worker",e))?;
+            let started=Instant::now();
+            let mut played=false;
+            let result=(||->Result<(),EngineError>{
+                loop{
+                    check_cancel(cancel)?;
+                    if started.elapsed()>=LLAMA_REPLY_TIMEOUT{return Err(EngineError::TimedOut("local TTS inference"));}
+                    match recv.recv_timeout(POLL_INTERVAL){
+                        Ok(Ok(Some(wav)))=>{check_cancel(cancel)?;played=true;emit(&wav)?;},
+                        Ok(Ok(None))=>return if played{Ok(())}else{Err(EngineError::Protocol("Local voice produced no playable audio."))},
+                        Ok(Err(err))=>return Err(err),
+                        Err(mpsc::RecvTimeoutError::Timeout)=>{},
+                        Err(mpsc::RecvTimeoutError::Disconnected)=>return Err(EngineError::Protocol("Local voice worker stopped unexpectedly.")),
+                    }
+                }
+            })();
+            if result.is_ok()&&!cancel.load(Ordering::Acquire){return result;}
+            state.take();drop(recv);
+            check_cancel(cancel)?;
+            // Never speak duplicate text after an audible packet escaped.
+            if played||!accelerated{return result;}
+            self.acceleration_failed.store(true,Ordering::Release);
+        }
+        Err(EngineError::Protocol("Local voice acceleration and CPU fallback failed."))
     }
 
     pub fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,EngineError>{

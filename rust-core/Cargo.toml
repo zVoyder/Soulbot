@@ -21,7 +21,7 @@ tokio = { version = "1", features = ["rt", "net", "time"], optional = true }
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 
 [features]
-native-http = ["dep:reqwest", "dep:serde_json", "dep:getrandom"]
+native-http = ["dep:reqwest", "dep:serde_json", "dep:getrandom", "dep:base64"]
 catalogue = ["native-http", "dep:sha2", "dep:serde", "dep:tokio", "reqwest/native-tls", "reqwest/system-proxy"]
 profiles = ["dep:serde", "dep:serde_json", "dep:getrandom", "dep:tempfile", "dep:image", "dep:base64"]
 archive = ["dep:rusqlite"]

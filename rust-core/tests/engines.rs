@@ -254,3 +254,58 @@ http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
  assert_eq!(deltas,["First spoken phrase. ","Second phrase."]);
  assert_eq!(text,"First spoken phrase. Second phrase.");
 }
+
+#[cfg(feature="native-http")]
+#[test]
+fn authenticated_native_clone_stream_falls_back_before_playback_only(){
+ use soulbot_core::engines::{LlamaRuntime,LlamaConfig};
+ let f=Fixture::new();
+ let model=f.write("tts.gguf",b"fixture");
+ let projector=f.write("codec.gguf",b"fixture");
+ let source=r#"#!/usr/bin/env python3
+import base64,http.server,json,os,sys,time
+args=sys.argv[1:]
+def arg(k): return args[args.index(k)+1]
+assert arg('--host')=='127.0.0.1' and '--mmproj' in args
+with open(arg('--api-key-file'), encoding='ascii') as f: token=f.read().strip()
+class Handler(http.server.BaseHTTPRequestHandler):
+ def auth(self):
+  if self.headers.get('Authorization')!='Bearer '+token:
+   self.send_error(401);return False
+  return True
+ def do_GET(self):
+  if not self.auth():return
+  data=json.dumps({'data':[{'id':arg('--alias')}]}).encode()
+  self.send_response(200);self.send_header('Content-Length',str(len(data)));self.end_headers();self.wfile.write(data)
+ def do_POST(self):
+  if not self.auth():return
+  assert self.path=='/v1/audio/speech'
+  v=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  assert v['lang']=='it' and v['input']=='Ciao, Soulbot!' and v['response_format']=='pcm' and v['stream_format']=='audio'
+  assert base64.b64decode(v['speaker_ref_b64']).startswith(b'RIFF')
+  assert v['speaker_ref_text']=='Synthetic reference.'
+  if 'gpu' in sys.argv[0]:
+   self.send_error(500);return
+  self.send_response(200);self.send_header('Content-Type','audio/pcm;rate=24000;encoding=signed-int;bits=16');self.send_header('Content-Length','9600');self.end_headers()
+  for i in [3,4797,4800]:
+   self.wfile.write(b'\x11'*i);self.wfile.flush();time.sleep(.01)
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
+"#;
+ let cpu=f.executable("fake-cpu",source);
+ let gpu=f.executable("fake-gpu",source);
+ let config=LlamaConfig{executable:cpu,accelerated_executable:Some(gpu),model,model_id:"tts-fixture".into(),context_size:Some(4096),thinking:false};
+ let runtime=LlamaRuntime::new_audio(config,projector).unwrap();
+ let mut wav=wave();
+ let samples=3*16000*2;
+ wav.resize(44+samples,1);
+ wav[4..8].copy_from_slice(&((36+samples) as u32).to_le_bytes());
+ wav[40..44].copy_from_slice(&(samples as u32).to_le_bytes());
+ let cancel=AtomicBool::new(false);
+ let mut pcm=Vec::new();
+ runtime.synthesize_clone_audio_stream("Ciao, Soulbot!",Some("it"),&wav,Some("Synthetic reference."),&cancel,&mut |part|{
+  let fmt=soulbot_core::validate_wave(part).unwrap();assert_eq!(fmt.sample_rate,24000);assert_eq!(fmt.channels,1);
+  pcm.extend_from_slice(&part[44..]);Ok(())
+ }).unwrap();
+ assert_eq!(pcm,vec![0x11;9600]);
+ assert!(!runtime.is_accelerated());
+}
