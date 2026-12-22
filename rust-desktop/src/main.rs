@@ -79,6 +79,7 @@ struct ActiveRuntime {
     memory_recall: Option<Arc<DesktopRecall>>,
     person_identity: Option<DesktopMemoryIdentity>,
     speech_model_label:String,
+    opening_language:&'static str,
 }
 struct PendingCapture {id:u64, nonce:String, cancel:Arc<AtomicBool>}
 struct CaptionJob {capture_id:u64,request_id:String,cancel:Arc<AtomicBool>}
@@ -225,6 +226,8 @@ struct Reply {
     reply: String,
     wav: Vec<u8>,
     chunks: u32,
+    #[serde(rename="endCall")]
+    end_call: bool,
 }
 
 #[cfg(debug_assertions)]
@@ -850,6 +853,11 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         (None,Some((model,config)))=>VoiceSynthesis::Piper(PiperConfig{executable:piper_executable,model,config}),
         _=>return Err("Voice configuration is unavailable.".into()),
     }};
+    let opening_language=preferred_language.map(|l|l.native).unwrap_or_else(||match &voice{
+        VoiceSynthesis::Pocket(_)=>"it",VoiceSynthesis::Linnet{..}=>"en",
+        VoiceSynthesis::Piper(config)=>opening_piper_language(&config.model),
+        _=>"en",
+    });
     let engine = DesktopVoiceRuntime {
         _activity: activity,
         transcriber, prepared_asr:PreparedSpeech::default(), caption_transcriber, voice,tts_language,
@@ -864,7 +872,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
     };
-    Ok(ActiveRuntime { coordinator:Arc::new(TalkCoordinator::new()),conversation_ticket:None,engine: Arc::new(engine), warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None, person_identity: None,speech_model_label })
+    Ok(ActiveRuntime { coordinator:Arc::new(TalkCoordinator::new()),conversation_ticket:None,engine: Arc::new(engine), warm_cancel:Arc::new(AtomicBool::new(false)), soul: Arc::from(soul.chars().take(8_000).collect::<String>()), archive_ticket: None, memory_recall: None, person_identity: None,speech_model_label,opening_language })
 }
 
 struct CaptureRuntime<'a> {
@@ -874,6 +882,7 @@ struct CaptureRuntime<'a> {
     memory: Option<(&'a DesktopMemory, &'a DesktopRecall)>,
     conversation:Option<(&'a DesktopMemory,&'a ConversationTicket)>,
     person: Option<(&'a DesktopMemory, &'a DesktopPersonRecall)>,
+    call_end: &'a AtomicBool,
 }
 
 impl CaptureRuntime<'_> {
@@ -896,6 +905,14 @@ impl CaptureRuntime<'_> {
     }
 }
 
+fn with_call_intent(mut messages:Vec<ChatMessage>)->Vec<ChatMessage>{
+    let instruction=soulbot_core::call_intent::DESKTOP_TALK_INTENT_PROMPT;
+    if let Some(first)=messages.first_mut().filter(|m|m.role=="system"){
+        first.content.push_str("\n\n");first.content.push_str(instruction);
+    }else{messages.insert(0,ChatMessage{role:"system",content:instruction.into()});}
+    messages
+}
+
 impl TalkRuntime for CaptureRuntime<'_> {
     fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, String> {
         self.check()?;
@@ -905,15 +922,33 @@ impl TalkRuntime for CaptureRuntime<'_> {
     fn reply(&self, messages: &[ChatMessage], cancel: &AtomicBool) -> Result<String, String> {
         self.check()?;
         let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Talk could not find the current user turn.")?;
-        let scoped=self.prompt(messages)?;
-        self.runtime.reply_for_request(&scoped,&request.content,cancel)
+        let scoped=with_call_intent(self.prompt(messages)?);
+        let raw=self.runtime.reply_for_request(&scoped,&request.content,cancel)?;
+        let mut parser=soulbot_core::call_intent::CallIntentStream::new(&request.content);
+        let mut response=parser.push(&raw);
+        let (tail,intent)=parser.finish();response.push_str(&tail);
+        self.check()?;
+        self.call_end.store(intent==soulbot_core::call_intent::CallIntent::EndCall,Ordering::Release);
+        Ok(response)
     }
 
     fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
         self.check()?;
         let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Talk could not find the current user turn.")?;
-        let scoped=self.prompt(messages)?;
-        self.runtime.stream_for_request(&scoped,&request.content,cancel,emit)
+        let scoped=with_call_intent(self.prompt(messages)?);
+        let mut parser=soulbot_core::call_intent::CallIntentStream::new(&request.content);
+        let mut response=String::new();
+        self.runtime.stream_for_request(&scoped,&request.content,cancel,&mut|delta|{
+            self.check()?;
+            let spoken=parser.push(delta);
+            if !spoken.is_empty(){emit(&spoken)?;response.push_str(&spoken);}
+            Ok(())
+        })?;
+        let (tail,intent)=parser.finish();
+        if !tail.is_empty(){emit(&tail)?;response.push_str(&tail);}
+        self.check()?;
+        self.call_end.store(intent==soulbot_core::call_intent::CallIntent::EndCall,Ordering::Release);
+        Ok(response)
     }
     fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         self.check()?;
@@ -1216,6 +1251,80 @@ async fn caption_preview(window:WebviewWindow,desktop:State<'_,Desktop>,capture_
     }).await.map_err(|_|"Interim caption worker stopped.".to_owned())?
 }
 
+fn opening_piper_language(path:&Path)->&'static str{
+    let code=path.file_name().and_then(|x|x.to_str()).and_then(|x|x.split('_').next()).unwrap_or("en");
+    local_speech_language(Some(code)).ok().flatten().map(|l|l.native).unwrap_or("en")
+}
+/// Brief varied opening in the configured language, deliberately without a name
+/// or repeated capabilities introduction. No LLM round trip is needed.
+fn opening_phrase(language:&str,capture_id:u64)->&'static str{
+    let variants:[&str;2]=match language{
+        "it"=>["Ehi, ciao! Come va?","Ciao! Tutto bene?"],
+        "en"=>["Hey, hello! How's it going?","Hi there! How are you?"],
+        "de"=>["Hey, hallo! Wie geht's?","Hallo! Alles gut?"],
+        "fr"=>["Salut ! Comment ça va ?","Coucou ! Ça va bien ?"],
+        "es"=>["¡Hola! ¿Cómo estás?","¡Buenas! ¿Qué tal?"],
+        "pt"=>["Olá! Como vai?","Oi! Tudo bem?"],
+        "nl"=>["Hé, hallo! Hoe gaat het?","Hoi! Alles goed?"],
+        "ru"=>["Привет! Как дела?","Привет! Всё хорошо?"],
+        "ja"=>["こんにちは！元気？","やあ！調子はどう？"],
+        "zh"=>["你好！最近怎么样？","嗨！你好吗？"],
+        "ko"=>["안녕! 잘 지냈어?","안녕하세요! 잘 지내요?"],
+        "ar"=>["مرحباً! كيف حالك؟","أهلاً! كيف الأمور؟"],
+        "hi"=>["नमस्ते! कैसे हो?","हैलो! सब ठीक है?"],
+        "pl"=>["Cześć! Jak się masz?","Hej! Co słychać?"],
+        "tr"=>["Merhaba! Nasılsın?","Selam! Nasıl gidiyor?"],
+        "sv"=>["Hej! Hur mår du?","Hallå! Hur går det?"],
+        "ro"=>["Salut! Ce mai faci?","Bună! Cum merge?"],
+        "cs"=>["Ahoj! Jak se máš?","Čau! Jak to jde?"],
+        "el"=>["Γεια! Τι κάνεις;","Γεια σου! Πώς είσαι;"],
+        "uk"=>["Привіт! Як справи?","Вітаю! Як ти?"],
+        "yue"=>["你好！最近點呀？","嗨！你好嗎？"],
+        "id"=>["Hai! Apa kabar?","Halo! Bagaimana kabarmu?"],
+        "th"=>["สวัสดี! สบายดีไหม?","หวัดดี! เป็นอย่างไรบ้าง?"],
+        "vi"=>["Chào bạn! Bạn khỏe không?","Xin chào! Dạo này thế nào?"],
+        "ms"=>["Hai! Apa khabar?","Helo! Semuanya baik?"],
+        "da"=>["Hej! Hvordan går det?","Hallo! Alt godt?"],
+        "fi"=>["Hei! Mitä kuuluu?","Moi! Miten menee?"],
+        "fil"=>["Kumusta! Ayos ka lang?","Hello! Kumusta ka?"],
+        "fa"=>["سلام! حالت چطوره؟","سلام! خوبی؟"],
+        "hu"=>["Szia! Hogy vagy?","Helló! Hogy megy?"],
+        "mk"=>["Здраво! Како си?","Еј! Како оди?"],
+        _=>["Hey, hello! How's it going?","Hi there! How are you?"],
+    };
+    variants[(capture_id as usize)%variants.len()]
+}
+
+#[tauri::command]
+async fn companion_greet(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u64,request_id:String)->Result<Reply,String>{
+    validate_talk_callback(&window,&request_id)?;
+    if capture_id==0||!request_id.starts_with("greet-"){return Err("Invalid opening greeting request.".into());}
+    let (runtime,coordinator,language)={
+        let slot=desktop.runtime_slot();
+        if desktop.active_capture.load(Ordering::SeqCst)!=capture_id{return Err("Talk was stopped.".into());}
+        let live=slot.as_ref().ok_or("No local Talk runtime is active.")?;
+        (Arc::clone(&live.engine),Arc::clone(&live.coordinator),live.opening_language)
+    };
+    let active=Arc::clone(&desktop.active_capture);
+    tauri::async_runtime::spawn_blocking(move||{
+        let no_end=AtomicBool::new(false);
+        let scoped=CaptureRuntime{runtime:&runtime,capture:&active,id:capture_id,memory:None,conversation:None,person:None,call_end:&no_end};
+        scoped.check()?;
+        let greeting=opening_phrase(language,capture_id);
+        let mut chunks=0;let mut last_voice_label=None;
+        let reply=coordinator.opening_greeting_streaming(&scoped,&request_id,greeting,&mut |sequence,wav|{
+            scoped.check()?;
+            let label=runtime.spoken_engine_label();
+            if last_voice_label!=Some(label){last_voice_label=Some(label);let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:voice-engine",label);}
+            window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:audio-chunk",
+                AudioChunk{request_id:&request_id,sequence,wav,streaming:matches!(&runtime.voice,VoiceSynthesis::Native(_)|VoiceSynthesis::Linnet{..}|VoiceSynthesis::Pocket(_))}).map_err(|e|e.to_string())?;
+            chunks=sequence+1;Ok(())
+        }).map_err(|e|e.to_string())?;
+        scoped.check()?;
+        Ok(Reply{transcript:String::new(),reply:reply.reply,wav:reply.wav,chunks,end_call:false})
+    }).await.map_err(|_|"Opening speech was unavailable.".to_owned())?
+}
+
 #[tauri::command]
 async fn talk(
     window: WebviewWindow,
@@ -1253,8 +1362,9 @@ async fn talk(
             Some(identity)=>memory.person_recall(identity)?,
             None=>None,
         };
+        let call_end=AtomicBool::new(false);
         let scoped_runtime=CaptureRuntime {
-            runtime:&runtime,capture:&active,id:capture_id,
+            runtime:&runtime,capture:&active,id:capture_id,call_end:&call_end,
             memory:memory_recall.as_deref().map(|recall|(memory.as_ref(),recall)),
             conversation:conversation_ticket.as_deref().map(|ticket|(memory.as_ref(),ticket)),
             person:person_recall.as_ref().map(|recall|(memory.as_ref(),recall)),
@@ -1323,6 +1433,7 @@ async fn talk(
             reply: reply.reply,
             wav: reply.wav,
             chunks,
+            end_call:call_end.load(Ordering::Acquire),
         })
     })
     .await
@@ -2015,7 +2126,7 @@ fn main() {
     let app = builder.invoke_handler(tauri::generate_handler![
             local_identity, capture_begin,
             capture_cancel_pending,
-            companion_prepare, companion_cancel,
+            companion_prepare, companion_cancel, companion_greet,
             capture_end,
             talk_interrupt, talk_output_finished,
             talk, asr_prepare, caption_preview, caption_cancel_preview,

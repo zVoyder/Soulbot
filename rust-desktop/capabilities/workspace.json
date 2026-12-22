@@ -13,6 +13,7 @@
     "allow-capture-cancel-pending",
     "allow-companion-prepare",
     "allow-companion-cancel",
+    "allow-companion-greet",
     "allow-capture-end",
     "allow-talk-interrupt",
     "allow-talk-output-finished",

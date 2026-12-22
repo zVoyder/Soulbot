@@ -15,7 +15,7 @@ class Element extends EventTarget {
   append(...n){this.children.push(...n)}
 }
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
-function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null, identity=null, pcmSupport=false, companionSupport=false) {
+function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null, identity=null, pcmSupport=false, companionSupport=false,greetingSupport=false) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
   let processor, elapsed=0, animationFrame=0, width=1000, timerSeq=0;
   const timers=new Map();
@@ -91,6 +91,7 @@ function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLangu
   vm.runInContext(sources[0],sandbox);
   // Existing capture tests also cover the previous native API (no prewarm).
   if(!companionSupport)window.soulbot={...window.soulbot,companionPrepare:undefined,companionCancel:undefined};
+  if(!greetingSupport)window.soulbot={...window.soulbot,companionGreet:undefined};
   vm.runInContext(sources[1],sandbox);
   return {commands,elements,events,window,sandbox,calls,stored,advance,resize(next){width=next;window.dispatchEvent(new Event('resize'));},animate(){const pending=[...animationCallbacks.values()];animationCallbacks.clear();pending.forEach(cb=>cb());},frames(arr,count){
     for(let n=0;n<count;n++) { elapsed += arr.length / 48; processor.onaudioprocess({inputBuffer:{getChannelData:()=>arr}}); }
@@ -718,4 +719,89 @@ test('prewarm failure exposes retry without opening the microphone',async()=>{
   assert.equal(shell.calls.mic,0);
   await shell.start();await ticks();assert.equal(shell.elements.get('status-label').textContent,'Companion ready');
   assert.equal(shell.calls.mic,0);
+});
+
+test('opening greeting only follows explicit call, uses normal playout, no fake user turn',async()=>{
+  let finish;
+  const shell=preview(async(name)=>{
+    if(name==='companion_prepare')return 'Companion ready.';
+    if(name==='capture_begin')return 17;
+    if(name==='companion_greet')return new Promise(resolve=>{finish=resolve;});
+  },null,false,null,null,false,true,true);
+  await ticks();
+  assert.equal(shell.calls.mic,0);
+  assert.equal(shell.commands.filter(c=>c[0]==='companion_greet').length,0);
+  await shell.start();await ticks();assert.equal(shell.calls.mic,1);
+  const greet=shell.commands.find(c=>c[0]==='companion_greet');
+  assert.equal(greet[1].captureId,17);assert.match(greet[1].requestId,/^greet-/);
+  assert.equal(shell.commands.filter(c=>c[0]==='talk').length,0);
+  shell.events.get('soulbot:audio-chunk')({payload:{requestId:greet[1].requestId,sequence:0,streaming:false,wav:pcmPacket(.12)}});
+  finish({transcript:'',reply:'Ehi, ciao! Come va?',chunks:1,wav:[]});await ticks();
+  assert.equal(shell.elements.get('transcript-list').children.length,0);
+  assert.ok(shell.calls.playing);
+  shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
+  assert.equal(shell.elements.get('transcript-list').children.length,1);
+  assert.ok(shell.commands.some(c=>c[0]==='talk_output_finished'&&c[1].requestId===greet[1].requestId));
+  assert.equal(shell.commands.filter(c=>c[0]==='companion_greet').length,1);
+});
+test('speaking over the opening cancels it and a late greeting does not appear',async()=>{
+  let finish;
+  const shell=preview(async(name)=>{
+    if(name==='companion_prepare')return 'Companion ready.';
+    if(name==='capture_begin')return 17;
+    if(name==='companion_greet')return new Promise(resolve=>{finish=resolve;});
+  },null,false,null,null,false,true,true);
+  await ticks();await shell.start();await ticks();
+  const greet=shell.commands.find(c=>c[0]==='companion_greet')[1].requestId;
+  shell.frames(new Float32Array(2048).fill(.08),9);await ticks();
+  assert.ok(shell.commands.some(c=>c[0]==='talk_interrupt'&&c[1].requestId===greet));
+  finish({reply:'Late hello',chunks:1,wav:[]});await ticks();
+  assert.equal(shell.elements.get('transcript-list').children.length,0);
+  assert.equal(shell.commands.filter(c=>c[0]==='companion_greet').length,1);
+});
+test('opening voice failure leaves the microphone usable without another greeting',async()=>{
+  const shell=preview(async(name)=>{
+    if(name==='companion_prepare')return 'Companion ready.';
+    if(name==='capture_begin')return 17;
+    if(name==='companion_greet')throw Error('Voice unavailable.');
+  },null,false,null,null,false,true,true);
+  await ticks();await shell.start();await ticks();
+  assert.equal(shell.calls.mic,1);assert.equal(shell.elements.get('status-label').textContent,'Listening');
+  assert.equal(shell.commands.filter(c=>c[0]==='companion_greet').length,1);
+});
+
+test('semantic farewell closes the same desktop call only after the goodbye has played',async()=>{
+  const shell=preview(async(name)=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return {transcript:'Ok, ci sentiamo domani.',reply:'A domani!',wav:[82,73,70,70],endCall:true};
+    return undefined;
+  });
+  await shell.start();await ticks();
+  shell.frames(new Float32Array(2048).fill(.08),9);shell.frames(new Float32Array(2048),18);await ticks();
+  assert.ok(shell.calls.playing);assert.equal(shell.calls.tracksStopped,false);
+  assert.ok(!shell.commands.some(([name])=>name==='capture_end'));
+  shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();await ticks();
+  assert.equal(shell.calls.tracksStopped,true);
+  const completed=shell.commands.findIndex(([name])=>name==='talk_output_finished');
+  const ended=shell.commands.findIndex(([name])=>name==='capture_end');
+  assert.ok(completed>=0&&ended>completed);
+  assert.equal(shell.elements.get('status-label').textContent,'Idle');
+});
+
+test('interrupting a proposed farewell cannot close a newer turn',async()=>{
+  let turn=0;
+  const shell=preview(async(name)=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk'&&turn++===0)return {transcript:'A dopo.',reply:'A presto!',wav:[82,73,70,70],endCall:true};
+    if(name==='talk')return new Promise(()=>{});
+    return undefined;
+  });
+  await shell.start();await ticks();
+  const speech=new Float32Array(2048).fill(.08),silence=new Float32Array(2048);
+  shell.frames(speech,9);shell.frames(silence,18);await ticks();
+  const goodbye=shell.calls.playing;assert.ok(goodbye);
+  shell.frames(speech,9);shell.frames(silence,18);await ticks();
+  goodbye.dispatchEvent(new Event('ended'));await ticks();
+  assert.ok(!shell.commands.some(([name])=>name==='capture_end'));
+  assert.equal(shell.calls.tracksStopped,false);
 });

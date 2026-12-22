@@ -3,7 +3,7 @@ fn main() {
         tauri_build::AppManifest::new().commands(&[
             "local_identity",
             "capture_begin",
-            "capture_cancel_pending", "companion_prepare", "companion_cancel",
+            "capture_cancel_pending", "companion_prepare", "companion_cancel", "companion_greet",
             "capture_end",
             "talk_interrupt", "talk_output_finished",
             "talk", "asr_prepare", "caption_preview", "caption_cancel_preview",

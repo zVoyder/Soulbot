@@ -39,6 +39,11 @@
       if (nonce) await app.core.invoke('capture_cancel_pending',{nonce});
       if (id) await app.core.invoke('capture_end',{captureId:id});
     },
+    async companionGreet({requestId}) {
+      if(!captureId)throw new Error('Start Talk in the workspace first.');
+      const result=await app.core.invoke('companion_greet',{captureId,requestId});
+      return {...result,wav:Array.isArray(result.wav)?Uint8Array.from(result.wav):undefined};
+    },
     async talk({wav,requestId}) {
       if (!captureId) throw new Error('Start Talk in the workspace first.');
       if (!(wav instanceof ArrayBuffer) || wav.byteLength > 44 + 30 * 16000 * 2) throw new Error('Invalid Talk audio.');

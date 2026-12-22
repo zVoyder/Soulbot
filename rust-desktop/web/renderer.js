@@ -188,6 +188,7 @@ function endSilenceSeconds(segment) {
 }
 function monotonicNow() { return performance.now(); }
 function feedbackLatency(turn, session) {
+  if(turn.opening){ui['status-message'].textContent='Speaking the opening greeting.';return;}
   const elapsed = Math.max(0, monotonicNow() - turn.speechEndedAt);
   session.lastLatencyMs = Math.round(elapsed);
   const parts=[];
@@ -628,6 +629,20 @@ function meterPlayback(audio,wav,session,version) {
   };
 }
 
+function finishPlayedTurn(turn,stage='listening',message='Listening for your next turn.'){
+  const session=turn.session;
+  if(stage==='listening')acknowledgeOpening(turn);
+  settleNativeTurn(session,stage==='listening'?'outputFinished':'stop',turn.id);
+  if(stage==='listening'&&turn.endRequested===true){
+    // Commit the spoken farewell before ending and saving the conversation.
+    // If a fresh utterance interrupts the goodbye, its request supersedes it.
+    void Promise.resolve(session.turnSettlement).then(()=>{
+      if(capture===session&&session.lastRequestId===turn.id&&!session.segment&&!active&&!playback)stopAll();
+    }).catch(()=>{if(capture===session)show('error','Could not close the call safely. Use End call.');});
+    return;
+  }
+  if(session===capture&&!session.segment&&!active)show(stage,message);
+}
 async function playWave(wav, session, requestId, turn, onComplete) {
   if (session !== capture || (!ArrayBuffer.isView(wav) && !(wav instanceof ArrayBuffer)) || !wav.byteLength) return false;
   const uri = URL.createObjectURL(new Blob([wav], {type:'audio/wav'}));
@@ -638,8 +653,7 @@ async function playWave(wav, session, requestId, turn, onComplete) {
     if (playback?.version !== version || session !== capture) return;
     stopAudio();
     if(onComplete){onComplete(stage,message);return;}
-    settleNativeTurn(session,stage==='listening'?'outputFinished':'stop',requestId);
-    if (session === capture && !session.segment && !active) show(stage, message);
+    finishPlayedTurn(turn,stage,message);
   }
   // 'playing' is emitted only when the media actually starts, unlike the
   // returned play() promise or the completion of synthesis.
@@ -669,10 +683,18 @@ function clearPlayoutTimer(turn){
     turn.bufferTimer=null;
   }
 }
+function acknowledgeOpening(turn){
+  if(turn.opening&&turn.openingText&&!turn.openingCaptionShown){
+    turn.openingCaptionShown=true;
+    append('soulbot',turn.openingText);
+  }
+}
 function failPlayout(turn,message){
   if(active!==turn)return;
   clearPlayoutTimer(turn);active=undefined;stopAudio();
-  settleNativeTurn(turn.session,'stop',turn.id);show('error',message);
+  settleNativeTurn(turn.session,'stop',turn.id);
+  if(turn.opening){show('listening','Opening greeting unavailable. Microphone active.');return;}
+  show('error',message);
 }
 function streamingBlock(turn){
   const first=turn.chunks.get(turn.nextSequence);
@@ -739,8 +761,7 @@ function pumpPcm(turn,lane){
   // After genuine starvation, accumulate the same bounded adaptive buffer
   // used for startup before resuming; never launch a separate media player.
   if(!lane.sources.size&&turn.expectedChunks!==null&&turn.nextSequence===turn.expectedChunks){
-    stopAudio();active=undefined;settleNativeTurn(turn.session,'outputFinished',turn.id);
-    show('listening','Listening for your next turn.');return;
+    stopAudio();active=undefined;finishPlayedTurn(turn);return;
   }
   if(lane.waiting){
     if(!streamingBlock(turn))return;
@@ -769,8 +790,7 @@ function pumpPcm(turn,lane){
         if(playback!==lane||active!==turn||capture!==turn.session)return;
         if(!lane.sources.size){
           if(turn.expectedChunks!==null&&turn.nextSequence===turn.expectedChunks){
-            stopAudio();active=undefined;settleNativeTurn(turn.session,'outputFinished',turn.id);
-            show('listening','Listening for your next turn.');return;
+            stopAudio();active=undefined;finishPlayedTurn(turn);return;
           }
           if(!turn.starved){turn.underruns++;turn.starved=true;}
           lane.waiting=true;setVoiceLevel(0);show('thinking','Buffering the next part of the reply.');
@@ -792,8 +812,7 @@ function pumpPcm(turn,lane){
       turn.nextSequence++;turn.playingThrough=turn.nextSequence;turn.completedBlocks++;
     }
     if(!lane.sources.size&&turn.expectedChunks!==null&&turn.nextSequence===turn.expectedChunks){
-      stopAudio();active=undefined;settleNativeTurn(turn.session,'outputFinished',turn.id);
-      show('listening','Listening for your next turn.');
+      stopAudio();active=undefined;finishPlayedTurn(turn);
     }
   }catch(error){failPlayout(turn,errorMessage(error));}
 }
@@ -833,8 +852,7 @@ function pumpStream(turn) {
   }
   if(turn.expectedChunks!==null && turn.nextSequence===turn.expectedChunks){
     clearPlayoutTimer(turn);active=undefined;
-    settleNativeTurn(session,'outputFinished',id);
-    show('listening','Listening for your next turn.');
+    finishPlayedTurn(turn);
   }
 }
 
@@ -853,6 +871,37 @@ function prepareDuringPause(session,segment){
   segment.prefetchStarted=true;session.prefetchPending=true;
   const requestId=crypto.randomUUID();
   void api.prepareAsr({requestId,wav}).catch(()=>undefined).finally(()=>{session.prefetchPending=false;});
+}
+
+async function openingGreeting(session){
+  if(session!==capture||session.openingStarted||typeof api?.companionGreet!=='function')return;
+  session.openingStarted=true;
+  // Do not speak over someone who began talking during the start cue.
+  if(session.segment||active||playback||session.muted)return;
+  const id='greet-'+crypto.randomUUID(),now=monotonicNow();
+  const turn={id,session,opening:true,captionShown:true,speechEndedAt:now,chunks:new Map(),nextSequence:0,playingThrough:0,
+    expectedChunks:null,queuedBytes:0,completedBlocks:0,bufferSince:null,bufferTimer:null,underruns:0,starved:false,
+    packetRate:null,lastPacketAt:null,lastPacketSequence:-1,firstPlaying:false,phase:'synthesizing',submittedAt:now,requestAt:now};
+  session.lastRequestId=id;
+  active=turn;
+  show('synthesizing','Generating a short opening greeting.');
+  try{
+    if(session.turnSettlement)await session.turnSettlement;
+    if(active!==turn||session!==capture)return;
+    const reply=await api.companionGreet({requestId:id});
+    if(active!==turn||session!==capture)return;
+    if(!Number.isSafeInteger(reply?.chunks)||reply.chunks<=0||reply.chunks>4096){
+      active=undefined;settleNativeTurn(session,'stop',id);show('listening','Microphone active. Speak when ready.');return;
+    }
+    turn.openingText=typeof reply.reply==='string'?reply.reply.slice(0,200):'';
+    turn.expectedChunks=reply.chunks;
+    pumpStream(turn);
+  }catch{
+    if(active===turn&&session===capture){
+      clearPlayoutTimer(turn);active=undefined;stopAudio();settleNativeTurn(session,'stop',id);
+      show('listening','Opening greeting unavailable. Microphone active.');
+    }
+  }
 }
 
 async function submit(session, segment) {
@@ -881,6 +930,7 @@ async function submit(session, segment) {
     turn.requestAt=monotonicNow();
     const reply = await api.talk({ wav, requestId:id });
     if (active !== turn || session !== capture) return;
+    turn.endRequested=reply?.endCall===true;
     if(!turn.captionShown)append('user', reply?.transcript);
     append('soulbot', reply?.reply);
     if(Number.isSafeInteger(reply?.chunks) && reply.chunks>0) {
@@ -1075,6 +1125,12 @@ async function start() {
     starting = false;
     show('listening','Microphone active. Speak when ready.');
     playCallCue('start',context);
+    if(typeof api?.companionGreet==='function'){
+      // Keep the 150-ms start cue clear of fast local TTS and let the person
+      // interrupt immediately. Nothing happens if the call closes first.
+      if(callSoundsEnabled&&typeof context.createOscillator==='function')setTimeout(()=>{if(session===capture)void openingGreeting(session);},165);
+      else void openingGreeting(session);
+    }
     void refreshDevices().catch(() => undefined);
   } catch (error) {
     if (stream && context) dispose(session || {context,stream});

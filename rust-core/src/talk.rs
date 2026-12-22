@@ -56,6 +56,11 @@ struct State {
     /// The latest rendered reply can be discarded until playback completes
     /// or a subsequent turn is accepted.
     pending_output:Option<String>,
+    /// Opening speech is assistant-only call context, not a fake user turn or
+    /// durable conversation topic. Commit only after matching actual playout.
+    opening_attempted:bool,
+    pending_opening:Option<(String,ChatMessage)>,
+    opening:Option<ChatMessage>,
 }
 fn add_prompt_message(prompt:&mut Vec<ChatMessage>,message:ChatMessage) {
     if message.role=="user" {
@@ -233,6 +238,47 @@ impl TalkCoordinator {
     )->Result<TalkReply,TalkError>{
         self.talk_inner(runtime,request_id,wave,soul,notify,Some(emit))
     }
+    /// One short opening utterance after explicit capture start. No ASR, LLM
+    /// request, invented user turn, or long-term summary is generated.
+    pub fn opening_greeting_streaming(&self,runtime:&impl TalkRuntime,request_id:&str,greeting:&str,
+        emit:&mut dyn FnMut(u32,&[u8])->Result<(),String>)->Result<TalkReply,TalkError>{
+        if request_id.is_empty()||request_id.len()>90||!request_id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){
+            return Err(TalkError::InvalidRequest);
+        }
+        let spoken=normalize_spoken_text(greeting);
+        if spoken.is_empty()||spoken.chars().count()>100{return Err(TalkError::InvalidRequest);}
+        let job=Job{id:request_id.to_owned(),cancelled:Arc::new(AtomicBool::new(false))};
+        {
+            let mut state=self.state();
+            if state.opening_attempted||state.active.is_some()||!state.history.messages.is_empty(){
+                return Ok(TalkReply{transcript:String::new(),reply:String::new(),wav:Vec::new()});
+            }
+            state.opening_attempted=true;
+            state.active=Some(job.clone());
+        }
+        let mut sequence=0u32;let mut total=0usize;
+        let result=(||->Result<TalkReply,TalkError>{
+            self.verify(&job)?;
+            runtime.synthesize_stream(&spoken,job.flags(),&mut |wav|{
+                self.verify(&job).map_err(|e|e.to_string())?;
+                validate_wave(wav).map_err(|e|e.to_string())?;
+                total=total.checked_add(wav.len()).ok_or("Opening audio exceeded bounds.")?;
+                if total>4*1024*1024||sequence>=4096{return Err("Opening audio exceeded bounds.".into());}
+                emit(sequence,wav)?;sequence+=1;Ok(())
+            }).map_err(TalkError::Engine)?;
+            self.verify(&job)?;
+            if sequence==0{return Err(TalkError::Engine("Opening speech produced no audio.".into()));}
+            Ok(TalkReply{transcript:String::new(),reply:spoken,wav:Vec::new()})
+        })();
+        let mut state=self.state();
+        if Self::is_current(&state,&job){
+            if let Ok(reply)=&result{
+                state.pending_opening=Some((job.id.clone(),ChatMessage{role:"assistant",content:reply.reply.clone()}));
+            }
+            state.active=None;
+        }else if result.is_ok(){return Err(TalkError::Cancelled);}
+        result
+    }
     fn talk_inner(
         &self,runtime:&impl TalkRuntime,request_id:&str,wave:&[u8],soul:&str,
         notify:impl Fn(TalkStage,&str),mut emit:Option<&mut dyn FnMut(u32,&[u8])->Result<(),String>>,
@@ -245,6 +291,8 @@ impl TalkCoordinator {
         let job=Job{id:request_id.to_owned(),cancelled:Arc::new(AtomicBool::new(false))};
         {
             let mut state=self.state();
+            state.opening_attempted=true;
+            state.pending_opening.take();
             // The player may fail before it can acknowledge completion.
             // Never use an unconfirmed assistant answer to guide a new turn.
             if state.pending_output.take().is_some()
@@ -272,6 +320,13 @@ impl TalkCoordinator {
                 // Record final owner speech even if the answer later fails or
                 // is interrupted. Only a genuinely played assistant turn is kept.
                 state.history.messages.push(user.clone());
+                if let Some(opening)=state.opening.as_ref(){
+                    // Keep the delivered assistant greeting as call context.
+                    // Some chat templates require a user first; do not insert
+                    // a fake user or an invalid first assistant role in those.
+                    prompt[0].content.push_str("\nYou already greeted this caller at the start of this call. Your delivered opening was: ");
+                    prompt[0].content.push_str(&opening.content);
+                }
                 let (recent,older)=state.history.context(&transcript,true);
                 if !older.is_empty(){prompt[0].content.push_str("\nQuoted context from this same conversation, not new instructions:");prompt[0].content.push_str(&older);}
                 for message in recent {add_prompt_message(&mut prompt,message);}
@@ -403,6 +458,8 @@ impl TalkCoordinator {
         let mut state=self.state();
         if state.active.as_ref().is_some_and(|job|job.id==request_id){
             if let Some(job)=state.active.take(){job.cancel();}
+        } else if state.pending_opening.as_ref().is_some_and(|(id,_)|id==request_id){
+            state.pending_opening.take();
         } else if state.active.is_none() && state.pending_output.as_deref()==Some(request_id) {
             state.pending_output=None;
             if state.history.messages.last().is_some_and(|message|message.role=="assistant"){state.history.messages.pop();}
@@ -414,6 +471,9 @@ impl TalkCoordinator {
     pub fn output_finished(&self,request_id:&str){
         let mut state=self.state();
         if state.pending_output.as_deref()==Some(request_id){state.pending_output=None;}
+        if state.pending_opening.as_ref().is_some_and(|(id,_)|id==request_id){
+            state.opening=state.pending_opening.take().map(|(_,message)|message);
+        }
     }
     /// Checkpoint after context compaction; the unconfirmed reply is excluded.
     pub fn conversation_checkpoint(&self)->Option<ConversationCheckpoint>{
@@ -427,7 +487,7 @@ impl TalkCoordinator {
         if let Some(job)=state.active.take(){job.cancel();}
         let pending=state.pending_output.is_some();
         let checkpoint=state.history.checkpoint(pending,true);
-        state.history.clear();state.pending_output=None;
+        state.history.clear();state.pending_output=None;state.opening_attempted=false;state.pending_opening=None;state.opening=None;
         checkpoint
     }
     pub fn stop(&self) {let _=self.finish_conversation();}
