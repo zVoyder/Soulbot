@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import tempfile
 import unicodedata
 import wave
 from pathlib import Path
@@ -56,17 +57,20 @@ def main():
     ap.add_argument("--language", default="Italian")
     args = ap.parse_args()
     audio = base64.b64encode(pcm16k(args.synthetic_wav)).decode("ascii")
-    env = {k: os.environ[k] for k in ("SYSTEMROOT", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME") if k in os.environ}
-    env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", OMP_NUM_THREADS="4", MKL_NUM_THREADS="4")
-    proc = subprocess.Popen([str(args.python.absolute()), str(args.worker.resolve()), "--kind", "asr", "--profile", "0.6b", "--model-dir", str(args.model.resolve()), "--device", "cpu"],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+    scratch = tempfile.TemporaryDirectory(prefix="soulbot-qa-asr-")
+    env = {k: os.environ[k] for k in ("SYSTEMROOT", "SystemRoot", "WINDIR") if k in os.environ}
+    env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
+               HF_HOME=scratch.name, TORCH_HOME=scratch.name, TEMP=scratch.name, TMP=scratch.name, TMPDIR=scratch.name, HOME=scratch.name, USERPROFILE=scratch.name,
+               OMP_NUM_THREADS="4", MKL_NUM_THREADS="4")
+    proc = subprocess.Popen([str(args.python.absolute()), "-I", "-u", "-B", str(args.worker.resolve()), "--kind", "asr", "--profile", "0.6b", "--model-dir", str(args.model.resolve()), "--device", "cpu"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=scratch.name)
     results = queue.Queue(maxsize=1)
     def reader():
         try:
             while True:
                 h = proc.stdout.read(4)
                 if not h:
-                    results.put(RuntimeError("Worker closed its output.")); return
+                    results.put(RuntimeError(f"Worker closed its output (exit {proc.poll()}).")); return
                 if len(h) != 4: raise ValueError("Incomplete response header.")
                 n, = struct.unpack("<I", h)
                 if not 0 < n <= 7_000_000: raise ValueError("Response too large.")
@@ -97,6 +101,7 @@ def main():
         proc.stdin.close()
         try: proc.wait(timeout=10)
         except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+        scratch.cleanup()
 
 if __name__ == "__main__":
     main()

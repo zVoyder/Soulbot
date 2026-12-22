@@ -89,6 +89,8 @@ impl Pipes {
             .env("HF_HUB_OFFLINE","1").env("TRANSFORMERS_OFFLINE","1").env("HF_HUB_DISABLE_TELEMETRY","1")
             .env("HF_HUB_DISABLE_IMPLICIT_TOKEN","1").env("HF_HOME",&c.cache).env("TORCH_HOME",&c.cache)
             .env("TMP",&c.cache).env("TEMP",&c.cache).env("TMPDIR",&c.cache)
+            .env("HOME",&c.cache).env("USERPROFILE",&c.cache)
+            .env("OMP_NUM_THREADS","4").env("MKL_NUM_THREADS","4")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         {
