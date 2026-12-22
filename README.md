@@ -1,17 +1,45 @@
 # Soulbot
 
-Soulbot is a local voice companion for Windows. Press **Talk** to speak to a character on your PC without a Discord account. Discord is an optional additional place to use the same character. Speech recognition, language models, and voice synthesis run on your PC. Discord audio still travels through Discord when you use that integration.
+**A local-first AI voice companion for Windows.**
 
-## Development status
+Soulbot lets you create companions with distinct personalities, voices and memories, then talk to them on your PC. Desktop Talk does not require Discord. An optional Discord integration brings a companion into permitted voice channels.
 
-**Soulbot uses Rust + Tauri.** It is a local voice assistant, not a Discord-only bot. An owner-only Windows preview is available in this repository's Releases; the next complete preview is being qualified and is not published yet. The current source implements the redesigned Talk workspace, character library with separate Soul and Memory, portable profiles, local person/alias memory, transcript archive, model packages, optional Discord integration, and Voice Studio with consent-based local cloning.
+## What you can do
 
-The verified cloud tests include actual offline Qwen3-ASR recognition, streamed native Qwen CustomVoice synthesis, and native Base voice conditioning and cached synthesis using a synthetic reference. The Windows Rust shell and CPU C++ sidecar compile; further native Windows audio, GPU, Discord and installer acceptance tests remain necessary. The source does not mark unqualified model/runtime packages as available to users. No public installer or production auto-update channel is claimed until release acceptance passes.
+- Talk through your microphone, follow live captions and switch between companions.
+- Customize a companion's **Soul**, language, appearance and voice; keep its memory separate from other companions.
+- Download compatible local language models, speech recognition and voice packages on demand. Supported models can use compatible CPU or GPU acceleration.
+- Use memory documents and conversation summaries for continuity; review, clear or export supported companion data.
+- Choose preset voices or create a local reference-based voice in Voice Studio using a compatible cloning model and a recording you have permission to use.
+- Host an optional Discord bot in authorized channels with account-scoped consent, speech recognition, captions, and supported explicitly requested text actions.
+
+## Local and optional cloud intelligence
+
+**Local Only** is the default: downloaded AI, speech recognition and voice synthesis models run on compatible hardware. No cloud AI account or key is required. Internet access is needed to obtain installation and model packages.
+
+**Cloud Automatic** uses supported providers that you configure with your own API keys. Eligible text generation requests can send conversation text, relevant memories and companion context to enabled providers, with local fallback. Speech recognition and voice synthesis run locally. Discord group intelligence remains local; Discord audio travels through Discord, and transcription and storage depend on permissions and speaker consent.
+
+Provider terms, rate limits and possible charges depend on the provider and your account. The Free Models Only option does not establish a provider's billing status. Check provider terms and billing settings before enabling cloud intelligence.
+
+## Windows preview status
+
+**0.1.8** uses Rust and Tauri. The preview has undergone Windows and synthetic voice/Discord testing, but remains preview software: hardware, model quality, latency, microphone conditions and Discord group behavior can vary.
+
+Public distribution requires the exact verified installer, corresponding release metadata, integrity checks and appropriate notices. No public download is claimed here until those artifacts are verified and published. See [the release checklist](docs/release-checklist.md).
+
+## Getting started
+
+1. Install the verified Windows x64 package when available.
+2. Open Packages. Download one compatible language model, transcription pack and voice.
+3. Choose Souly or create a companion, wait until it is ready and start Talk.
+
+A microphone, speakers or headphones, and sufficient RAM and storage for the selected models are required. Compatible GPU acceleration is model-dependent; no single minimum configuration guarantees performance.
+
+## Development
+
 - Rust core, including local process fixtures: `cargo test --locked --manifest-path rust-core/Cargo.toml --all-features`.
 - Rust desktop: see the [Tauri development setup](rust-desktop/README.md). Run simulated bridge checks with `node --test rust-desktop/test/*.test.cjs`.
-- The TypeScript/Electron files in this repository are an earlier reference prototype, not the release target. Its earlier checks can be run with `npm ci` and `npm test`. They do not prove Rust feature parity.
-- Current gates: real Windows local engine and GPU tests, live consent-scoped Discord voice, redistribution notices, signed updates and public release packaging.
+- Use the [official Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows), including WebView2 and the Microsoft C++ Build Tools, for desktop development.
+- Engine tests need licensed local assets from the [pinned catalogue](models/catalog.json) and trusted upstream binaries. Keep API keys, Discord bot tokens, personal memories and recordings out of the repository.
 
-Use the [official Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows), including WebView2 and the Microsoft C++ Build Tools, for desktop development. Engine tests need licensed local assets from the [pinned catalogue](models/catalog.json) and trusted upstream binaries. No Discord credential is needed for desktop Talk, and credentials must never be committed.
-
-See the [architecture and acceptance checks](docs/architecture.md), the [English GitHub Pages portal draft](portal/index.html), the [Windows engine staging notes](tools/WINDOWS-CPU-ENGINES.md), and the [release checklist](docs/release-checklist.md).
+See [architecture and acceptance checks](docs/architecture.md), the [portal source](portal/index.html), the [Windows engine staging notes](tools/WINDOWS-CPU-ENGINES.md), and the [release checklist](docs/release-checklist.md).
