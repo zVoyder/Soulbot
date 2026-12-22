@@ -1,7 +1,7 @@
 //! Optional Qwen selection; staged assets must match a pin trusted by this build.
 //! Builds without lock digests do not offer or launch Qwen.
 use soulbot_core::{
-    qwen_install::{install_managed, verify_installed, PackageError, Selection},
+    qwen_install::{install_managed, installed_hint, verify_installed, PackageError, Selection},
     qwen_provider::{Device, Kind, Profile, QwenSpeechWorker, SPEAKERS},
 };
 use std::{collections::BTreeSet, path::PathBuf, sync::{Mutex, atomic::AtomicBool}};
@@ -136,7 +136,10 @@ impl ManagedSpeech {
         true
     }
     pub fn ready(&self,choice:Choice)->bool {
-        qualified(choice)&&self.verified.lock().map(|set|set.contains(&choice.id())).unwrap_or(false)
+        // Inventory/automatic selection may see a present managed package
+        // without expensive full hashing. Worker construction always performs
+        // verify_installed; a damaged package cannot execute.
+        qualified(choice)&&installed_hint(&self.root,choice.selection(),runtime_lock(choice.kind))
     }
     /// This is intentionally blocking and is only called on a background thread
     /// when the native Packages UI requests a fresh snapshot.

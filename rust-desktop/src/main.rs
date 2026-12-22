@@ -769,6 +769,13 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     else{speech_model_label.push_str(" · Automatic language");}
     let preferred = character.as_ref().and_then(|p| p.model_id.as_deref());
     let mut packs = library.installed_llms().collect::<Vec<_>>();
+    // An explicit character model is a choice, not a routing hint. Keep its
+    // single resident LLM for the call, including complex requests. Automatic
+    // profiles retain documented deliberate Fast/Deep routing.
+    if let Some(selected)=preferred{
+        packs.retain(|pack|pack.id==selected);
+        if packs.is_empty(){return Err("Install or repair the selected character language model in Packages.".into());}
+    }
     packs.sort_by_key(|pack| (
         preferred != Some(pack.id.as_str()),
         match pack.routing_preset.as_deref() { Some("fast") => 0, Some("light") => 2, _ => 1 },
@@ -777,7 +784,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         let bytes = pack.total_bytes();
         RoutingCandidate {
             id: pack.id.clone(),
-            tier: if pack.routing_preset.as_deref() == Some("deep") { Tier::Deep } else { Tier::Fast },
+            tier: if preferred.is_none()&&pack.routing_preset.as_deref()==Some("deep"){Tier::Deep}else{Tier::Fast},
             // Conservative CPU estimate for 4K context, temporary buffers and OS headroom.
             minimum_available_bytes: bytes.saturating_add(bytes / 2).saturating_add(GIB),
         }
@@ -1056,9 +1063,8 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     require_main(&window)?;
     if let Ok(mut slot)=desktop.summary_cancel.lock(){if let Some(cancel)=slot.take(){cancel.store(true,Ordering::Release);}}
     let fallback_language=local_speech_language(speech_language.as_deref())?;
-    let (companion_key,character,speech_language)=desktop.companion_plan(fallback_language)?;
+    let (companion_key,character,_speech_language)=desktop.companion_plan(fallback_language)?;
     if !valid_request_id(&nonce){return Err("Invalid Talk start request.".into());}
-    let activity = Arc::new(desktop.protect_activity()?);
     let id = desktop.next_capture.fetch_add(1, Ordering::SeqCst);
     let cancel=Arc::new(AtomicBool::new(false));
     {
@@ -1067,11 +1073,19 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
         if slot.is_some() || pending.is_some() || desktop.studio_capture.lock().unwrap_or_else(|e|e.into_inner()).is_some() {
             return Err("A desktop microphone session is already starting or active.".into());
         }
+        // A call must consume the exact ready runtime, never start another
+        // expensive warm-up or ask for microphone access after a stale cache.
+        if !desktop.companion.lock().map_err(|_|"Companion state is unavailable.")?.ready_for(&companion_key).is_some(){
+            return Err("Companion preparation expired. Prepare again before calling.".into());
+        }
         *pending=Some(PendingCapture{id,nonce,cancel:cancel.clone()});
     }
-    let library=Arc::clone(&desktop.library);
     let prepared=desktop.companion.lock().map_err(|_|"Companion state is unavailable.")?.take(&companion_key);
-    let serial=Arc::clone(&desktop.companion_serial);
+    let Some(prepared)=prepared else{
+        let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
+        if pending.as_ref().is_some_and(|p|p.id==id){pending.take();}
+        return Err("Companion preparation expired. Prepare again before calling.".into());
+    };
     let archive_ticket=match desktop.archive.ticket(&DesktopPersona::from_profile(character.as_ref())) {
         Ok(ticket)=>ticket,
         Err(_)=>{
@@ -1079,7 +1093,6 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
             None
         }
     };
-    let engine_resources = desktop.engine_resources.clone();
     let memory=Arc::clone(&desktop.memory);
     let memory_identity=DesktopMemoryIdentity::from_profile(character.as_ref());
     let result=tauri::async_runtime::spawn_blocking(move || {
@@ -1088,15 +1101,7 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
         let session=format!("call-{}-{stamp}-{id}",std::process::id());
         let conversation=memory.conversation_ticket(&memory_identity,&session)?;
         if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
-        let mut runtime=if let Some(ready)=prepared{ready}else{
-            // Compatibility fallback: still complete engine warm-up before the
-            // frontend obtains microphone permission. No background first-turn race.
-            let _serial=serial.lock().map_err(|_|"Companion preparation unavailable.")?;
-            if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
-            let runtime=configured_runtime(library,character,speech_language,&cancel,activity,engine_resources)?;
-            runtime.engine.warm(&cancel)?;
-            runtime
-        };
+        let mut runtime=prepared;
         if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
         runtime.warm_cancel=Arc::clone(&cancel);
         runtime.memory_recall=notes.map(Arc::new);
@@ -1675,15 +1680,22 @@ fn characters(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<ProfileSna
     require_main(&window)?;
     Ok(desktop.library.characters())
 }
+fn companion_profile_changed(before:Option<&Profile>,after:Option<&Profile>)->bool {
+    match (before,after){
+        (None,None)=>false,
+        (Some(a),Some(b))=>a.id!=b.id||a.name_for_talk()!=b.name_for_talk()||a.soul!=b.soul||a.model_id!=b.model_id||a.stt_id!=b.stt_id||a.voice_id!=b.voice_id||a.language!=b.language||a.prefer_reference_detail!=b.prefer_reference_detail,
+        _=>true,
+    }
+}
 #[tauri::command]
 fn save_character(window:WebviewWindow,desktop:State<'_,Desktop>,draft:ProfileDraft)->Result<ProfileSnapshot,String>{
     require_main(&window)?;
     let _activity = desktop.protect_activity()?;
     let mut character_epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-    let current=desktop.library.active().map(|p|p.id);
-    let editing_active=current.is_some()&&current==draft.id;
+    let before=desktop.library.active();
     let snapshot=desktop.library.save(draft)?;
-    if editing_active||current!=snapshot.active_id {
+    let after=desktop.library.active();
+    if companion_profile_changed(before.as_ref(),after.as_ref()) {
         stop_capture(window.app_handle());
         *character_epoch=character_epoch.wrapping_add(1);
         #[cfg(feature="discord")]

@@ -174,7 +174,6 @@ impl Library {
         if self.native_ready(){
             items.extend(SPEAKERS.iter().map(|&speaker|self.native_view(speaker)));
         }
-        self.speech.refresh(&AtomicBool::new(false));
         items.extend(self.speech.catalogue().into_iter().map(|choice|self.qwen_view(choice)));
         if self.llama_clone_ready()||self.native_base_ready()||self.speech.ready(Choice::clone_base()){
             if let Ok(voices)=locked(&self.voices).list(){
@@ -235,7 +234,7 @@ impl Library {
     }
     pub fn studio_snapshot(&self)->Result<VoiceStudioSnapshot,String>{
         let native=self.native_base_ready();
-        let available=self.llama_clone_ready()||native||self.speech.ready(Choice::clone_base())||self.speech.refresh_clone(&AtomicBool::new(false));
+        let available=self.llama_clone_ready()||native||self.speech.ready(Choice::clone_base());
         Ok(VoiceStudioSnapshot{available,voices:locked(&self.voices).list()?,
             message:if self.llama_clone_ready(){"Qualified llama.cpp Qwen Base engine ready. Voice cloning runs locally.".into()}else if native{"Native Qwen Base (Q4) engine ready; reference conditioning stays in memory during Talk.".into()}else if available{"Qwen Base quality engine ready. Voice cloning runs locally.".into()}else{"Install a verified Qwen3-TTS 1.7B Base package in Packages.".into()}})
     }
@@ -423,7 +422,16 @@ impl Library {
     }
     /// Only stable package IDs, never private content, identify the ready-engine set.
     pub(crate) fn companion_package_signature(&self)->Vec<String>{
-        let mut ids=self.models().into_iter().filter(|item|item.status=="installed").map(|item|item.id).collect::<Vec<_>>();
+        // A warm identity probe must never invoke models(), which refreshes and
+        // SHA-verifies the entire Python runtime and model inventory. Setup still
+        // resolves the chosen packages with pinned hashes on the blocking worker.
+        // In-app installations (including optional Qwen packages) explicitly
+        // invalidate the companion before download; ready Python choices are
+        // deliberately excluded here so a concurrent UI inventory refresh
+        // cannot change the key underneath a valid warm runtime.
+        let mut ids=self.catalogue.packages().iter()
+            .filter(|package|matches!(self.catalogue.status(&self.models_dir,&package.id),Ok(InstallStatus::Installed)))
+            .map(|package|package.id.clone()).collect::<Vec<_>>();
         ids.sort_unstable();ids.dedup();ids
     }
 

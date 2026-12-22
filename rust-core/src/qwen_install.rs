@@ -292,6 +292,35 @@ fn install_with_transport(root:&Path,bundled_runtime:&Path,s:Selection,pin:Optio
     verify_with_models(&root,s,Some(pin),models,c).map_err(map)
 }
 
+/// Cheap, non-authorizing inventory check. Like ModelCatalogue::status, it
+/// checks pinned model path/size metadata without scanning the entire runtime.
+/// A caller MUST still use verify_installed before executing any worker.
+pub fn installed_hint(root:&Path,selection:Selection,runtime_pin:Option<&str>)->bool {
+    installed_hint_with_models(root,selection,runtime_pin,MODELS)
+}
+fn installed_hint_with_models(root:&Path,selection:Selection,runtime_pin:Option<&str>,models:&str)->bool {
+    fn probe(root:&Path,s:Selection,pin:Option<&str>,models:&str)->Result<(),PackageError> {
+        let _pin=pin.filter(|v|hex(v,64)).ok_or(PackageError::NotProvisioned)?;
+        safe_dir(root)?;
+        let provider=root.join(s.provider());
+        let runtime=provider.join("runtime").join(s.device());
+        safe_dir(&runtime)?;
+        let manifest=safe_meta(&runtime.join("runtime-manifest.json"))?;
+        if !manifest.is_file()||manifest.len()==0{return Err(PackageError::Damaged)}
+        let model=model_pin(s,models)?;
+        let data=provider.join("models").join(s.model_dir()).join(&model.revision);
+        safe_dir(&data)?;
+        for file in &model.files {
+            let path=data.join(&file.path);
+            safe_dir(path.parent().ok_or(PackageError::Damaged)?)?;
+            let meta=safe_meta(&path)?;
+            if !meta.is_file()||meta.len()!=file.bytes{return Err(PackageError::Damaged)}
+        }
+        safe_dir(&provider.join("cache").join(s.model_dir()))?;
+        Ok(())
+    }
+    probe(root,selection,runtime_pin,models).is_ok()
+}
 /// Full re-verification to run off the UI thread. The runtime pin is supplied by
 /// the trusted app build, not from user settings, the runtime itself, or a URL.
 /// Missing approved runtime pins leave Qwen unavailable, while Piper/Whisper
@@ -395,6 +424,20 @@ mod tests {
         assert_eq!(fs::read_dir(folder).unwrap().count(),0);
     }
 
+    #[test]
+    fn inventory_hint_checks_metadata_but_does_not_authorize_execution(){
+        let (d,s,p,m)=fixture();
+        let c=AtomicBool::new(false);
+        assert!(installed_hint_with_models(d.path(),s,Some(&p),&m));
+        assert!(!installed_hint_with_models(d.path(),s,None,&m));
+        let installed=verify_with_models(d.path(),s,Some(&p),&m,&c).unwrap();
+        let file=installed.model.join("model.safetensors");
+        fs::write(&file,b"fixture-weighu").unwrap();
+        assert!(installed_hint_with_models(d.path(),s,Some(&p),&m)); // length only
+        assert!(matches!(verify_with_models(d.path(),s,Some(&p),&m,&c),Err(PackageError::Damaged)));
+        fs::write(&file,b"short").unwrap();
+        assert!(!installed_hint_with_models(d.path(),s,Some(&p),&m));
+    }
     #[test]
     fn accepts_exact_runtime_and_model_and_detects_damage_without_launching(){
         let (d,s,p,m)=fixture();

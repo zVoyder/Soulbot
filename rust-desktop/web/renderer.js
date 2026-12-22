@@ -301,11 +301,11 @@ async function prepareCompanion(){
   show('preparing','Loading companion… Microphone off.');
   try{
     const message=await api.companionPrepare({nonce,speechLanguage:speechLanguage==='auto'?null:speechLanguage});
-    if(companionNonce!==nonce||!workspaceTalk||starting||capture)return;
+    if(companionNonce!==nonce||starting||capture)return;
     companionPhase='ready';
     show('ready',typeof message==='string'?message:'Companion ready. Microphone off.');
   }catch(error){
-    if(companionNonce!==nonce||!workspaceTalk)return;
+    if(companionNonce!==nonce)return;
     companionPhase='error';show('prepare-error',errorMessage(error));
   }
 }
@@ -316,7 +316,7 @@ function refreshCompanion(){
 
 
 const stageSummary={
-  idle:'Microphone off.',preparing:'Loading companion...',ready:'Companion ready.',warming:'Getting ready…',listening:'Listening to you.',recording:'Go ahead, I’m listening.',
+  idle:'Microphone off.',preparing:'Loading companion...',ready:'Companion ready.',warming:'Starting call…',listening:'Listening to you.',recording:'Go ahead, I’m listening.',
   transcribing:'Understanding your words…',thinking:'Thinking about it…',synthesizing:'Generating speech...',
   speaking:'Speaking',muted:'Microphone muted.',
 };
@@ -438,9 +438,10 @@ window.addEventListener('soulbot:workspace-page',event=>{
   if(event.detail?.screen!=='settings')stopMicTest();
   workspaceTalk=event.detail?.screen==='talk';
   if(workspaceTalk){if(!capture&&!starting)void prepareCompanion();}
-  else cancelCompanion();
+  // Ordinary section browsing leaves the one bounded ready/pending runtime
+  // intact. A real character/model change and host/recording conflict invalidate.
 });
-window.addEventListener('soulbot:characters-updated',()=>{if(workspaceTalk&&!capture&&!starting)refreshCompanion();});
+window.addEventListener('soulbot:characters-updated',()=>{if(!capture&&!starting)refreshCompanion();});
 renderOwner(null);
 if(typeof api?.localIdentity==='function')void Promise.resolve(api.localIdentity()).then(renderOwner).catch(()=>undefined);
 
@@ -1147,7 +1148,7 @@ async function start() {
   if (!contextType) { show('error','Audio capture is not available in this browser.'); return; }
   const token = ++generation;
   starting = true;speechEngineNative=false;ui['voice-engine-label'].textContent='Voice synthesis: waiting for audio';
-  show('warming','Preparing companion for call. Microphone still off.');
+  show('warming','Starting call. Microphone still off.');
   let context, stream, session;
   try {
     context = new contextType();
@@ -1202,6 +1203,11 @@ async function start() {
     capture = undefined;
     starting = false;
     if(supportsCompanion){cancelCompanion();companionPhase='error';}
+    if(supportsCompanion&&errorMessage(error).includes('Companion preparation expired')){
+      // A stale native slot is explicitly re-prepared before any later call.
+      // Do not request microphone access or secretly warm as part of Call.
+      void prepareCompanion();return;
+    }
     if (error?.name === 'OverconstrainedError' || error?.name === 'NotFoundError') {
       ui.microphone.value = 'default';
       saveSelection('microphone','default');
@@ -1275,14 +1281,14 @@ const unsubChunks=api?.onAudioChunk?.(event=>{
 });
 const unsubSpeechEngine=api?.onSpeechEngine?.(label=>{if((starting||capture)&&typeof label==='string'){speechEngineNative=label.startsWith('Qwen3-ASR Native');ui['speech-engine-label'].textContent='Speech recognition: '+label.slice(0,160);}});
 const unsubVoiceEngine=api?.onVoiceEngine?.(label=>{if((starting||capture)&&typeof label==='string')ui['voice-engine-label'].textContent='Voice synthesis: '+label.slice(0,160);});
-const unsubTrayStop = api?.onStopListening?.(() => {stopMicTest();stopAll();});
+const unsubTrayStop = api?.onStopListening?.(() => {stopMicTest();if(capture||starting||active||playback)stopAll();else{cancelCompanion();show('idle','Microphone off.');}});
 window.addEventListener('soulbot:pause-talk', () => {
-  cancelCompanion();
+  // Leaving the Talk page stops an actual microphone session, not idle warmup.
   if (capture || starting || active || playback) stopAll();
 });
 const unsubModelWarm=api?.onModelUpdate?.(item=>{
-  if(!supportsCompanion||!workspaceTalk||capture||starting||active||playback)return;
-  if(item?.status==='installed'){cancelCompanion();prewarmTimer=setTimeout(()=>{prewarmTimer=null;void prepareCompanion();},150);}
+  if(!supportsCompanion||capture||starting||active||playback)return;
+  if(item?.status==='installed'){cancelCompanion();if(workspaceTalk)prewarmTimer=setTimeout(()=>{prewarmTimer=null;void prepareCompanion();},150);}
   else if(item?.status==='downloading'&&companionPhase!=='cold'){
     cancelCompanion();show('idle','Preparing is paused while Packages download.');
   }

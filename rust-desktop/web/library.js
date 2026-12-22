@@ -298,10 +298,14 @@
   function acceptSnapshot(next) {
     if(!next||!Array.isArray(next.items))throw new Error('The desktop host did not return a character library.');
     const prior=snapshot.activeId;
+    const priorProfile=snapshot.items.find(item=>item.id===prior);
+    const signature=p=>p?JSON.stringify([p.id,p.name,p.familyName,p.displayName,p.soul,p.modelId,p.sttId,p.voiceId,p.language,p.preferReferenceDetail]):null;
     snapshot={activeId:typeof next.activeId==='string'?next.activeId:null,
       items:next.items.filter(item=>item&&typeof item.id==='string'&&typeof item.name==='string')};
     if(prior&&prior!==snapshot.activeId)pauseTalk();
-    if(prior!==snapshot.activeId)window.dispatchEvent(new Event('soulbot:characters-updated'));
+    // Initial renderer hydration must not interrupt the already-running native
+    // warmup; later meaningful active profile edits explicitly invalidate it.
+    if(prior&&signature(priorProfile)!==signature(snapshot.items.find(item=>item.id===snapshot.activeId)))window.dispatchEvent(new Event('soulbot:characters-updated'));
   }
   async function loadCharacters() {
     if(loadingCharacters)return loadingCharacters;

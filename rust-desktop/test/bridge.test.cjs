@@ -692,17 +692,33 @@ test('companion loads before call, never asks mic until explicit Start after rea
   await shell.start();assert.equal(shell.calls.mic,1);
   assert.deepEqual(shell.commands.filter(c=>['companion_prepare','capture_begin'].includes(c[0])).map(c=>c[0]),['companion_prepare','capture_begin']);
 });
-test('leaving Talk cancels idle prewarm and stale result cannot enable the call',async()=>{
+test('ordinary Characters navigation keeps a pending and then ready companion, no second load on Call',async()=>{
   let finish;
-  const shell=preview(async(name)=>{if(name==='companion_prepare')return new Promise(resolve=>{finish=resolve;});},null,false,null,null,false,true);
+  const shell=preview(async(name)=>{if(name==='companion_prepare')return new Promise(resolve=>{finish=resolve;});if(name==='capture_begin')return 17;},null,false,null,null,false,true);
   await ticks();
-  const nonce=shell.commands.find(c=>c[0]==='companion_prepare')[1].nonce;
-  shell.window.dispatchEvent(Object.assign(new Event('soulbot:workspace-page'),{detail:{screen:'models'}}));
+  shell.window.dispatchEvent(new Event('soulbot:pause-talk'));
+  shell.window.dispatchEvent(Object.assign(new Event('soulbot:workspace-page'),{detail:{screen:'characters'}}));
   await ticks();
-  assert.ok(shell.commands.some(c=>c[0]==='companion_cancel'&&c[1].nonce===nonce));
+  assert.equal(shell.commands.filter(c=>c[0]==='companion_cancel').length,0);
   finish('Companion ready.');await ticks();
-  assert.notEqual(shell.elements.get('status-label').textContent,'Companion ready');
+  shell.window.dispatchEvent(Object.assign(new Event('soulbot:workspace-page'),{detail:{screen:'talk'}}));
+  await ticks();assert.equal(shell.elements.get('status-label').textContent,'Companion ready');
   assert.equal(shell.calls.mic,0);
+  assert.equal(shell.commands.filter(c=>c[0]==='companion_prepare').length,1);
+  await shell.start();assert.equal(shell.calls.mic,1);
+  assert.deepEqual(shell.commands.filter(c=>['companion_prepare','capture_begin'].includes(c[0])).map(c=>c[0]),['companion_prepare','capture_begin']);
+});
+test('meaningful active character change invalidates prior warmup even outside Talk',async()=>{
+  let finish;
+  let attempts=0;
+  const shell=preview(async(name)=>{if(name==='companion_prepare'){attempts++;if(attempts===1)return new Promise(resolve=>{finish=resolve;});return 'Companion ready.';}},null,false,null,null,false,true);
+  await ticks();const nonce=shell.commands.find(c=>c[0]==='companion_prepare')[1].nonce;
+  shell.window.dispatchEvent(Object.assign(new Event('soulbot:workspace-page'),{detail:{screen:'characters'}}));
+  shell.window.dispatchEvent(new Event('soulbot:characters-updated'));await ticks();
+  assert.ok(shell.commands.some(c=>c[0]==='companion_cancel'&&c[1].nonce===nonce));
+  finish('Stale companion ready.');await ticks();assert.notEqual(shell.elements.get('status-message').textContent,'Stale companion ready.');
+  shell.window.dispatchEvent(Object.assign(new Event('soulbot:workspace-page'),{detail:{screen:'talk'}}));await ticks();
+  assert.equal(attempts,2);assert.equal(shell.calls.mic,0);
 });
 test('prewarm failure exposes retry without opening the microphone',async()=>{
   let attempt=0;
