@@ -41,7 +41,8 @@
       if(transport)transport.hidden=phase!=='gatewayTaskRunning'||!current.diagnostics;
       if(counters&&current.diagnostics){
         const d=current.diagnostics,number=v=>Number.isSafeInteger(v)&&v>=0?v:'—';
-        counters.textContent=`${number(d.speakingPackets)} incoming · ${number(d.unknownSpeakers)} unidentified · ${number(d.eligiblePackets)} consented · ${number(d.decodedPackets)} decoded · ${number(d.queuedFrames)} queued · ${number(d.droppedFrames)} dropped`;
+        counters.textContent=d.routeActive===false?'No active voice channel. Use /join in Discord.':
+          `${number(d.speakingPackets)} incoming packets · ${number(d.unknownSpeakers)} unidentified packets · ${number(d.eligiblePackets)} consented packets · ${number(d.decodedPackets)} decoded packets · ${number(d.queuedFrames)} queued frames · ${number(d.droppedFrames)} dropped frames`;
       }
       if(phase!=='gatewayTaskRunning')captions?.replaceChildren();
       status.textContent=current.error||localMessage||phrases[phase]||phrases.error;

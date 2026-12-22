@@ -1,7 +1,7 @@
 //! Voice transport for a self-hosted application account. Songbird owns all
 //! Discord voice signaling, packet handling, codecs and encryption.
 
-use crate::social::{GreetingTicket,SocialState};
+use crate::social::{GreetingTicket,QuietGroup,SocialState};
 use crate::voice_consent::{self, Key as ConsentKey};
 use crate::memory::{ContactIdentity,ContactMarker,MemoryGateway};
 use serenity::all::{
@@ -24,13 +24,18 @@ const FRAME_QUEUE: usize = 100;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 
-/// Aggregate transport counters only. No account IDs, raw packets, or audio.
+/// Counters for the verified active voice route, not the text gateway.
+/// No channel/account IDs, raw packets, or audio.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VoiceDiagnostics {
+    pub route_active: bool,
     pub ticks: u64,
+    /// Real received speaking packets (not packet-loss concealment entries).
     pub speaking_packets: u64,
+    /// Received packets with no verified account mapping, not distinct users.
     pub unknown_speakers: u64,
     pub eligible_packets: u64,
+    /// Received eligible packets with decoded PCM, excluding concealment.
     pub decoded_packets: u64,
     pub queued_frames: u64,
     pub dropped_frames: u64,
@@ -41,9 +46,15 @@ struct VoiceCounters {
     eligible_packets: AtomicU64, decoded_packets: AtomicU64, queued_frames: AtomicU64, dropped_frames: AtomicU64,
 }
 impl VoiceCounters {
+    fn reset(&self) {
+        for counter in [&self.ticks,&self.speaking_packets,&self.unknown_speakers,
+            &self.eligible_packets,&self.decoded_packets,&self.queued_frames,&self.dropped_frames] {
+            counter.store(0,Ordering::Relaxed);
+        }
+    }
     fn snapshot(&self) -> VoiceDiagnostics {
         let get=|v:&AtomicU64|v.load(Ordering::Relaxed);
-        VoiceDiagnostics { ticks:get(&self.ticks), speaking_packets:get(&self.speaking_packets),
+        VoiceDiagnostics { route_active:true,ticks:get(&self.ticks), speaking_packets:get(&self.speaking_packets),
             unknown_speakers:get(&self.unknown_speakers), eligible_packets:get(&self.eligible_packets),
             decoded_packets:get(&self.decoded_packets), queued_frames:get(&self.queued_frames), dropped_frames:get(&self.dropped_frames) }
     }
@@ -64,6 +75,7 @@ pub struct VoiceFrame {
     sessions: Arc<Mutex<Session>>,
     stamp: u64,
     solo_epoch: Option<u64>,
+    pub(crate) group_epoch: Option<u64>,
 }
 
 impl VoiceFrame {
@@ -85,6 +97,10 @@ impl VoiceFrame {
     /// capture, inference and playback. Unknown rosters never qualify.
     pub(crate) fn solo_peer_now(&self) -> bool {
         self.sessions.lock().is_ok_and(|mut session| session.solo_valid(self))
+    }
+
+    pub(crate) fn quiet_group_now(&self) -> Option<QuietGroup> {
+        self.sessions.lock().ok()?.quiet_group(self)
     }
 
     /// The caller can detect whether adjacent frames belong to a replacement
@@ -113,7 +129,7 @@ struct Session {
     contact_epoch:u64,
     voice_consent_store: Option<PathBuf>,
     persistent_reads_disabled: bool,
-    active_reply: Option<(Snowflake, songbird::tracks::TrackHandle, bool)>,
+    active_reply: Option<(Snowflake, songbird::tracks::TrackHandle, bool, bool)>,
     active_greeting: Option<(BTreeSet<Snowflake>, songbird::tracks::TrackHandle)>,
     consent_revisions: BTreeMap<Snowflake,u64>,
 }
@@ -137,6 +153,10 @@ impl Session {
         self.stamp = stamp;
         self.consent_revisions.insert(user,stamp);
         self.stop_reply(user);
+        // Group authorization includes everyone, so a change by any member
+        // invalidates tickets and stops already-playing contextual replies.
+        self.social.invalidate_scope(route);
+        self.stop_contextual_reply();
         if self.active_greeting.as_ref().is_some_and(|(members,_)| members.contains(&user)) {
             if let Some((_,track)) = self.active_greeting.take() { let _ = track.stop(); }
         }
@@ -157,8 +177,8 @@ impl Session {
     }
 
     fn stop_reply(&mut self, account: Snowflake) {
-        if self.active_reply.as_ref().is_some_and(|(speaker, _, _)| *speaker == account) {
-            if let Some((_, track, _)) = self.active_reply.take() { let _ = track.stop(); }
+        if self.active_reply.as_ref().is_some_and(|(speaker, _, _, _)| *speaker == account) {
+            if let Some((_, track, _, _)) = self.active_reply.take() { let _ = track.stop(); }
         }
     }
 
@@ -177,9 +197,30 @@ impl Session {
 
     fn invalidate_room_scope(&mut self, route: VoiceRoute) {
         self.social.invalidate_scope(route);
-        if self.active_reply.as_ref().is_some_and(|(_,_,solo)| *solo) {
-            if let Some((_,track,_)) = self.active_reply.take() { let _ = track.stop(); }
+        if self.active_reply.as_ref().is_some_and(|(_,_,solo,group)| *solo || *group) {
+            if let Some((_,track,_,_)) = self.active_reply.take() { let _ = track.stop(); }
         }
+    }
+
+    fn stop_contextual_reply(&mut self) {
+        if self.active_reply.as_ref().is_some_and(|(_,_,_,group)| *group) {
+            if let Some((_,track,_,_)) = self.active_reply.take() { let _ = track.stop(); }
+        }
+    }
+
+    fn quiet_group(&mut self, frame: &VoiceFrame) -> Option<QuietGroup> {
+        let epoch = frame.group_epoch?;
+        if self.closing || self.route != Some(frame.route)
+            || self.consent(frame.route,frame.speaker) == VoiceConsent::None
+            || !self.entries.get(&frame.speaker).is_some_and(|entry| entry.stamp == frame.stamp)
+        { return None; }
+        let now = Instant::now();
+        #[cfg(not(test))]
+        self.refresh_social(now);
+        #[cfg(test)]
+        if self.room_cache.is_some() { self.refresh_social(now); }
+        let consented = self.current_consent(frame.route,now);
+        self.social.quiet_group(frame.route,frame.speaker,&consented,now).filter(|ticket| ticket.epoch == epoch)
     }
 
     fn disconnect(&mut self, route: VoiceRoute) {
@@ -187,7 +228,7 @@ impl Session {
             self.route = None;
             self.entries.clear();
             self.consent_revisions.clear();
-            if let Some((_, track, _)) = self.active_reply.take() { let _ = track.stop(); }
+            if let Some((_, track, _, _)) = self.active_reply.take() { let _ = track.stop(); }
             if let Some((_,track)) = self.active_greeting.take() { let _ = track.stop(); }
             self.contact_revisions.clear();
             self.contact_epoch=self.contact_epoch.saturating_add(1);
@@ -251,7 +292,11 @@ impl VoiceEndpoint {
             }
         }
     }
-    pub fn diagnostics(&self) -> VoiceDiagnostics { self.counters.snapshot() }
+    pub fn diagnostics(&self) -> VoiceDiagnostics {
+        let Ok(session) = self.sessions.lock() else { return VoiceDiagnostics::default(); };
+        if session.closing || session.route.is_none() { VoiceDiagnostics::default() }
+        else { self.counters.snapshot() }
+    }
     pub async fn wait_gateway_ready(&self) -> bool {
         let mut ready=self.ready.clone();
         let connected=ready.wait_for(|ready|*ready).await.is_ok(); connected
@@ -322,7 +367,7 @@ impl VoiceEndpoint {
     /// by revocation, after acquiring the call lock.
     pub(crate) async fn play_authorized(
         &self, frame:&VoiceFrame, cancelled:&std::sync::atomic::AtomicBool, uses_recent:bool,
-        solo_only:bool, track:songbird::tracks::Track,
+        solo_only:bool, contextual:Option<QuietGroup>, track:songbird::tracks::Track,
     )->Option<songbird::tracks::TrackHandle>{
         use std::sync::atomic::Ordering;
         if !Arc::ptr_eq(&frame.sessions,&self.sessions){return None;}
@@ -339,8 +384,9 @@ impl VoiceEndpoint {
             if !session.social.single_member(route,frame.speaker){return None;}
         }
         if solo_only && !session.solo_valid(frame) { return None; }
+        if contextual.is_some_and(|ticket| session.quiet_group(frame) != Some(ticket)) { return None; }
         let handle = call.play(track);
-        session.active_reply = Some((frame.speaker, handle.clone(), solo_only));
+        session.active_reply = Some((frame.speaker, handle.clone(), solo_only, contextual.is_some()));
         Some(handle)
     }
     pub(crate) async fn play_greeting(&self, auth: &GreetingAuthorization, input: songbird::input::Input)
@@ -481,9 +527,7 @@ impl EventHandler for FrameCapture {
                 }
             }
             EventContext::VoiceTick(tick) => {
-                self.counters.ticks.fetch_add(1,Ordering::Relaxed);
-                self.counters.speaking_packets.fetch_add(tick.speaking.len() as u64,Ordering::Relaxed);
-                if !account_in_channel(&self.cache, self.route.channel, self.bot)
+                if !self.driver_valid.load(Ordering::Acquire) || !account_in_channel(&self.cache, self.route.channel, self.bot)
                     || !can_participate(&self.cache, self.route.channel, self.bot)
                 {
                     return None;
@@ -494,18 +538,28 @@ impl EventHandler for FrameCapture {
                 let Ok(mut session) = self.sessions.lock() else {
                     return None;
                 };
+                if session.closing || session.route != Some(self.route)
+                    || !self.driver_valid.load(Ordering::Acquire) { return None; }
+                self.counters.ticks.fetch_add(1,Ordering::Relaxed);
+                self.counters.speaking_packets.fetch_add(
+                    tick.speaking.values().filter(|data|data.packet.is_some()).count() as u64,Ordering::Relaxed);
                 // Quiet-room gating needs only the speaking packet metadata.
                 // Unknown speakers also count as activity; never examine
                 // their unconsented PCM.
                 if tick.speaking.keys().any(|ssrc|speakers.get(ssrc).is_none_or(|id|*id!=self.bot)){
-                    session.social.activity(self.route,Instant::now());
+                    if session.route == Some(self.route) {
+                        session.social.activity(self.route,Instant::now());
+                        session.stop_contextual_reply();
+                    }
                 }
                 if session.route == Some(self.route) && !tick.speaking.is_empty() {
                     session.refresh_social(Instant::now());
                 }
                 for (ssrc, data) in &tick.speaking {
                     let Some(&speaker) = speakers.get(ssrc) else {
-                        self.counters.unknown_speakers.fetch_add(1,Ordering::Relaxed);
+                        if data.packet.is_some() {
+                            self.counters.unknown_speakers.fetch_add(1,Ordering::Relaxed);
+                        }
                         continue;
                     };
                     let Some(entry) = session.entries.get(&speaker) else {
@@ -518,9 +572,13 @@ impl EventHandler for FrameCapture {
                     {
                         continue;
                     }
-                    self.counters.eligible_packets.fetch_add(1,Ordering::Relaxed);
+                    if data.packet.is_some() {
+                        self.counters.eligible_packets.fetch_add(1,Ordering::Relaxed);
+                    }
                     if let Some(pcm) = data.decoded_voice.as_ref().filter(|pcm| !pcm.is_empty()) {
-                        self.counters.decoded_packets.fetch_add(1,Ordering::Relaxed);
+                        if data.packet.is_some() {
+                            self.counters.decoded_packets.fetch_add(1,Ordering::Relaxed);
+                        }
                         let stamp = entry.stamp;
                         let sent = self.frames.try_send(VoiceFrame {
                             source: self.route.channel,
@@ -530,6 +588,7 @@ impl EventHandler for FrameCapture {
                             sessions: Arc::clone(&self.sessions),
                             stamp,
                             solo_epoch: session.social.solo_epoch(self.route,speaker),
+                            group_epoch: session.social.group_epoch(self.route,speaker),
                         }).is_ok();
                         if sent { self.counters.queued_frames.fetch_add(1,Ordering::Relaxed); }
                         else { self.counters.dropped_frames.fetch_add(1,Ordering::Relaxed); }
@@ -997,6 +1056,7 @@ impl VoiceRuntime {
         }
         let activated = self.sessions.lock().is_ok_and(|mut session| {
             if session.closing || !capture.driver_valid.load(Ordering::Acquire) { return false; }
+            self.counters.reset();
             session.route = Some(route);
             session.room_cache=Some((Arc::clone(&ctx.cache),bot));
             session.refresh_social(Instant::now());
@@ -1176,6 +1236,28 @@ mod tests {
         assert!(session.contact_revisions.is_empty());
     }
     #[test]
+    fn diagnostics_never_display_totals_from_a_closed_route() {
+        let (runtime,endpoint,_frames) = VoiceRuntime::new(1,&[10].into_iter().collect(),VoiceConfig {channels:[CHANNEL].into_iter().collect()});
+        runtime.counters.speaking_packets.fetch_add(7,Ordering::Relaxed);
+        assert!(!endpoint.diagnostics().route_active);
+        assert_eq!(endpoint.diagnostics().speaking_packets,0);
+        let route = {
+            let mut session = runtime.sessions.lock().unwrap();
+            let route = session.policy.join_voice(CHANNEL,1,true,true).unwrap();
+            runtime.counters.reset();
+            session.route = Some(route);
+            route
+        };
+        assert!(endpoint.diagnostics().route_active);
+        assert_eq!(endpoint.diagnostics().speaking_packets,0);
+        runtime.counters.speaking_packets.fetch_add(2,Ordering::Relaxed);
+        assert_eq!(endpoint.diagnostics().speaking_packets,2);
+        runtime.sessions.lock().unwrap().disconnect(route);
+        assert!(!endpoint.diagnostics().route_active);
+        assert_eq!(endpoint.diagnostics().speaking_packets,0);
+    }
+
+    #[test]
     fn old_pcm_cannot_become_eligible_after_reconsenting() {
         let mut policy = DiscordPolicy::new(0, 1, [10], [CHANNEL]);
         let route = policy.join_voice(CHANNEL, 1, true, true).unwrap();
@@ -1210,6 +1292,7 @@ mod tests {
             sessions: sessions.clone(),
             stamp,
             solo_epoch:None,
+            group_epoch:None,
         };
         assert_eq!(frame.consent_now(), VoiceConsent::LiveOnly);
         record(VoiceConsent::None, &sessions);
@@ -1243,7 +1326,7 @@ mod tests {
             (route,s.stamp)
         };
         let frame = VoiceFrame {source:CHANNEL,speaker:3,pcm:vec![0,0],route,
-            sessions:Arc::clone(&runtime.sessions),stamp,solo_epoch:None};
+            sessions:Arc::clone(&runtime.sessions),stamp,solo_epoch:None,group_epoch:None};
         assert_eq!(frame.consent_now(), VoiceConsent::LiveAndArchive);
         assert!(runtime.revoke_voice(GuildId::new(10),5,3).contains("off for you now"));
         assert_eq!(frame.consent_now(), VoiceConsent::None);
@@ -1253,6 +1336,26 @@ mod tests {
         assert!(runtime.revoke_voice(GuildId::new(10),5,4).contains("off for you now"));
         assert_eq!(voice_consent::load(&root,other).unwrap(),None);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn contextual_ticket_cannot_survive_any_participants_consent_revocation() {
+        let (frame,_,_) = test_audio_frame(2);
+        let ticket = frame.quiet_group_now().unwrap();
+        {
+            let mut session = frame.sessions.lock().unwrap();
+            assert!(session.set_consent(frame.route,3,VoiceConsent::None));
+        }
+        assert_eq!(frame.quiet_group_now(),None);
+        {
+            let mut session = frame.sessions.lock().unwrap();
+            assert!(session.set_consent(frame.route,3,VoiceConsent::LiveOnly));
+            // Even once the restored preference is live, an old frame cannot
+            // produce another ticket with its stale room generation.
+            session.entries.get_mut(&3).unwrap().capture_after = Instant::now() - Duration::from_secs(2);
+        }
+        assert_ne!(frame.quiet_group_now(),Some(ticket));
+        assert_eq!(frame.quiet_group_now(),None);
     }
 
     #[tokio::test]
@@ -1291,6 +1394,10 @@ pub(crate) fn test_frame() -> (Arc<VoiceFrame>, impl Fn()) {
 
 #[cfg(test)]
 pub(crate) fn test_frame_with_roster(solo:bool) -> (Arc<VoiceFrame>, impl Fn(), impl Fn()) {
+    test_audio_frame(if solo { 1 } else { 0 })
+}
+#[cfg(test)]
+pub(crate) fn test_audio_frame(humans:usize) -> (Arc<VoiceFrame>, impl Fn(), impl Fn()) {
     let source = Channel {
         guild: 10,
         channel: 100,
@@ -1316,9 +1423,17 @@ pub(crate) fn test_frame_with_roster(solo:bool) -> (Arc<VoiceFrame>, impl Fn(), 
             consent_revisions:BTreeMap::new(),
     };
     assert!(state.set_consent(route, speaker, VoiceConsent::LiveOnly));
-    let stamp = state.stamp;
-    if solo { state.social.observe(route,Some([speaker].into_iter().collect()),Instant::now()); }
+    if humans >= 2 { assert!(state.set_consent(route,3,VoiceConsent::LiveOnly)); }
+    let stamp = state.entries.get(&speaker).unwrap().stamp;
+    let past = Instant::now() - Duration::from_secs(2);
+    for entry in state.entries.values_mut() { entry.capture_after = past; }
+    match humans {
+        1 => state.social.observe(route,Some([speaker].into_iter().collect()),past),
+        2 => state.social.observe(route,Some([speaker,3].into_iter().collect()),past),
+        _ => {}
+    }
     let solo_epoch = state.social.solo_epoch(route,speaker);
+    let group_epoch = state.social.group_epoch(route,speaker);
     let sessions = Arc::new(Mutex::new(state));
     let frame = Arc::new(VoiceFrame {
         source,
@@ -1328,12 +1443,17 @@ pub(crate) fn test_frame_with_roster(solo:bool) -> (Arc<VoiceFrame>, impl Fn(), 
         sessions: sessions.clone(),
         stamp,
         solo_epoch,
+        group_epoch,
     });
     let joined = Arc::clone(&sessions);
     let simulate_join = move || {
         let mut session = joined.lock().unwrap();
-        session.invalidate_room_scope(route);
-        session.social.observe(route,Some([speaker,3].into_iter().collect()),Instant::now());
+        if humans >= 2 {
+            session.social.activity(route,Instant::now());
+        } else {
+            session.invalidate_room_scope(route);
+            session.social.observe(route,Some([speaker,3].into_iter().collect()),Instant::now());
+        }
     };
     let disconnect = move || sessions.lock().unwrap().disconnect(route);
     (frame, disconnect, simulate_join)

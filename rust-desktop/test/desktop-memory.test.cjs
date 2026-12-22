@@ -98,3 +98,17 @@ test('secondary archive is separately labeled with range, call count and grouped
   assert.equal(shell.calls.find(c=>c[0]==='memory_forget_conversation')[1].session,'archive-1');
   assert.equal(el('memory-notes').children.length,3);assert.equal(el('memory-notes').children[0].children[1].textContent,'Retain manual');
 });
+test('three Memory documents open only on explicit click, scoped to selected character',async()=>{
+  const shell=await build(),el=shell.byId;
+  assert.equal(shell.calls.filter(c=>c[0]==='memory_open_view').length,0);
+  for(const section of ['primary','secondary','people']){
+    assert.equal(el('memory-open-'+section).disabled,false);
+    clicked(el('memory-open-'+section));await ticks();
+  }
+  assert.deepEqual(shell.calls.filter(c=>c[0]==='memory_open_view').map(c=>JSON.parse(JSON.stringify(c[1]))),[
+    {personaId:'mario',section:'primary'},{personaId:'mario',section:'secondary'},{personaId:'mario',section:'people'}]);
+  shell.update({personaId:'rosa',personaName:'Rosa',enabled:false,notes:[]});await ticks();
+  assert.equal(el('memory-open-primary').disabled,true);
+  clicked(el('memory-open-primary'));await ticks();
+  assert.equal(shell.calls.filter(c=>c[0]==='memory_open_view').length,3);
+});

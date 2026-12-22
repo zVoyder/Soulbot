@@ -172,7 +172,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
   assert body['messages'][0] == {'role':'system','content':'Soul of Teren'}
   assert body['messages'][1] == {'role':'assistant','content':'Prior session reply'}
   assert body['chat_template_kwargs']['enable_thinking'] == (alias in ('deep','broken'))
-  assert body['max_tokens'] == (1536 if alias in ('deep','broken') else 512)
+  if body['messages'][-1]['content']=='Bounded fallback':
+   assert body['max_tokens']==96
+   if body['stream']: return self.output(400,{})
+  else: assert body['max_tokens'] == (1536 if alias in ('deep','broken') else 512)
   if alias == 'broken': return self.output(503,{})
   self.output(200,{'choices':[{'message':{'content':f'{alias}:{os.getpid()}'}}]})
 http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
@@ -201,6 +204,10 @@ http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
     assert!(ask("Ragiona a fondo", &broken,250).unwrap().starts_with("fast:"));
     assert!(ask("Ragiona a fondo", &pool,150).unwrap().starts_with("fast:"));
     assert_eq!(&*resolutions.borrow(),&["fast","deep","broken","fast"]);
+    let messages=[ChatMessage{role:"system",content:"Soul of Teren".into()},ChatMessage{role:"assistant",content:"Prior session reply".into()},ChatMessage{role:"user",content:"Bounded fallback".into()}];
+    let mut deltas=Vec::new();
+    let bounded=router.reply_stream_bounded(Tier::Fast,&pool,||250,|id,_|Ok(LlamaConfig{executable:executable.clone(),accelerated_executable:None,model:model.clone(),model_id:id.into(),context_size:None,thinking:false}),&messages,&cancel,96,&mut |part|{deltas.push(part.to_owned());Ok(())}).unwrap();
+    assert!(bounded.starts_with("fast:"));assert_eq!(deltas,vec![bounded]);
     assert!(ask("Ciao!",&pool[..1],250).is_err());
     cancel.store(true,Ordering::Release);
     assert!(ask("Ragiona a fondo",&pool,250).is_err());
@@ -228,6 +235,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
  def do_POST(self):
   body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
   assert body['stream'] is True
+  assert body['max_tokens']==96
   self.send_response(200);self.send_header('Content-Type','text/event-stream');self.end_headers()
   def emit(value):
    self.wfile.write(('data: '+json.dumps({'choices':[{'delta':value}]})+'\n\n').encode());self.wfile.flush()
@@ -246,7 +254,7 @@ http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
  runtime.warm(&cancel).unwrap();
  assert!(!marker.exists());
  let mut deltas=vec![];
- let text=runtime.reply_stream(&[ChatMessage{role:"user",content:"Test".into()}],&cancel,&mut |delta|{
+ let text=runtime.reply_stream_bounded(&[ChatMessage{role:"user",content:"Test".into()}],&cancel,96,&mut |delta|{
    deltas.push(delta.to_owned());
    fs::write(&marker,b"received").unwrap();
    Ok(())

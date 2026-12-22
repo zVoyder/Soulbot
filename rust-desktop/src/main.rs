@@ -8,6 +8,7 @@ use bundled_engines::EnginePaths;
 mod library;
 mod qwen_speech;
 mod desktop_memory;
+mod memory_views;
 mod windows_identity;
 #[cfg(feature = "discord")]
 mod discord_service;
@@ -631,12 +632,14 @@ impl DesktopVoiceRuntime {
         Ok(())
     }
     fn stream_for_request(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
-        let tier=requested_tier(request,Mode::Auto,false);
-        self.router.reply_stream(tier,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),messages,cancel,emit)
+        let plan=soulbot_core::voice_reply::voice_reply_plan(messages,request);
+        let tier=if plan.purpose==soulbot_core::voice_reply::ReplyPurpose::GroupDecision{Tier::Fast}else{requested_tier(request,Mode::Auto,false)};
+        self.router.reply_stream_bounded(tier,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),&plan.messages,cancel,plan.max_tokens,emit)
     }
     fn reply_for_request(&self, messages:&[ChatMessage], request:&str, cancel:&AtomicBool)->Result<String,String> {
-        let tier = requested_tier(request, Mode::Auto, false);
-        self.router.reply(tier, &self.candidates, available_memory, |id, cancel| {
+        let plan=soulbot_core::voice_reply::voice_reply_plan(messages,request);
+        let tier=if plan.purpose==soulbot_core::voice_reply::ReplyPurpose::GroupDecision{Tier::Fast}else{requested_tier(request,Mode::Auto,false)};
+        self.router.reply_bounded(tier, &self.candidates, available_memory, |id, cancel| {
             let model = if id == LEGACY_MODEL {
                 self.legacy_model.clone().ok_or("Missing manually configured local model.")?
             } else {
@@ -646,7 +649,7 @@ impl DesktopVoiceRuntime {
                 executable: self.llama_path.clone(), accelerated_executable:self.llama_accelerated.clone(), model, model_id: id.into(),
                 context_size: Some(8192), thinking: false,
             })
-        }, messages, cancel)
+        }, &plan.messages, cancel,plan.max_tokens)
     }
 }
 
@@ -1473,6 +1476,8 @@ fn delete_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->R
     let _activity=desktop.protect_activity()?;
     let mut epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
     let current=desktop.library.active().map(|p|p.id);
+    selected_memory_identity(&desktop,&id)?;
+    purge_memory_views(&window,&id)?;
     let snapshot=desktop.library.delete(&id)?;
     if current.as_deref()==Some(id.as_str()){
         stop_capture(window.app_handle());
@@ -1544,6 +1549,23 @@ fn selected_memory_identity(desktop:&Desktop,persona_id:&str)->Result<DesktopMem
     let profile=desktop.library.profile(persona_id)?;
     Ok(DesktopMemoryIdentity::from_profile(Some(&profile)))
 }
+fn purge_memory_views(window:&WebviewWindow,persona_id:&str)->Result<(),String>{
+    let cache=window.app_handle().path().app_cache_dir().map_err(|_|"Local Memory view cache is unavailable.".to_owned())?;
+    memory_views::purge(&cache,persona_id)
+}
+
+#[tauri::command]
+fn memory_open_view(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,section:String)->Result<(),String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let identity=selected_memory_identity(&desktop,&persona_id)?;
+    let view=memory_views::MemoryView::parse(&section)?;
+    let markdown=desktop.memory.markdown_view(&identity,view)?;
+    let cache=window.app_handle().path().app_cache_dir().map_err(|_|"Local Memory view cache is unavailable.".to_owned())?;
+    memory_views::open(&cache,&persona_id,view,&markdown)
+}
+
 #[tauri::command]
 fn memory_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:Option<String>)->Result<DesktopMemorySnapshot,String>{
     require_main(&window)?;
@@ -1560,6 +1582,7 @@ fn memory_set_consent(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
+    purge_memory_views(&window,&persona_id)?;
     desktop.memory.set_consent(&identity,enabled)?;
     if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     desktop.memory.snapshot(&identity)
@@ -1570,6 +1593,7 @@ fn memory_save_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:St
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
+    purge_memory_views(&window,&persona_id)?;
     desktop.memory.save(&identity,&label,&summary)?;
     if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     desktop.memory.snapshot(&identity)
@@ -1580,6 +1604,7 @@ fn memory_forget_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
+    purge_memory_views(&window,&persona_id)?;
     if desktop.memory.forget(&identity,&label)? && desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     desktop.memory.snapshot(&identity)
 }
@@ -1589,6 +1614,7 @@ fn memory_forget_conversation(window:WebviewWindow,desktop:State<'_,Desktop>,per
     require_main(&window)?;let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
+    purge_memory_views(&window,&persona_id)?;
     if desktop.memory.forget_conversation(&identity,&session)?&&desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     desktop.memory.snapshot(&identity)
 }
@@ -1598,6 +1624,7 @@ fn memory_clear(window: WebviewWindow, desktop: State<'_,Desktop>, persona_id: S
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
     let identity=selected_memory_identity(&desktop,&persona_id)?;
+    purge_memory_views(&window,&persona_id)?;
     desktop.memory.clear(&identity)?;
     if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     desktop.memory.snapshot(&identity)
@@ -1615,6 +1642,7 @@ fn person_alias_save(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:S
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    purge_memory_views(&window,&persona_id)?;
     let snapshot=desktop.memory.person_alias_save(&selected_memory_identity(&desktop,&persona_id)?,&kind,&value)?;
     if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     Ok(snapshot)
@@ -1624,6 +1652,7 @@ fn person_alias_forget(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    purge_memory_views(&window,&persona_id)?;
     let snapshot=desktop.memory.person_alias_forget(&selected_memory_identity(&desktop,&persona_id)?,&kind,&value)?;
     if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     Ok(snapshot)
@@ -1633,6 +1662,7 @@ fn person_fact_forget(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    purge_memory_views(&window,&persona_id)?;
     let snapshot=desktop.memory.person_fact_forget(&selected_memory_identity(&desktop,&persona_id)?,&kind,&label)?;
     if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     Ok(snapshot)
@@ -1674,7 +1704,7 @@ fn archive_clear(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:Strin
 struct DiscordSurface {available:bool,phase:&'static str,error:Option<&'static str>,diagnostics:Option<DiscordDiagnosticSurface>}
 #[derive(Serialize)]
 #[serde(rename_all="camelCase")]
-struct DiscordDiagnosticSurface {ticks:u64,speaking_packets:u64,unknown_speakers:u64,eligible_packets:u64,decoded_packets:u64,queued_frames:u64,dropped_frames:u64}
+struct DiscordDiagnosticSurface {route_active:bool,ticks:u64,speaking_packets:u64,unknown_speakers:u64,eligible_packets:u64,decoded_packets:u64,queued_frames:u64,dropped_frames:u64}
 
 #[tauri::command]
 fn discord_status(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<DiscordSurface,String>{
@@ -1686,7 +1716,7 @@ fn discord_status(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Discor
         let phase=match s.phase {
             Off=>"off",Starting=>"starting",GatewayTaskRunning=>"gatewayTaskRunning",Stopping=>"stopping",Error=>"error",
         };
-        let diagnostics=desktop.discord.diagnostics().map(|d|DiscordDiagnosticSurface{ticks:d.ticks,speaking_packets:d.speaking_packets,unknown_speakers:d.unknown_speakers,eligible_packets:d.eligible_packets,decoded_packets:d.decoded_packets,queued_frames:d.queued_frames,dropped_frames:d.dropped_frames});
+        let diagnostics=desktop.discord.diagnostics().map(|d|DiscordDiagnosticSurface{route_active:d.route_active,ticks:d.ticks,speaking_packets:d.speaking_packets,unknown_speakers:d.unknown_speakers,eligible_packets:d.eligible_packets,decoded_packets:d.decoded_packets,queued_frames:d.queued_frames,dropped_frames:d.dropped_frames});
         Ok(DiscordSurface{available:true,phase,error:s.error.map(discord_error),diagnostics})
     }
     #[cfg(not(all(feature="discord",windows)))]
@@ -1858,7 +1888,7 @@ fn main() {
             talk, asr_prepare, caption_preview, caption_cancel_preview,
             mic_test_begin,mic_test_end,voice_studio_capture_begin,voice_studio_capture_end,voice_studio_snapshot,voice_studio_create,voice_studio_preview,voice_studio_remove,characters, save_character, activate_character, delete_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
-            memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_forget_conversation, memory_clear,
+            memory_snapshot, memory_open_view, memory_set_consent, memory_save_note, memory_forget_note, memory_forget_conversation, memory_clear,
             person_memory_snapshot, person_alias_save, person_alias_forget, person_fact_forget,
             discord_status, discord_invite, discord_configure, discord_open_portal, discord_start, discord_stop
         ])

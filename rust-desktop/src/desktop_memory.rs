@@ -102,6 +102,60 @@ pub(crate) struct DesktopRecall {
 }
 
 impl DesktopMemory {
+    /// Review only this character's owner-authorized local memory. No Discord
+    /// person data, raw transcript, or other character data enters a view.
+    pub(crate) fn markdown_view(&self,identity:&DesktopMemoryIdentity,view:crate::memory_views::MemoryView)->Result<String,String>{
+        use crate::memory_views::{MemoryView,literal,header,utc_date};
+        use std::fmt::Write as _;
+        let snapshot=self.snapshot(identity)?;
+        let mut out=header(view,&snapshot.persona_name);
+        if !snapshot.enabled {out.push_str("Memory is disabled for this character.\n");return Ok(out);}
+        match view{
+            MemoryView::Primary=>{
+                out.push_str("## Approved notes\n\n");
+                if snapshot.notes.is_empty(){out.push_str("No approved notes saved.\n");}
+                for note in snapshot.notes{literal(&mut out,&note.label);literal(&mut out,&note.summary);}
+                out.push_str("## Recent conversation summaries\n\n");
+                let mut count=0;
+                for item in snapshot.conversations.iter().filter(|x|x.archive_level==0){
+                    count+=1;
+                    let _=writeln!(out,"### Conversation {count}\n\n{} · {} · {} messages\n",utc_date(item.updated_at),if item.semantic{"Local summary"}else{"Local extractive summary"},item.covered);
+                    literal(&mut out,&item.summary);
+                }
+                if count==0{out.push_str("No recent summaries saved.\n");}
+            },
+            MemoryView::Secondary=>{
+                out.push_str("Older conversation summaries grouped under memory pressure. These are selective summaries, not complete transcripts.\n\n");
+                let mut count=0;
+                for item in snapshot.conversations.iter().filter(|x|x.archive_level>0){
+                    count+=1;
+                    let _=writeln!(out,"### Group {count}\n\n{} to {} · archive level {} · {} calls · {} messages\n",utc_date(item.first_at),utc_date(item.last_at),item.archive_level,item.sessions,item.covered);
+                    literal(&mut out,&item.summary);
+                }
+                if count==0{out.push_str("No archived conversation summaries saved.\n");}
+            },
+            MemoryView::People=>{
+                out.push_str("Approved knowledge about the local owner only. No voiceprints or raw conversations.\n\n");
+                let people=self.person_snapshot(identity)?;
+                if people.persons.is_empty(){out.push_str("No people remembered yet.\n");}
+                for person in people.persons.into_iter().filter(|p|p.id=="desktop-owner"){
+                    out.push_str("## Local owner\n");literal(&mut out,&person.display_name);
+                    out.push_str("### Names and aliases\n");
+                    if person.aliases.is_empty(){out.push_str("No aliases saved.\n");}
+                    for alias in person.aliases{literal(&mut out,&format!("{}: {}",alias.kind,alias.value));}
+                    for (title,archived) in [("Active facts",false),("Archived facts",true)]{
+                        let _=writeln!(out,"### {title}\n");
+                        let mut count=0;
+                        for fact in person.facts.iter().filter(|f|f.archived==archived){
+                            count+=1;literal(&mut out,&format!("{}: {}",fact.kind,fact.label));literal(&mut out,&fact.summary);
+                        }
+                        if count==0{out.push_str("No facts saved.\n");}
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
     pub fn new(path:PathBuf)->Self { Self {path,db:Mutex::new(None),person_db:Mutex::new(None),person_gate:Mutex::new(())} }
 
     fn with<T>(&self,create:bool,action:impl FnOnce(&mut CharacterMemory)->Result<T,MemoryError>)->Result<Option<T>,MemoryError> {
@@ -508,6 +562,41 @@ mod tests{
         assert!(store.recall(local).unwrap().is_none());
         drop((discord,store));
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn markdown_views_are_owner_scoped_and_separate(){
+        use crate::memory_views::MemoryView;
+        let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("soulbot-markdown-synthetic-{}-{stamp}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let store=DesktopMemory::new(dir.join("memory.db"));
+        let a=DesktopMemoryIdentity{id:"alpha".into(),name:"Alpha".into()};
+        let b=DesktopMemoryIdentity{id:"beta".into(),name:"Beta".into()};
+        store.save(&a,"note","Local approved note").unwrap();
+        store.save(&b,"secret","Another character's note").unwrap();
+        store.person_alias_save(&a,"preferredName","Synthetic owner").unwrap();
+        store.person_alias_save(&b,"preferredName","Other name").unwrap();
+        for n in 0..60{
+            let ticket=store.conversation_ticket(&a,&format!("test-call-{n}")).unwrap().unwrap();
+            assert!(store.save_conversation(&ticket,2,&format!("Synthetic topic {n}"),true).unwrap());
+        }
+        let primary=store.markdown_view(&a,MemoryView::Primary).unwrap();
+        let secondary=store.markdown_view(&a,MemoryView::Secondary).unwrap();
+        let people=store.markdown_view(&a,MemoryView::People).unwrap();
+        assert!(primary.contains("    Local approved note"));
+        assert!(primary.contains("    Synthetic topic 59"));
+        assert!(!primary.contains("Another character"));
+        assert!(secondary.contains("### Group 1"));
+        assert!(!secondary.contains("Local approved note"));
+        assert!(people.contains("    preferredName: Synthetic owner"));
+        assert!(!people.contains("Other name"));
+        assert!(!people.contains("Synthetic topic"));
+        store.set_consent(&a,false).unwrap();
+        assert!(!store.markdown_view(&a,MemoryView::Primary).unwrap().contains("Local approved note"));
+        assert!(!store.markdown_view(&a,MemoryView::People).unwrap().contains("Synthetic owner"));
+        drop(store);
+        let _=std::fs::remove_dir_all(&dir);
     }
 
     #[test]

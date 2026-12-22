@@ -904,3 +904,6 @@ body { min-width:0; }
 .package-search input {width:100%;min-width:0;box-sizing:border-box;padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:#111a15;color:#edf5ee;font:inherit;}
 .package-search input:focus-visible {outline:1px solid var(--accent);outline-offset:1px;}
 .package-empty {padding:8px 0;color:var(--secondary);}
+
+/* Crownfall launcher options geometry, recolored for the Soulbot rail. */
+#open-settings .nav-icon{color:#edf5ee;}

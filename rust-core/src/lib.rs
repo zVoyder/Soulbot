@@ -35,3 +35,5 @@ pub mod native_tts;
 
 #[cfg(feature = "catalogue")]
 pub mod pocket_tts;
+
+pub mod voice_reply;

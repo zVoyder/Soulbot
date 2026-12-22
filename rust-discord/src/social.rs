@@ -30,6 +30,13 @@ struct Room {
     epoch:u64,
     observed_once:bool,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct QuietGroup {
+    pub epoch: u64,
+    activity: Instant,
+}
+const GROUP_QUIET: Duration = Duration::from_millis(450);
+
 #[derive(Default)]
 pub(crate) struct SocialState {
     room:Option<Room>,
@@ -94,6 +101,24 @@ impl SocialState {
             room.members.as_ref().is_some_and(|members| members.len() == 1 && members.contains(&account)))
             .map(|room| room.epoch)
     }
+    pub fn group_epoch(&self, route: VoiceRoute, account: Snowflake) -> Option<u64> {
+        self.room.as_ref().filter(|room| room.route == route &&
+            room.members.as_ref().is_some_and(|members| members.len() >= 2 && members.contains(&account)))
+            .map(|room| room.epoch)
+    }
+
+    pub fn quiet_group(&self, route: VoiceRoute, account: Snowflake,
+        consented: &BTreeSet<Snowflake>, now: Instant) -> Option<QuietGroup> {
+        let room = self.room.as_ref()?;
+        let epoch = self.group_epoch(route,account)?;
+        if room.members.as_ref() != Some(consented) ||
+            now.saturating_duration_since(room.activity) < GROUP_QUIET ||
+            now.saturating_duration_since(room.changed) < GROUP_QUIET {
+            return None;
+        }
+        Some(QuietGroup{epoch,activity:room.activity})
+    }
+
     pub fn single_member(&self,route:VoiceRoute,account:Snowflake)->bool{
         self.room.as_ref().is_some_and(|r|r.route==route&&r.members.as_ref().is_some_and(|m|m.len()==1&&m.contains(&account)))
     }

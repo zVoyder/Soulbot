@@ -485,7 +485,9 @@ impl TalkRuntime for LocalVoiceRuntime {
         self.whisper.transcribe(wav,cancel).map_err(|e|e.to_string())
     }
     fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
-        self.llama.reply(messages,cancel).map_err(|e|e.to_string())
+        let request=messages.iter().rev().find(|m|m.role=="user").map(|m|m.content.as_str()).unwrap_or("");
+        let plan=crate::voice_reply::voice_reply_plan(messages,request);
+        self.llama.reply_bounded(&plan.messages,cancel,plan.max_tokens).map_err(|e|e.to_string())
     }
     fn synthesize(&self,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
         self.piper.synthesize(text,cancel).map_err(|e|e.to_string())
@@ -521,6 +523,13 @@ impl LlamaRouter {
     ) -> Result<String, String> {
         self.with_model(requested,candidates,available_bytes,resolve,cancel,|model|model.reply(messages,cancel))
     }
+    pub fn reply_bounded(
+        &self, requested:crate::routing::Tier,candidates:&[RoutingCandidate],
+        available_bytes:impl Fn()->u64,resolve:impl Fn(&str,&AtomicBool)->Result<LlamaConfig,String>,
+        messages:&[ChatMessage],cancel:&AtomicBool,max_tokens:usize,
+    )->Result<String,String>{
+        self.with_model(requested,candidates,available_bytes,resolve,cancel,|model|model.reply_bounded(messages,cancel,max_tokens))
+    }
     /// Load the fast conversation model without generating an artificial message.
     pub fn warm(
         &self,
@@ -538,19 +547,34 @@ impl LlamaRouter {
         resolve: impl Fn(&str, &AtomicBool) -> Result<LlamaConfig,String>,
         messages:&[ChatMessage], cancel:&AtomicBool, emit:&mut dyn FnMut(&str)->Result<(),String>,
     )->Result<String,String>{
+        self.reply_stream_inner(requested,candidates,available_bytes,resolve,messages,cancel,None,emit)
+    }
+    pub fn reply_stream_bounded(
+        &self, requested:crate::routing::Tier,candidates:&[RoutingCandidate],
+        available_bytes:impl Fn()->u64,resolve:impl Fn(&str,&AtomicBool)->Result<LlamaConfig,String>,
+        messages:&[ChatMessage],cancel:&AtomicBool,max_tokens:usize,emit:&mut dyn FnMut(&str)->Result<(),String>,
+    )->Result<String,String>{
+        self.reply_stream_inner(requested,candidates,available_bytes,resolve,messages,cancel,Some(max_tokens),emit)
+    }
+    fn reply_stream_inner(
+        &self, requested:crate::routing::Tier,candidates:&[RoutingCandidate],
+        available_bytes:impl Fn()->u64,resolve:impl Fn(&str,&AtomicBool)->Result<LlamaConfig,String>,
+        messages:&[ChatMessage],cancel:&AtomicBool,max_tokens:Option<usize>,emit:&mut dyn FnMut(&str)->Result<(),String>,
+    )->Result<String,String>{
         // Never replay a partial answer on a fallback model.
         let mut started=false;
         let result=self.with_model(requested,candidates,available_bytes,resolve,cancel,|model|{
             if started{return Err(EngineError::Protocol("The streamed reply stopped."));}
-            let streamed=model.reply_stream(messages,cancel,&mut |delta| {
+            let mut forward=|delta:&str| {
                 started=true;
                 emit(delta).map_err(|_|EngineError::Protocol("The streamed reply was interrupted."))
-            });
+            };
+            let streamed=if let Some(limit)=max_tokens{model.reply_stream_bounded(messages,cancel,limit,&mut forward)}else{model.reply_stream(messages,cancel,&mut forward)};
             match streamed{
                 Err(EngineError::Protocol(_)|EngineError::HttpStatus(_)) if !started && !cancel.load(Ordering::Acquire)=>{
                     // Older compatible local servers may not expose SSE. Fallback
                     // only before any audible content; never duplicate partial speech.
-                    let text=model.reply(messages,cancel)?;
+                    let text=if let Some(limit)=max_tokens{model.reply_bounded(messages,cancel,limit)?}else{model.reply(messages,cancel)?};
                     started=true;
                     emit(&text).map_err(|_|EngineError::Protocol("The reply was interrupted."))?;
                     Ok(text)
@@ -904,6 +928,9 @@ impl LlamaRuntime {
     }
 
     pub fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,EngineError>{
+        self.reply_bounded(messages,cancel,if self.config.thinking{1536}else{512})
+    }
+    pub fn reply_bounded(&self,messages:&[ChatMessage],cancel:&AtomicBool,max_tokens:usize)->Result<String,EngineError>{
         check_cancel(cancel)?;
         if messages.is_empty() || messages.len()>64 ||
             messages.iter().any(|m|!matches!(m.role,"system"|"user"|"assistant")||m.content.len()>32_768) ||
@@ -917,7 +944,7 @@ impl LlamaRuntime {
         if server.is_none(){*server=Some(self.start(cancel)?);}
         let live=server.as_ref().expect("llama server started");
         let messages:Vec<_>=messages.iter().map(|m|json!({"role":m.role,"content":m.content})).collect();
-        let output_budget = if self.config.thinking { 1536 } else { 512 };
+        let output_budget=max_tokens.clamp(1,1536);
         let body=json!({"model":self.config.model_id,"messages":messages,"stream":false,"max_tokens":output_budget,
             "chat_template_kwargs":{"enable_thinking":self.config.thinking}});
         let endpoint=live.endpoint.clone();
@@ -956,6 +983,9 @@ impl LlamaRuntime {
         }
     }
     pub fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),EngineError>)->Result<String,EngineError>{
+        self.reply_stream_bounded(messages,cancel,if self.config.thinking{1536}else{256},emit)
+    }
+    pub fn reply_stream_bounded(&self,messages:&[ChatMessage],cancel:&AtomicBool,max_tokens:usize,emit:&mut dyn FnMut(&str)->Result<(),EngineError>)->Result<String,EngineError>{
         check_cancel(cancel)?;
         if messages.is_empty() || messages.len()>64 || messages.iter().any(|m|!matches!(m.role,"system"|"user"|"assistant")||m.content.len()>32_768) || messages.iter().map(|m|m.content.len()).sum::<usize>()>131_072 {
             return Err(EngineError::InvalidInput("Invalid or oversized llama message list."));
@@ -965,7 +995,7 @@ impl LlamaRuntime {
         let live=server.as_ref().ok_or(EngineError::Protocol("Local llama-server not ready."))?;
         let messages:Vec<_>=messages.iter().map(|m|json!({"role":m.role,"content":m.content})).collect();
         let body=json!({"model":self.config.model_id,"messages":messages,"stream":true,"cache_prompt":true,
-            "max_tokens":if self.config.thinking{1536}else{256},
+            "max_tokens":max_tokens.clamp(1,1536),
             "chat_template_kwargs":{"enable_thinking":self.config.thinking}});
         let (endpoint,api_key,client)=(live.endpoint.clone(),live.api_key.clone(),self.client.clone());
         let (send,recv)=mpsc::sync_channel(32);

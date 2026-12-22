@@ -9,6 +9,8 @@
   const cancel=byId('memory-cancel'), clear=byId('memory-clear');
   if (![panel,consent,list,message,character,form,label,summary,save,cancel,clear].every(Boolean)) return;
 
+  const openLinks=[['primary',byId('memory-open-primary')],['secondary',byId('memory-open-secondary')],['people',byId('memory-open-people')]];
+  const manage=byId('memory-manage');
   let current=null, working=false, seq=0, editing=null, personCount=0;
   const validLabel=/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
   function notice(text, error=false){message.textContent=text;message.dataset.error=String(error);}
@@ -44,6 +46,7 @@
     const conversations=available&&Array.isArray(current?.conversations)?current.conversations:[];
     consent.textContent=enabled?'Disable Memory and delete saved memories':'Enable Memory';
     consent.disabled=!available||working;
+    for(const [,button] of openLinks){if(button)button.disabled=!enabled||working||typeof api.memoryOpenView!=='function';}
     for(const field of [label,summary,save,cancel])field.disabled=!enabled||working;
     cancel.hidden=!editing;
     clear.disabled=!available||working||(!notes.length&&!personCount&&!conversations.length)||typeof api.memoryClear!=='function';
@@ -110,6 +113,18 @@
     }catch(error){if(version===seq)notice(errorText(error),true);}
     finally{working=false;render();}
   }
+  for(const [section,button] of openLinks){
+    button?.addEventListener('click',async()=>{
+      if(!current||!current.enabled||working||button.disabled||typeof api.memoryOpenView!=='function'||selectedId()!==undefined&&selectedId()!==current.personaId)return;
+      const id=current.personaId,version=seq;
+      working=true;render();notice('');
+      try{
+        await api.memoryOpenView({personaId:id,section});
+        if(version===seq&&current?.personaId===id)notice('Opened local Markdown snapshot.');
+      }catch(error){if(version===seq)notice(errorText(error),true);}
+      finally{working=false;render();}
+    });
+  }
   consent.addEventListener('click',()=>{
     if(!current)return;
     const enable=!current.enabled;
@@ -133,7 +148,7 @@
     void action(id=>api.memoryClear({personaId:id}),'Memory cleared for this character.');
   });
   window.addEventListener('soulbot:character-editor-changed',()=>{
-    ++seq;current=null;personCount=0;cleanDraft();notice('');render();void refresh();
+    ++seq;current=null;personCount=0;cleanDraft();notice('');if(manage)manage.open=false;render();void refresh();
   });
   window.addEventListener('soulbot:character-core-view',()=>{
     render();

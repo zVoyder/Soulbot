@@ -13,14 +13,14 @@ class Element extends EventTarget{
   get firstElementChild(){return {remove:()=>this.children.shift()};}
 }
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
-async function build(available, phase='off'){
+async function build(available, phase='off',routeActive=true){
   const commands=[],events=new Map(),elements=new Map(),tab=new Element();
   tab.hidden=true;
   const get=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
   const window={__TAURI__:{
     core:{invoke:async(name,body)=>{
       commands.push([name,body]);
-      if(name==='discord_status')return {available,phase,diagnostics:phase==='gatewayTaskRunning'?{ticks:4,speakingPackets:3,unknownSpeakers:1,eligiblePackets:2,decodedPackets:2,queuedFrames:2,droppedFrames:0}:null};
+      if(name==='discord_status')return {available,phase,diagnostics:phase==='gatewayTaskRunning'?{routeActive,ticks:4,speakingPackets:3,unknownSpeakers:1,eligiblePackets:2,decodedPackets:2,queuedFrames:2,droppedFrames:0}:null};
       if(name==='discord_invite')return 'Invite opened. Choose your server in Discord.';
       if(name==='discord_start'){phase='gatewayTaskRunning';return null;}
       if(name==='discord_stop'){phase='off';return null;}
@@ -96,4 +96,10 @@ test('Start and stop hosting are explicit actions separate from invitation and w
   assert.equal(shell.commands.find(([cmd])=>cmd==='discord_stop')[1],undefined);
   assert.equal(shell.get('discord-host').textContent,'Start hosting');
   assert.ok(!shell.commands.some(([cmd])=>cmd==='discord_invite'));
+});
+
+test('online gateway without a current voice route shows a join prompt, not stale counters',async()=>{
+ const shell=await build(true,'gatewayTaskRunning',false);
+ assert.match(shell.get('discord-transport-counters').textContent,/No active voice channel.*\/join/);
+ assert.doesNotMatch(shell.get('discord-transport-counters').textContent,/decoded/);
 });

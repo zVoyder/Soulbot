@@ -115,6 +115,7 @@
     },
     removeAvatar({id}) { return app.core.invoke('remove_avatar',{id}); },
     memorySnapshot(input={}) { return app.core.invoke('memory_snapshot',input); },
+    memoryOpenView({personaId,section}) { return app.core.invoke('memory_open_view',{personaId,section}); },
     exportCharacter(input) { return app.core.invoke('export_character',input); },
     importCharacter(input) { return app.core.invoke('import_character',input); },
     memoryConsent({personaId,enabled}) { return app.core.invoke('memory_set_consent',{personaId,enabled}); },
