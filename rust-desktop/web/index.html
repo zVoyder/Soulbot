@@ -111,11 +111,24 @@
           <p class="eyebrow">YOUR COMPANION</p>
           <h2 id="voice-title"><span id="talk-character">Souly</span></h2>
           <p id="talk-status-summary" class="talk-status-summary" aria-live="polite">Ready when you are.</p>
-          <div id="talk-live-caption" class="talk-live-caption" aria-live="polite" hidden>
-            <span id="live-caption-speaker" class="live-caption-speaker">Live captions</span>
-            <p id="live-caption-text">Completed phrases will appear here.</p>
-          </div>
+
         </div>
+        <section id="talk-captions-panel" class="caption-flow" aria-label="Live conversation captions" hidden>
+          <div id="caption-scroll" class="caption-scroll" role="region" aria-label="Scrollable live captions" tabindex="0" data-at-top="true" data-follow="true">
+            <div class="caption-content">
+              <p class="caption-empty" id="transcript-empty">Your conversation will appear here.</p>
+              <ol class="caption-entries" id="transcript-list" aria-live="polite" aria-label="Conversation transcript"></ol>
+              <div id="talk-live-caption" class="caption-interim" aria-live="polite" hidden>
+                <span id="live-caption-speaker" class="live-caption-speaker">Live captions</span>
+                <p id="live-caption-text">Completed phrases will appear here.</p>
+              </div>
+            </div>
+          </div>
+          <div class="caption-tools">
+            <button type="button" class="caption-link" id="caption-follow" hidden>↓ Latest</button>
+            <button id="clear" class="caption-link" type="button" title="Clear the current live captions, not saved History" disabled>Clear</button>
+          </div>
+        </section>
       </div>
       <div class="talk-bottom">
       <div class="talk-actions" aria-label="Voice call controls">
@@ -145,21 +158,7 @@
       </div>
     </section>
 
-    <section class="transcript talk-captions-panel" id="talk-captions-panel" aria-labelledby="transcript-title" hidden>
-      <header class="transcript-heading">
-        <div>
-          <p class="eyebrow">CURRENT SESSION</p>
-          <h2 id="transcript-title">Live Transcript</h2>
-        </div>
-        <button id="clear" class="button button-secondary button-small" type="button" disabled>Clear</button>
-      </header>
-      <div class="transcript-surface">
-        <p class="empty" id="transcript-empty">Completed utterances and replies appear here. Partial words are not shown.</p>
-        <ol class="entries" id="transcript-list" aria-live="polite" aria-label="Conversation transcript"></ol>
-      </div>
-      <p class="device-note">This live view clears when you close the workspace. Only your final desktop captions can appear in History. No audio is stored.</p>
 
-    </section>
     </div>
 
     <section id="screen-characters" class="workspace-pane" aria-labelledby="library-title" hidden>

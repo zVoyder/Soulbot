@@ -39,3 +39,13 @@ test('Settings is a navigation section; bottom profile has no separate gear or w
   assert.doesNotMatch(footer,/id="open-settings"/);
   assert.match(footer,/id="local-profile"/);
 });
+
+
+test('live captions are inside the central presence, not a separate panel below Talk',()=>{
+  const stage=html.slice(html.indexOf('class="talk-presence"'),html.indexOf('class="talk-bottom"'));
+  assert.match(stage,/id="talk-captions-panel" class="caption-flow"/);
+  assert.match(stage,/id="caption-scroll"[^>]+tabindex="0"/);
+  assert.match(css,/\.caption-scroll\{[\s\S]*?overflow:auto;[\s\S]*?mask-image:linear-gradient/);
+  assert.match(css,/\.caption-entries li\{[\s\S]*?animation:caption-arrival/);
+  assert.doesNotMatch(html,/<section class="transcript talk-captions-panel"/);
+});

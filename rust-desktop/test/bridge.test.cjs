@@ -45,7 +45,7 @@ function preview(invoke, sidebarStored=null) {
   const stream={getTracks:()=>[track],getAudioTracks:()=>[track]};
   const window=Object.assign(new EventTarget(),{
     AudioContext:Context,
-    matchMedia:query=>({matches:width<=Number(query.match(/(\d+)px/)[1])}),
+    matchMedia:query=>({matches:query.includes('prefers-reduced-motion')?false:width<=Number(query.match(/(\d+)px/)[1])}),
     __TAURI__:{
       core:{invoke:(name,body)=>{commands.push([name,body]);return invoke(name,body);}},
       event:{listen:async(name,cb)=>{events.set(name,cb);return ()=>events.delete(name);}},
@@ -481,4 +481,21 @@ test('explicit whole-phrase WAV retains immediate playback while final stream fl
   assert.equal(shell.calls.played.length,2);
   shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
   assert.ok(shell.commands.some(([name])=>name==='talk_output_finished'));
+});
+
+
+test('caption stream allows scrolling old lines without snapping down, and Latest resumes following',async()=>{
+  const shell=preview(async()=>undefined),el=shell.elements,view=el.get('caption-scroll');
+  view.scrollHeight=600;view.clientHeight=120;view.scrollTop=480;
+  el.get('toggle-captions').dispatchEvent(new Event('click'));
+  view.scrollTop=100;
+  view.dispatchEvent(new Event('wheel'));
+  view.dispatchEvent(new Event('scroll'));
+  assert.equal(view.dataset.follow,'false');
+  assert.equal(el.get('caption-follow').hidden,false);
+  el.get('caption-follow').dispatchEvent(new Event('click'));
+  assert.equal(view.scrollTop,600);
+  assert.equal(view.dataset.follow,'true');
+  assert.equal(el.get('caption-follow').hidden,true);
+  assert.equal(shell.calls.mic,0);
 });

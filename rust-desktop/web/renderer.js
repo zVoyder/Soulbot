@@ -5,7 +5,7 @@ const ui = Object.fromEntries([
   'microphone','output','device-note','talk','stop','clear','status-pill','status-label',
   'status-message','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','toggle-captions','talk-captions-panel','talk-advanced','talk-status-summary',
-  'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text',
+  'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
   'local-profile','local-profile-avatar','local-profile-name','local-profile-form','local-display-name','local-profile-feedback',
 ].map(id => [id, $(id)]));
 const api = window.soulbot;
@@ -37,6 +37,7 @@ const stageSummary={
   speaking:'Speaking',muted:'Microphone muted.',
 };
 let captionsVisible=getSelection('captions')==='enabled', voiceLevel=0;
+let captionFollow=true,captionAutoUntil=0;
 function setVoiceLevel(level) {
   const bounded=Math.max(0,Math.min(1,Number.isFinite(level)?level:0));
   voiceLevel=bounded===0?0:voiceLevel*.35+bounded*.65;
@@ -79,10 +80,32 @@ function toggleMute() {
     if(!playback)setVoiceLevel(0);
   }
 }
+function updateCaptionScroll(){
+  const surface=ui['caption-scroll'];
+  const top=surface.scrollTop||0;
+  const remaining=Math.max(0,(surface.scrollHeight||0)-(surface.clientHeight||0)-top);
+  if(monotonicNow()>=captionAutoUntil)captionFollow=remaining<=30;
+  surface.dataset.atTop=String(top<=6);
+  surface.dataset.follow=String(captionFollow);
+  ui['caption-follow'].hidden=captionFollow;
+}
+function scrollCaptionLatest(smooth=false){
+  if(!captionsVisible||!captionFollow)return;
+  const surface=ui['caption-scroll'];
+  captionAutoUntil=monotonicNow()+(smooth?400:0);
+  const target=surface.scrollHeight||0;
+  const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches===true;
+  if(surface.scrollTo)surface.scrollTo({top:target,behavior:smooth&&!reduced?'smooth':'instant'});
+  else surface.scrollTop=target;
+  surface.dataset.follow='true';
+  ui['caption-follow'].hidden=true;
+}
 function syncCaptions(){
   ui['talk-captions-panel'].hidden=!captionsVisible;
   ui['talk-live-caption'].hidden=!captionsVisible;
+  ui['talk-stage'].dataset.captions=String(captionsVisible);
   ui['toggle-captions'].setAttribute('aria-pressed',String(captionsVisible));
+  if(captionsVisible){captionFollow=true;scrollCaptionLatest();}
 }
 function toggleCaptions(){
   captionsVisible=!captionsVisible;
@@ -190,11 +213,10 @@ function append(role, value) {
   text.textContent = value.trim().slice(0, 8000);
   row.append(speaker, text);
   ui['transcript-list'].append(row);
-  while (ui['transcript-list'].childElementCount > 40) ui['transcript-list'].firstElementChild.remove();
+  while (ui['transcript-list'].childElementCount > 500) ui['transcript-list'].firstElementChild.remove();
   ui['transcript-empty'].hidden = true;
   ui.clear.disabled = false;
-  const surface = ui['transcript-list'].parentElement;
-  surface.scrollTop = surface.scrollHeight;
+  if(captionFollow)scrollCaptionLatest(true);
 }
 
 function stopAudio() {
@@ -552,6 +574,7 @@ function clearPartialCaption(){
   ui['live-caption-speaker'].dataset.partial='false';
   ui['live-caption-speaker'].textContent='Live captions';
   ui['live-caption-text'].textContent='Listening… Completed phrases will appear here.';
+  ui['transcript-empty'].hidden=ui['transcript-list'].childElementCount>0;
 }
 function cancelPreview(session){
   if(!session)return Promise.resolve();
@@ -590,6 +613,8 @@ function maybePreview(session,segment){
         ui['live-caption-speaker'].dataset.partial='true';
         ui['live-caption-speaker'].textContent=segment.length>8?'Interim · new speech':'Interim · not saved';
         ui['live-caption-text'].textContent=text;
+        ui['transcript-empty'].hidden=true;
+        if(captionFollow)scrollCaptionLatest();
       }
     }catch{/* Preview is best-effort; final recognition remains authoritative. */}
     finally{state.pending=false;state.cancelSent=false;state.cancelPromise=null;}
@@ -712,6 +737,9 @@ async function start() {
 ui.talk.addEventListener('click', () => void start());
 ui['mute-mic'].addEventListener('click',toggleMute);
 ui['toggle-captions'].addEventListener('click',toggleCaptions);
+ui['caption-scroll'].addEventListener('scroll',updateCaptionScroll,{passive:true});
+for(const type of ['wheel','touchstart','pointerdown','keydown'])ui['caption-scroll'].addEventListener(type,()=>{captionAutoUntil=0;},{passive:true});
+ui['caption-follow'].addEventListener('click',()=>{captionFollow=true;scrollCaptionLatest(true);});
 syncCaptions();
 ui.stop.addEventListener('pointerdown', event => { if (event.button === 0) stopAll(); });
 ui.stop.addEventListener('click', () => stopAll());
@@ -722,6 +750,7 @@ function clearTranscript(){
   ui['live-caption-speaker'].dataset.partial='false';
   ui['live-caption-speaker'].textContent='Live captions';
   ui['live-caption-text'].textContent='Completed phrases will appear here.';
+  captionFollow=true;scrollCaptionLatest();
 }
 ui.clear.addEventListener('click',clearTranscript);
 ui.microphone.addEventListener('change', () => {
