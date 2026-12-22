@@ -589,6 +589,60 @@ async function refreshDevices() {
   }
 }
 
+// New words are DOM nodes, not a repeatedly replaced HTML string: previously
+// shown text never reanimates, and cutting an unspoken tail is immediate.
+function setCaptionText(entry,value,animate=false){
+  const next=String(value||'').slice(0,8000),previous=entry.renderedText??'';
+  if(next===previous)return;
+  if(!animate||!next.startsWith(previous)){
+    entry.text.textContent=next;entry.renderedText=next;return;
+  }
+  const suffix=next.slice(previous.length),tokens=suffix.match(/\s+|[^\s]+/gu)||[];
+  let word=0;
+  // Bound animation work; a long restored message must not allocate
+  // thousands of animation layers. The remainder is a single soft reveal.
+  for(let i=0;i<tokens.length;){
+    const token=tokens[i],node=document.createElement('span');
+    if(/^\s+$/u.test(token)){node.textContent=token;i++;}
+    else{
+      node.className='caption-word-reveal';
+      node.textContent=word>=48?tokens.slice(i).join(''):token;
+      node.style.setProperty('--caption-word-delay',Math.min(260,word*28)+'ms');
+      i=word>=48?tokens.length:i+1;word++;
+    }
+    entry.text.append(node);
+  }
+  entry.renderedText=next;
+}
+function compactModelLabel(label){
+  const id=String(label||'').trim().split(/\s*·\s*/u).at(-1).split('/').at(-1).replace(/:free$/i,'');
+  const families=[[/^gemini[-_ ]?([0-9]+(?:\.[0-9]+)?)/i,'Gemini'],[/^gemma[-_ ]?([0-9]+(?:\.[0-9]+)?)/i,'Gemma'],[/^qwen[-_ ]?([0-9]+(?:\.[0-9]+)?)/i,'Qwen'],[/^llama[-_ ]?([0-9]+(?:\.[0-9]+)?)/i,'Llama'],[/^gpt-oss[-_ ]?([0-9]+b)/i,'GPT-OSS'],[/^gpt[-_ ]?([0-9]+(?:\.[0-9]+)?o?)/i,'GPT'],[/^deepseek[-_ ]?(r[0-9]+|v[0-9]+(?:\.[0-9]+)?)/i,'DeepSeek'],[/^mistral[-_ ]?([0-9]+(?:\.[0-9]+)?)/i,'Mistral']];
+  for(const [pattern,name] of families){
+    const found=id.match(pattern);if(!found)continue;
+    let short=name+' '+found[1].toUpperCase();
+    // Distinguish the sized local/open model variants, without surfacing
+    // quantization, instruct suffixes, provider slugs, or endpoint names.
+    const sizedFamily=['Qwen','Llama','Mistral'].includes(name)||name==='Gemma'&&/^local\s*·/i.test(String(label));
+    if(sizedFamily){
+      const size=id.slice(found[0].length).match(/(?:^|[-_ :])([0-9]+(?:\.[0-9]+)?b)(?:$|[-_ .:])/i);
+      if(size)short+=' '+size[1].toUpperCase();
+    }
+    return short;
+  }
+  if(/^claude/i.test(id)){const version=id.match(/(?:^|[-_ ])([0-9]+(?:[.-][0-9]+)?)(?:[-_ ]|$)/);return version?'Claude '+version[1].replace('-','.'):'Claude';}
+  const known=id.match(/^(qwen|gemma|gemini|llama|mistral|deepseek|phi|gpt|command|cohere)/i);
+  if(known)return known[0][0].toUpperCase()+known[0].slice(1).toLowerCase();
+  const cleaned=id.replace(/[-_]+/g,' ').trim();
+  return cleaned.length>26?cleaned.slice(0,25)+'…':cleaned||'Model';
+}
+function setReplyModelBadge(entry,modelLabel){
+  if(typeof modelLabel!=='string'||!modelLabel.trim())return;
+  const full=modelLabel.trim().slice(0,200);
+  let badge=entry.badge;
+  if(!badge){badge=entry.badge=document.createElement('span');badge.className='caption-model';entry.heading.append(badge);}
+  badge.textContent=compactModelLabel(full);badge.title=full;badge.setAttribute('aria-label',full);
+  entry.row.dataset.model='true';
+}
 function append(role, value, speakerName, modelLabel) {
   if (typeof value !== 'string' || !value.trim()) return;
   const row = document.createElement('li');
@@ -600,24 +654,25 @@ function append(role, value, speakerName, modelLabel) {
   ui['live-caption-speaker'].textContent=speaker.textContent;
   ui['live-caption-text'].textContent=value.trim().slice(0,8000);
   const text = document.createElement('span');
-  text.textContent = value.trim().slice(0, 8000);
-  if(role==='soulbot'&&typeof modelLabel==='string'&&modelLabel.trim()){
-    row.dataset.model='true';
-    const badge=document.createElement('span');badge.className='caption-model';badge.textContent=modelLabel.trim().slice(0,200);badge.title=badge.textContent;row.append(speaker,text,badge);
-  }else row.append(speaker, text);
+  text.className='caption-message';
+  const heading=document.createElement('span');heading.className='caption-heading';heading.append(speaker);
+  const entry={row,heading,speaker,text,renderedText:''};
+  setCaptionText(entry,value.trim(),role==='soulbot');
+  if(role==='soulbot')setReplyModelBadge(entry,modelLabel);
+  row.append(heading,text);
   ui['transcript-list'].append(row);
   while (ui['transcript-list'].childElementCount > 500) ui['transcript-list'].firstElementChild.remove();
   ui['transcript-empty'].hidden = true;
   ui.clear.disabled = false;
   if(captionFollow)scrollCaptionLatest(true);
-  return {row,speaker,text};
+  return entry;
 }
 function removeLiveEntry(entry){
   if(!entry)return;
   entry.row.remove?.();entry.text.textContent='';
   const list=ui['transcript-list'],latest=list.lastElementChild;
   ui['transcript-empty'].hidden=!!list.childElementCount;ui.clear.disabled=!list.childElementCount;
-  ui['live-caption-speaker'].textContent=latest?.children?.[0]?.textContent||'Live captions';
+  ui['live-caption-speaker'].textContent=latest?.children?.[0]?.children?.[0]?.textContent||'Live captions';
   ui['live-caption-text'].textContent=latest?.children?.[1]?.textContent||'Completed phrases will appear here.';
 }
 function liveReply(turn,{finalText,modelLabel,interrupted=false}={}){
@@ -632,16 +687,9 @@ function liveReply(turn,{finalText,modelLabel,interrupted=false}={}){
   }
   if(!entry)entry=turn.captionEntry=append('soulbot',text,undefined,turn.modelLabel);
   if(!entry)return;
-  entry.text.textContent=text.slice(0,8000);
+  setCaptionText(entry,text,!interrupted);
   entry.row.dataset.interrupted=String(interrupted);
-  if(turn.modelLabel&&!entry.badge){
-    // append() may already have supplied the badge on its first insertion.
-    const existing=Array.from(entry.row.children||[]).find(child=>child.className==='caption-model');
-    const badge=existing||document.createElement('span');
-    badge.className='caption-model';badge.textContent=turn.modelLabel.slice(0,200);badge.title=badge.textContent;
-    if(!existing)entry.row.append(badge);
-    entry.badge=badge;entry.row.dataset.model='true';
-  }
+  setReplyModelBadge(entry,turn.modelLabel);
   ui['live-caption-text'].textContent=entry.text.textContent;
   if(captionFollow)scrollCaptionLatest();
 }

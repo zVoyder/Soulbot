@@ -7,10 +7,12 @@ const path=require('node:path');
 const sources=['tauri-bridge.js','renderer.js'].map(file=>fs.readFileSync(path.join(__dirname,'..','web',file),'utf8'));
 
 class Element extends EventTarget {
-  value='default'; id=''; textContent=''; dataset={}; children=[]; parentElement={scrollHeight:1};
+  value='default'; id=''; _text=''; dataset={}; children=[]; parentElement={scrollHeight:1};
+  get textContent(){return this.children.length?this.children.map(n=>n.textContent??String(n)).join(''):this._text;}
+  set textContent(value){this._text=String(value??'');this.children=[];}
   attrs={};style={setProperty(){}};
   setAttribute(key,value){this.attrs[key]=String(value);}
-  replaceChildren(...n){this.children=n}
+  replaceChildren(...n){this.children=n;this._text='';}
   get childElementCount(){return this.children.length}
   append(...n){this.children.push(...n)}
 }
@@ -477,10 +479,13 @@ test('live reply caption follows actual phrase playback and drops unplayed suffi
   shell.calls.playing.dispatchEvent(new Event('playing'));await ticks();
   assert.equal(el.get('transcript-list').children.length,1);
   assert.equal(el.get('transcript-list').children[0].children[1].textContent,'First spoken sentence.');
+  const firstWord=el.get('transcript-list').children[0].children[1].children[0];
+  assert.equal(firstWord.className,'caption-word-reveal');
   sendPacket(shell,id,1,.4,100,false);await ticks();
   shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
   shell.calls.playing.dispatchEvent(new Event('playing'));await ticks();
   assert.match(el.get('transcript-list').children[0].children[1].textContent,/Second unheard/);
+  assert.equal(el.get('transcript-list').children[0].children[1].children[0],firstWord);
   shell.frames(voicedSamples(512,.08),24);await ticks();
   assert.equal(el.get('transcript-list').children[0].children[1].textContent,'First spoken sentence.');
   assert.ok(shell.commands.some(([cmd,body])=>cmd==='talk_interrupt'&&body.requestId===id&&body.playedThrough===1));
@@ -966,8 +971,13 @@ test('captions show the response source on its own row, not on user words',()=>{
   vm.runInContext("append('user','Ciao');append('soulbot','Buongiorno!',undefined,'Groq · openai/gpt-oss-120b');",shell.sandbox);
   const rows=shell.elements.get('transcript-list').children;
   assert.equal(rows[0].children.length,2);
-  assert.equal(rows[1].children.length,3);
-  assert.equal(rows[1].children[2].textContent,'Groq · openai/gpt-oss-120b');
+  assert.equal(rows[1].children.length,2);
+  assert.equal(rows[1].children[0].children[1].textContent,'GPT-OSS 120B');
+  assert.equal(rows[1].children[0].children[1].title,'Groq · openai/gpt-oss-120b');
+  assert.equal(vm.runInContext("compactModelLabel('Gemini · gemini-3.5-flash-lite')",shell.sandbox),'Gemini 3.5');
+  assert.equal(vm.runInContext("compactModelLabel('Cloudflare · @cf/google/gemma-4-26b-a4b-it')",shell.sandbox),'Gemma 4');
+  assert.equal(vm.runInContext("compactModelLabel('Local · qwen3.5-4b-q4_k_m')",shell.sandbox),'Qwen 3.5 4B');
+  assert.equal(vm.runInContext("compactModelLabel('Local · qwen3.5-9b-q4_k_m')",shell.sandbox),'Qwen 3.5 9B');
   assert.equal(rows[1].dataset.model,'true');
 });
 

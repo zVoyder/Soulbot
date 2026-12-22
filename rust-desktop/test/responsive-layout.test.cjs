@@ -83,13 +83,13 @@ test('all visible companion headings and navigation use Companion terminology wi
   assert.doesNotMatch(html,/<[^>]+aria-label="[^"]*\bcharacters?\b[^"]*"/i);
 });
 
-test('model badges share a fixed right edge without introducing a message grid column',()=>{
-  assert.match(css,/\.caption-entries li\[data-model="true"\]\{position:relative;\}/);
-  assert.doesNotMatch(css,/\.caption-entries li\[data-model="true"\]\{[^}]*grid-template-columns/);
-  assert.match(css,/\.caption-entries \.caption-model\{position:absolute;right:6px;top:0;/);
-  assert.match(css,/\.caption-entries \.caption-model::after\{[^}]*position:absolute;right:0;/);
+test('model metadata stays inside centered speaker heading, never steals message width',()=>{
+  assert.match(css,/\.caption-entries li>\.caption-heading\{grid-column:1;grid-row:1;display:grid;grid-template-columns:minmax\(0,1fr\) minmax\(0,max-content\) minmax\(0,1fr\);align-items:center/);
+  assert.match(css,/\.caption-entries \.caption-heading>\.role\{grid-column:2;grid-row:1;/);
+  assert.match(css,/\.caption-entries li>\.caption-message\{grid-column:1;grid-row:2;width:min\(100%,720px\);min-width:0;text-align:center/);
+  assert.match(css,/\.caption-entries \.caption-model::before\{[^}]*width:4px;height:4px/);
+  assert.doesNotMatch(css,/\.caption-entries li\[data-model="true"\][^{]*\{[^}]*padding-right/);
 });
-
 
 test('live transcript restores upper fade even before the list overflows',()=>{
   assert.match(css,/#screen-talk \.caption-scroll\[data-follow="true"\]\{[^}]*mask-image:linear-gradient\(to bottom,transparent 0%,#000 29%,#000 100%\)/);

@@ -930,13 +930,25 @@ body { min-width:0; }
 .cloud-free-toggle input[type="checkbox"]{width:16px;height:16px;flex:0 0 16px;min-width:16px;max-width:16px;margin:0;padding:0;accent-color:var(--accent)}
 @media (max-width:440px){.cloud-mode-row{grid-template-columns:1fr;gap:8px}.cloud-mode-row .cloud-free-toggle{min-height:32px}}
 
-/* Keep the original one-column message layout; model metadata is a fixed
-   right-edge overlay of the speaker header, never a second text column. */
-.caption-entries li[data-model="true"]{position:relative;}
-.caption-entries li[data-model="true"]>.role{padding-right:min(46%,180px);overflow-wrap:anywhere;}
-.caption-entries .caption-model{position:absolute;right:6px;top:0;max-width:min(46%,180px);padding-right:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:.66rem;font-weight:550;color:#a6bcaf;letter-spacing:.015em;text-align:right;line-height:1.55;}
-.caption-entries .caption-model::after{content:"";position:absolute;right:0;top:50%;transform:translateY(-50%);width:6px;height:6px;border-radius:50%;background:#a6e9c2;}
-@media (max-width:480px){.caption-entries .caption-model{max-width:min(46%,128px);font-size:.62rem;}.caption-entries li[data-model="true"]>.role{padding-right:min(46%,128px);}}
+/* Small model identity beside the speaker, in the same centered heading.
+   The body stays on its own centered line and never reserves badge width. */
+.caption-entries li{
+  display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto;
+  justify-items:center;row-gap:4px;
+}
+.caption-entries li>.caption-heading{grid-column:1;grid-row:1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,max-content) minmax(0,1fr);align-items:center;column-gap:6px;width:min(100%,720px);min-width:0;text-align:center;}
+.caption-entries .caption-heading>.role{grid-column:2;grid-row:1;min-width:0;padding:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:center;}
+.caption-entries li>.caption-message{grid-column:1;grid-row:2;width:min(100%,720px);min-width:0;text-align:center;overflow-wrap:anywhere;}
+.caption-entries .caption-heading>.caption-model{
+  grid-column:3;grid-row:1;justify-self:start;display:inline-flex;align-items:center;gap:4px;position:relative;
+  max-width:min(100%,155px);min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  font-size:.62rem;font-weight:500;color:#95b4a2;letter-spacing:.015em;line-height:1.55;
+}
+.caption-entries .caption-model::before{content:"";flex:none;width:4px;height:4px;border-radius:50%;background:#a6e9c2;}
+.caption-message .caption-word-reveal{animation:caption-word-soft-in .24s ease-out both;animation-delay:var(--caption-word-delay,0ms);}
+@keyframes caption-word-soft-in{from{opacity:0;filter:blur(2px);}to{opacity:1;filter:blur(0);}}
+@media(prefers-reduced-motion:reduce){.caption-message .caption-word-reveal{animation:none;filter:none;opacity:1;}}
+
 
 .cloud-provider-header{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;}
 .cloud-provider-badge{font-size:.72rem;display:inline-flex;align-items:center;gap:6px;color:#93a69c;}
@@ -977,3 +989,15 @@ body { min-width:0; }
 #screen-talk .voice-orb[data-shader-ready="true"] .voice-aura-canvas{opacity:1;}
 #screen-talk .voice-orb[data-shader-ready="true"] .voice-glow,#screen-talk .voice-orb[data-shader-ready="true"] .aura-ring{display:none;animation-play-state:paused;}
 #screen-talk .voice-orb[data-aura-paused="true"] .voice-glow,#screen-talk .voice-orb[data-aura-paused="true"] .voice-glow::before,#screen-talk .voice-orb[data-aura-paused="true"] .voice-glow::after,#screen-talk .voice-orb[data-aura-paused="true"] .aura-ring{animation-play-state:paused!important;}
+
+/* An opaque white GPU surface must never show through; the fallback is a
+   cohesive spherical light using the same single-square avatar geometry. */
+#screen-talk .voice-aura-canvas{background:transparent;clip-path:circle(49.5% at 50% 50%);}
+#screen-talk .voice-glow{
+  inset:10%;border-radius:50%;
+  background:radial-gradient(ellipse at 29% 24%,color-mix(in srgb,var(--voice-tint) 75%,transparent),transparent 42%),radial-gradient(ellipse at 68% 68%,color-mix(in srgb,var(--voice-tint) 44%,transparent),transparent 57%),radial-gradient(circle at 44% 34%,#294d42,#11261d 84%);
+  box-shadow:0 0 17px color-mix(in srgb,var(--voice-tint) 28%,transparent);
+  transform:scale(calc(1 + var(--voice-level)*.07));
+}
+#screen-talk .voice-glow::before{opacity:.34;mask-image:radial-gradient(circle,#000 20%,#000 64%,transparent 73%);}
+#screen-talk .voice-glow::after,#screen-talk .aura-ring{display:none;}
