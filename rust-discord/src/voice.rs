@@ -228,6 +228,29 @@ impl VoiceEndpoint {
         }
         ctrl.connected = None;
     }
+    /// Start a completed audio block only while the exact captured consent
+    /// generation is still valid. Re-check under the same session lock used
+    /// by revocation, after acquiring the call lock.
+    pub(crate) async fn play_authorized(
+        &self, frame:&VoiceFrame, cancelled:&std::sync::atomic::AtomicBool, uses_recent:bool,
+        track:songbird::tracks::Track,
+    )->Option<songbird::tracks::TrackHandle>{
+        use std::sync::atomic::Ordering;
+        if !Arc::ptr_eq(&frame.sessions,&self.sessions){return None;}
+        let route=frame.route();
+        let call=self.manager.get(GuildId::new(route.channel.guild))?;
+        let mut call=call.lock().await;
+        let mut session=self.sessions.lock().ok()?;
+        if cancelled.load(Ordering::Acquire)||session.closing||session.route!=Some(route)
+            ||!session.entries.get(&frame.speaker).is_some_and(|entry|entry.stamp==frame.stamp)
+            ||session.consent(route,frame.speaker)==VoiceConsent::None
+            ||call.current_channel().map(|channel|channel.0.get())!=Some(route.channel.channel){return None;}
+        if uses_recent{
+            session.refresh_social(Instant::now());
+            if !session.social.single_member(route,frame.speaker){return None;}
+        }
+        Some(call.play(track))
+    }
     pub async fn play(
         &self,
         route: VoiceRoute,
