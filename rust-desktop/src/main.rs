@@ -345,6 +345,11 @@ impl TalkRuntime for DesktopVoiceRuntime {
         self.reply_for_request(messages, &prompt.content, cancel)
     }
 
+    fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
+        let prompt=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Talk could not find the current user turn.")?;
+        self.stream_for_request(messages,&prompt.content,cancel,emit)
+    }
+
     fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         match &self.voice {
             VoiceSynthesis::Piper(config)=>config.synthesize(text,cancel).map_err(|e|e.to_string()),

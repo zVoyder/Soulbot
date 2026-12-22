@@ -1,0 +1,7 @@
+# Hash-pinned metadata must remain byte-identical across builder platforms.
+tools/locks/*.json text eol=lf
+models/*.json text eol=lf
+tools/vendor/*.whl binary
+tools/*.py text eol=lf
+tools/native-qwentts/*.cpp text eol=lf
+tools/native-qwentts/CMakeLists.txt text eol=lf
