@@ -114,6 +114,10 @@ fn streaming_speaks_a_complete_phrase_before_model_finishes() {
             emit("This is the first ")?;
             assert!(!self.emitted.load(Ordering::Acquire));
             emit("spoken sentence. ")?;
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+            while !self.emitted.load(Ordering::Acquire)&&std::time::Instant::now()<deadline{
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
             assert!(self.emitted.load(Ordering::Acquire));
             emit("Another sentence.")?;
             Ok("This is the first spoken sentence. Another sentence.".into())
@@ -159,4 +163,39 @@ fn actual_subphrase_audio_is_emitted_as_generated_and_cancelled_immediately(){
         count+=1;runtime.sent.store(true,Ordering::Release);coordinator.interrupt("interrupt");Ok(())
     });
     assert!(result.is_err());assert_eq!(count,1);assert!(!runtime.completed.load(Ordering::Acquire));
+}
+
+
+#[test]
+fn generation_continues_while_cpu_speech_is_in_progress(){
+    struct Parallel{voice_started:AtomicBool,second_generated:AtomicBool}
+    fn wait(flag:&AtomicBool)->Result<(),String>{
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        while !flag.load(Ordering::Acquire){
+            if std::time::Instant::now()>deadline{return Err("Parallel pipeline timed out.".into());}
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(())
+    }
+    impl TalkRuntime for Parallel{
+        fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok("test".into())}
+        fn reply(&self,_:&[ChatMessage],_:&AtomicBool)->Result<String,String>{panic!("batch path")}
+        fn reply_stream(&self,_:&[ChatMessage],_:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
+            emit("This is the first sentence. ")?;
+            wait(&self.voice_started)?;
+            emit("This is the second sentence.")?;
+            self.second_generated.store(true,Ordering::Release);
+            Ok("This is the first sentence. This is the second sentence.".into())
+        }
+        fn synthesize(&self,text:&str,_:&AtomicBool)->Result<Vec<u8>,String>{
+            if text.contains("first"){self.voice_started.store(true,Ordering::Release);wait(&self.second_generated)?;}
+            Ok(wave())
+        }
+    }
+    let runtime=Parallel{voice_started:AtomicBool::new(false),second_generated:AtomicBool::new(false)};
+    let coordinator=TalkCoordinator::new();
+    let mut sequences=Vec::new();
+    let reply=coordinator.talk_streaming(&runtime,"parallel",&wave(),"",|_,_|{},&mut |seq,_|{sequences.push(seq);Ok(())}).unwrap();
+    assert_eq!(sequences,vec![0,1]);
+    assert_eq!(reply.reply,"This is the first sentence. This is the second sentence.");
 }

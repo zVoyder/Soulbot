@@ -17,7 +17,7 @@ let automaticSensitivity=getSelection('mic-auto-sensitivity')!=='disabled';
 let sensitivity=Number(getSelection('mic-sensitivity'));
 if(!Number.isFinite(sensitivity)||sensitivity<0||sensitivity>100)sensitivity=65;
 let noiseSuppression=getSelection('noise-suppression')!=='disabled';
-const speechLanguages=new Set(['auto','it','en','de','fr','es','pt','ru','ja','zh','ko','ar','hi','nl','pl','tr','sv','ro','cs','el']);
+const speechLanguages=new Set(['auto','it','en','de','fr','es','pt','ru','ja','zh','ko','ar','hi','nl','pl','tr','sv','ro','cs','el','yue','id','th','vi','ms','da','fi','fil','fa','hu','mk']);
 let speechLanguage=speechLanguages.has(getSelection('speech-language'))?getSelection('speech-language'):'auto';
 ui['speech-language'].value=speechLanguage;
 ui['speech-language'].addEventListener('change',()=>{

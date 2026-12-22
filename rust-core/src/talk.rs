@@ -156,7 +156,6 @@ impl TalkCoordinator {
             self.verify(&job)?;
             notify(TalkStage::Thinking,&transcript);
             if let Some(emit)=emit.as_deref_mut(){
-                let mut pending=String::new();
                 let mut delivered=String::new();
                 let mut synth=|text:&str|->Result<(),String>{
                     let text=text.trim();
@@ -181,19 +180,62 @@ impl TalkCoordinator {
                     delivered.push_str(text);
                     Ok(())
                 };
-                runtime.reply_stream(&prompt,job.flags(),&mut |delta|{
-                    self.verify(&job).map_err(|e|e.to_string())?;
-                    pending.push_str(delta);
-                    // Speak a natural phrase, not each token. A long sentence is
-                    // cut at a whitespace boundary rather than delaying all output.
-                    while let Some(end)=phrase_boundary(&pending){
-                        let tail=pending.split_off(end);
-                        synth(&pending)?;
-                        pending=tail;
-                    }
+                // Generate text on its own worker, while the caller synthesizes
+                // and emits audio. Bounded phrase buffering avoids exhausting
+                // memory when the GPU LLM is faster than the CPU voice engine.
+                let pipeline_cancel=AtomicBool::new(false);
+                let (sender,receiver)=std::sync::mpsc::sync_channel::<String>(4);
+                std::thread::scope(|scope|->Result<(),TalkError>{
+                    let job_ref=&job;
+                    let cancel=&pipeline_cancel;
+                    let prompt_ref=&prompt;
+                    let producer=scope.spawn(move||->Result<(),String>{
+                        let enqueue=|mut phrase:String|->Result<(),String>{
+                            loop {
+                                self.verify(job_ref).map_err(|e|e.to_string())?;
+                                if cancel.load(Ordering::Acquire){return Err("Speech pipeline cancelled.".into());}
+                                match sender.try_send(phrase){
+                                    Ok(())=>return Ok(()),
+                                    Err(std::sync::mpsc::TrySendError::Full(value))=>{
+                                        phrase=value;std::thread::sleep(std::time::Duration::from_millis(8));
+                                    }
+                                    Err(std::sync::mpsc::TrySendError::Disconnected(_))=>return Err("Speech pipeline stopped.".into()),
+                                }
+                            }
+                        };
+                        let mut pending=String::new();
+                        runtime.reply_stream(prompt_ref,cancel,&mut |delta|{
+                            self.verify(job_ref).map_err(|e|e.to_string())?;
+                            pending.push_str(delta);
+                            while let Some(end)=phrase_boundary(&pending){
+                                let tail=pending.split_off(end);
+                                enqueue(std::mem::replace(&mut pending,tail))?;
+                            }
+                            Ok(())
+                        })?;
+                        if !pending.trim().is_empty(){enqueue(pending)?;}
+                        Ok(())
+                    });
+                    let consumed=(||->Result<(),TalkError>{
+                        loop {
+                            self.verify(&job)?;
+                            match receiver.recv_timeout(std::time::Duration::from_millis(12)){
+                                Ok(phrase)=>synth(&phrase).map_err(TalkError::Engine)?,
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{},
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected)=>break,
+                            }
+                        }
+                        Ok(())
+                    })();
+                    // A playback or cancellation failure must also stop the
+                    // producer, even during the next network read.
+                    if consumed.is_err(){pipeline_cancel.store(true,Ordering::Release);}
+                    drop(receiver);
+                    let generated=producer.join().map_err(|_|TalkError::Engine("Local reply worker stopped.".into()))?;
+                    consumed?;
+                    generated.map_err(TalkError::Engine)?;
                     Ok(())
-                }).map_err(TalkError::Engine)?;
-                synth(&pending).map_err(TalkError::Engine)?;
+                })?;
                 self.verify(&job)?;
                 return Ok(TalkReply{transcript,reply:delivered,wav:Vec::new()});
             }

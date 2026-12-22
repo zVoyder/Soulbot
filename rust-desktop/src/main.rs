@@ -259,21 +259,25 @@ struct DesktopVoiceRuntime {
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct SpeechLanguage {whisper:&'static str,qwen:&'static str}
+struct SpeechLanguage {whisper:&'static str,qwen:&'static str,native:&'static str}
 fn local_speech_language(value:Option<&str>)->Result<Option<SpeechLanguage>,String>{
-    let pair=match value.unwrap_or("auto"){
+    let (whisper,qwen,native)=match value.unwrap_or("auto"){
         ""|"auto"=>return Ok(None),
-        "it"=>("it","Italian"),"en"=>("en","English"),"de"=>("de","German"),
-        "fr"=>("fr","French"),"es"=>("es","Spanish"),"pt"=>("pt","Portuguese"),
-        "ru"=>("ru","Russian"),"ja"=>("ja","Japanese"),"zh"=>("zh","Chinese"),
-        "ko"=>("ko","Korean"),"ar"=>("ar","Arabic"),"hi"=>("hi","Hindi"),
-        "nl"=>("nl","Dutch"),"pl"=>("pl","Polish"),"tr"=>("tr","Turkish"),
-        "sv"=>("sv","Swedish"),"ro"=>("ro","Romanian"),"cs"=>("cs","Czech"),
-        "el"=>("el","Greek"),"uk"=>return Err("Use Automatic for this speech language.".into()),
-        _=>return Err("Choose a supported speech recognition language.".into())
+        "it"=>("it","Italian","it"),"en"=>("en","English","en"),"de"=>("de","German","de"),
+        "fr"=>("fr","French","fr"),"es"=>("es","Spanish","es"),"pt"=>("pt","Portuguese","pt"),
+        "ru"=>("ru","Russian","ru"),"ja"=>("ja","Japanese","ja"),"zh"=>("zh","Chinese","zh"),
+        "ko"=>("ko","Korean","ko"),"ar"=>("ar","Arabic","ar"),"hi"=>("hi","Hindi","hi"),
+        "nl"=>("nl","Dutch","nl"),"pl"=>("pl","Polish","pl"),"tr"=>("tr","Turkish","tr"),
+        "sv"=>("sv","Swedish","sv"),"ro"=>("ro","Romanian","ro"),"cs"=>("cs","Czech","cs"),
+        "el"=>("el","Greek","el"),"yue"=>("yue","Cantonese","yue"),"id"=>("id","Indonesian","id"),
+        "th"=>("th","Thai","th"),"vi"=>("vi","Vietnamese","vi"),"ms"=>("ms","Malay","ms"),
+        "da"=>("da","Danish","da"),"fi"=>("fi","Finnish","fi"),"fil"=>("tl","Filipino","fil"),
+        "fa"=>("fa","Persian","fa"),"hu"=>("hu","Hungarian","hu"),"mk"=>("mk","Macedonian","mk"),
+        _=>return Err("Choose a supported speech recognition language or Automatic.".into())
     };
-    Ok(Some(SpeechLanguage{whisper:pair.0,qwen:pair.1}))
+    Ok(Some(SpeechLanguage{whisper,qwen,native}))
 }
+
 enum Transcriber { Whisper(WhisperConfig), Qwen{worker:QwenSpeechWorker,language:Option<&'static str>}, Native{runtime:LlamaRuntime,language:Option<&'static str>} }
 enum VoiceSynthesis {
     Piper(PiperConfig),
@@ -393,17 +397,34 @@ impl DesktopVoiceRuntime {
         Ok(LlamaConfig{executable:self.llama_path.clone(),accelerated_executable:self.llama_accelerated.clone(),model,model_id:id.into(),context_size:Some(4096),thinking:false})
     }
     fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
-        match &self.transcriber{
-            Transcriber::Qwen{worker,..}=>worker.warm(cancel).map_err(|e|e.to_string())?,
-            Transcriber::Native{runtime,..}=>runtime.warm(cancel).map_err(|e|e.to_string())?,
-            Transcriber::Whisper(_)=>{},
-        }
-        // Warm the voice before GPU-fit LLM allocation so its actual persistent
-        // VRAM reservation remains visible to llama-server's device fitter.
-        if let VoiceSynthesis::Native(voice)=&self.voice{voice.warm(cancel)?;}
-        if let VoiceSynthesis::Qwen{worker,..}|VoiceSynthesis::Clone{worker,..}=&self.voice {
-            worker.warm(cancel).map_err(|e|e.to_string())?;
-        }
+        let warm_asr=||->Result<(),String>{
+            match &self.transcriber{
+                Transcriber::Qwen{worker,..}=>worker.warm(cancel).map_err(|e|e.to_string()),
+                Transcriber::Native{runtime,..}=>runtime.warm(cancel).map_err(|e|e.to_string()),
+                Transcriber::Whisper(_)=>Ok(()),
+            }
+        };
+        let warm_voice=||->Result<(),String>{
+            if let VoiceSynthesis::Native(voice)=&self.voice{voice.warm(cancel)?;}
+            if let VoiceSynthesis::Qwen{worker,..}|VoiceSynthesis::Clone{worker,..}=&self.voice{
+                worker.warm(cancel).map_err(|e|e.to_string())?;
+            }
+            Ok(())
+        };
+        // Qualified native ASR on GPU and independently qualified CPU speech
+        // can initialize concurrently. Keep CPU-only providers serial to
+        // avoid competing for memory bandwidth. GPU-fit LLM always starts
+        // after both allocations have settled.
+        if option_env!("SOULBOT_NATIVE_ASR_VULKAN_TESTED")==Some("1")&&
+            option_env!("SOULBOT_NATIVE_QWENTTS_VULKAN_TESTED")!=Some("1")&&
+            matches!(&self.transcriber,Transcriber::Native{..}){
+            std::thread::scope(|scope|{
+                let asr=scope.spawn(warm_asr);
+                let voice=warm_voice();
+                let asr=asr.join().map_err(|_|"Local ASR warm-up stopped.".to_owned())?;
+                asr?;voice
+            })?;
+        }else{warm_asr()?;warm_voice()?;}
         self.router.warm(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)?;
         Ok(())
     }
@@ -540,7 +561,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
             executable:llama_executable.clone(),
             accelerated_executable:if option_env!("SOULBOT_NATIVE_ASR_VULKAN_TESTED")==Some("1"){llama_accelerated.clone()}else{None},
             model:pack.primary_model,model_id:pack.id,context_size:Some(4096),thinking:false};
-        Transcriber::Native{runtime:LlamaRuntime::new_audio(config,projector).map_err(|e|e.to_string())?,language:speech_language.map(|l|l.whisper)}
+        Transcriber::Native{runtime:LlamaRuntime::new_audio(config,projector).map_err(|e|e.to_string())?,language:speech_language.map(|l|l.native)}
     }else{match (qwen_worker,whisper_model){
         (Some(worker),None)=>Transcriber::Qwen{worker,language:speech_language.map(|l|l.qwen)},
         (None,Some(model))=>Transcriber::Whisper(WhisperConfig{executable:whisper_executable,model,
@@ -1617,7 +1638,7 @@ mod speech_language_tests {
     use super::*;
     #[test]
     fn language_selection_is_allowlisted_and_matches_both_engines(){
-        assert_eq!(local_speech_language(Some("it")).unwrap(),Some(SpeechLanguage{whisper:"it",qwen:"Italian"}));
+        assert_eq!(local_speech_language(Some("it")).unwrap(),Some(SpeechLanguage{whisper:"it",qwen:"Italian",native:"it"}));
         assert_eq!(local_speech_language(Some("auto")).unwrap(),None);
         assert_eq!(local_speech_language(None).unwrap(),None);
         assert!(local_speech_language(Some("it --model other.gguf")).is_err());
