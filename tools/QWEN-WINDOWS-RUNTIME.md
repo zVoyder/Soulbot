@@ -149,3 +149,20 @@ resamples 24 kHz to 16 kHz, uses only local files and offline environment flags,
 and exercises both explicit and automatic language modes. A Linux repeat with
 the helper took 11.680 s to warm, 3.190 s explicit recognition and 3.583 s
 automatic; the known synthetic Italian phrase matched exactly in both.
+
+### Native Windows compact ASR qualification progress
+
+The full 94-wheel candidate was staged on Windows with the exact CPython embed
+archive and slim metadata; candidate manifest SHA-256
+`fa317419f1489bc2d9282ad272f91010b0dad2829b11466d2be070d9d5267019`.
+Every one of the nine model files matched its pin (1,880,618,159 bytes combined).
+An initial isolated warm failed because Windows `getpass.getuser()` was called
+by TorchInductor with no username under the cleared environment. The corrected
+host uses a synthetic process-local username, private JIT/cache directories,
+and does not inherit the user's identity. With the corrected scratch environment
+and `-I -u -B`, actual native Windows compact ASR warmed in 13.669 s, then
+recognized the synthetic 3.92-second Italian phrase exactly in 2.938 s (explicit)
+and 3.610 s (automatic), under concurrent build load. The manifest file remained
+unchanged; its complete sealed tree must also be verified before trusting it.
+The real Rust host example `qwen_asr_smoke` tests the same isolated launch path
+with a mono 16 kHz WAV; it is not a substitute for installer or live capture QA.
