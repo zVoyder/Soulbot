@@ -38,18 +38,39 @@ test('cloud panel uses masked inline input and narrowly scoped native save',asyn
 });
 test('cloud mode asks native dialog, never includes a configuration payload',()=>{
   const shell=fixture();
-  shell.get('cloud-mode-select').value='automatic';shell.get('cloud-mode-select').dispatchEvent(new Event('change'));
+  shell.get('cloud-mode-auto').dispatchEvent(new Event('click'));
   assert.equal(shell.navigation[0],'https://tauri.localhost/cloud-dialog/automatic');
   assert.ok(!shell.navigation[0].includes('?'));
 });
 
-test('AI mode and cloud budget update separately and only configured providers can be selected',()=>{
+test('two AI mode buttons show the active mode and keep provider controls independent',()=>{
   const shell=fixture();shell.settings.providers[0].enabled=true;
   shell.listener.get('soulbot:cloud-state')({payload:{settings:{...shell.settings,cloudAutomatic:true,preferredProvider:'groq'},providers:[{provider:'groq',name:'Groq',hasKey:true}],lastRoute:'Groq'}});
-  assert.equal(shell.get('cloud-mode-select').value,'select/groq');
-  assert.ok(shell.get('cloud-mode-select').children.some(e=>e.value==='select/groq'));
-  shell.get('cloud-mode-select').value='local';shell.get('cloud-mode-select').dispatchEvent(new Event('change'));
+  assert.match(shell.get('cloud-mode-auto').className,/is-active/);
+  assert.doesNotMatch(shell.get('cloud-mode-local').className,/is-active/);
+  shell.get('cloud-mode-local').dispatchEvent(new Event('click'));
   assert.equal(shell.navigation.at(-1),'https://tauri.localhost/cloud-dialog/local');
   shell.get('cloud-billing-select').checked=true;shell.get('cloud-billing-select').dispatchEvent(new Event('change'));
   assert.equal(shell.navigation.at(-1),'https://tauri.localhost/cloud-dialog/free-only');
+});
+
+test('bound providers sort first and enable/disable never collect a key again',()=>{
+  const shell=fixture(),base=shell.settings.providers[0];
+  const settings={...shell.settings,providers:[{...base,provider:'gemini',priority:0,enabled:false},{...base,provider:'groq',priority:2,enabled:false},{...base,provider:'cloudflare',priority:3,enabled:true}]};
+  shell.listener.get('soulbot:cloud-state')({payload:{settings,providers:[{provider:'groq',hasKey:true},{provider:'gemini',hasKey:false},{provider:'cloudflare',hasKey:true}]}});
+  const cards=shell.get('cloud-provider-list').children;
+  assert.match(cards[0].className,/active/);assert.match(cards[1].className,/bound/);assert.match(cards[2].className,/unbound/);
+  descendants(cards[0]).find(e=>e.textContent==='Disable').dispatchEvent(new Event('click'));
+  descendants(cards[1]).find(e=>e.textContent==='Enable').dispatchEvent(new Event('click'));
+  assert.deepEqual(shell.navigation,['https://tauri.localhost/cloud-dialog/disable/cloudflare','https://tauri.localhost/cloud-dialog/enable/groq']);
+  assert.equal(shell.invocations.length,0);
+});
+
+test('parallel requests checkbox persists independently of Free only and mode',()=>{
+  const shell=fixture();shell.listener.get('soulbot:cloud-state')({payload:{settings:{...shell.settings,raceFree:false},providers:[]}});
+  assert.equal(shell.get('cloud-race-select').checked,false);
+  shell.get('cloud-race-select').checked=true;shell.get('cloud-race-select').dispatchEvent(new Event('change'));
+  assert.equal(shell.navigation.at(-1),'https://tauri.localhost/cloud-dialog/race-on');
+  shell.get('cloud-race-select').checked=false;shell.get('cloud-race-select').dispatchEvent(new Event('change'));
+  assert.equal(shell.navigation.at(-1),'https://tauri.localhost/cloud-dialog/race-off');
 });

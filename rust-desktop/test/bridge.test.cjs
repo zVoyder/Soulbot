@@ -857,3 +857,14 @@ test('overlapping speech never starts redundant preview or speculative pause ASR
   assert.equal(during.filter(([cmd,body])=>cmd==='asr_prepare'&&!body.verifyInterruption).length,0);
   assert.equal(during.filter(([cmd,body])=>cmd==='asr_prepare'&&body.verifyInterruption).length,1);
 });
+
+
+test('captions show the response source on its own row, not on user words',()=>{
+  const shell=preview(async()=>undefined);
+  vm.runInContext("append('user','Ciao');append('soulbot','Buongiorno!',undefined,'Groq · openai/gpt-oss-120b');",shell.sandbox);
+  const rows=shell.elements.get('transcript-list').children;
+  assert.equal(rows[0].children.length,2);
+  assert.equal(rows[1].children.length,3);
+  assert.equal(rows[1].children[2].textContent,'Groq · openai/gpt-oss-120b');
+  assert.equal(rows[1].dataset.model,'true');
+});

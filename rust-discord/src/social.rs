@@ -5,7 +5,7 @@ use std::{collections::{BTreeMap,BTreeSet},time::{Duration,Instant}};
 
 const MAX_HUMANS:usize=3;
 const MAX_KNOWN:usize=256;
-const QUIET:Duration=Duration::from_secs(2);
+const QUIET:Duration=Duration::from_millis(800);
 const JOIN_WINDOW:Duration=Duration::from_secs(35);
 const ROOM_COOLDOWN:Duration=Duration::from_secs(30);
 const PERSON_COOLDOWN:Duration=Duration::from_secs(90);
@@ -28,14 +28,13 @@ struct Room {
     changed:Instant,
     activity:Instant,
     epoch:u64,
-    observed_once:bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct QuietGroup {
     pub epoch: u64,
     activity: Instant,
 }
-const GROUP_QUIET: Duration = Duration::from_millis(450);
+const GROUP_QUIET: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
 pub(crate) struct SocialState {
@@ -50,8 +49,7 @@ impl SocialState {
     pub fn observe(&mut self,route:VoiceRoute,members:Option<BTreeSet<Snowflake>>,now:Instant){
         let members=members.filter(|set|!set.is_empty()&&set.len()<=MAX_HUMANS&&!set.contains(&0));
         if self.room.as_ref().is_none_or(|r|r.route!=route){
-            let observed_once=members.is_some();
-            self.room=Some(Room{route,pending:members.clone().unwrap_or_default(),members,greeted:BTreeSet::new(),changed:now,activity:now,epoch:1,observed_once});
+            self.room=Some(Room{route,pending:members.clone().unwrap_or_default(),members,greeted:BTreeSet::new(),changed:now,activity:now,epoch:1});
             return;
         }
         let room=self.room.as_mut().unwrap();
@@ -63,10 +61,12 @@ impl SocialState {
         if let Some(set)=members.as_ref(){
             if let Some(previous)=previous.as_ref(){
                 for id in set.difference(previous){if !room.greeted.contains(id){room.pending.insert(*id);}}
-            }else if !room.observed_once{
+            }else{
+                // A transient cache/roster miss is not a permanent denial
+                // for verified, consented newcomers. The greeted set still
+                // prevents repeated openings in the same route.
                 room.pending.extend(set.iter().filter(|id|!room.greeted.contains(id)).copied());
             }
-            room.observed_once=true;
         }else{room.pending.clear();}
         room.members=members;room.changed=now;room.activity=now;
         room.epoch=room.epoch.saturating_add(1);
@@ -90,6 +90,23 @@ impl SocialState {
             room.epoch=room.epoch.saturating_add(1);
         }
     }
+    /// Consent can be restored or granted well after the original join.
+    /// Start a fresh quiet window for a verified, not-yet-greeted member,
+    /// without allowing repeated openings after a rejoin or revoked grant.
+    pub fn consent_activated(&mut self,route:VoiceRoute,account:Snowflake,now:Instant){
+        let Some(room)=self.room.as_mut().filter(|r|r.route==route&&r.members.as_ref().is_some_and(|members|members.contains(&account)))else{return;};
+        if !room.greeted.contains(&account){
+            room.pending.insert(account);
+            room.changed=now;
+        }
+    }
+
+    pub fn completed_turn(&mut self,route:VoiceRoute,account:Snowflake){
+        if let Some(room)=self.room.as_mut().filter(|room|room.route==route){
+            room.pending.remove(&account);room.greeted.insert(account);
+        }
+    }
+
     pub fn invalidate_scope(&mut self, route: VoiceRoute) {
         if let Some(room) = self.room.as_mut().filter(|room| room.route == route) {
             room.epoch = room.epoch.saturating_add(1);
@@ -233,6 +250,33 @@ mod tests {
         social.observe(r,Some(ids(&[1,2,3,4])),now+ROOM_COOLDOWN);
         assert!(social.reserve(now+ROOM_COOLDOWN+QUIET,&ids(&[1,2,3,4])).is_none());
     }
+    #[test]
+    fn delayed_consent_and_transient_unknown_roster_allow_one_safe_opening(){
+        let now=Instant::now();let route=route();let mut social=SocialState::default();
+        social.observe(route,Some(ids(&[11])),now);
+        assert!(social.reserve(now+JOIN_WINDOW+QUIET,&ids(&[])).is_none());
+        let approved=now+JOIN_WINDOW+QUIET*2;
+        social.consent_activated(route,11,approved);
+        social.observe(route,None,approved);
+        social.observe(route,Some(ids(&[11])),approved+Duration::from_millis(10));
+        assert!(social.reserve(approved+QUIET,&ids(&[])).is_none());
+        let ticket=social.reserve(approved+QUIET*2,&ids(&[11])).unwrap();
+        assert_eq!(ticket.kind,GreetingKind::Introduction);
+        assert!(social.allowed(&ticket,&ids(&[11])));
+        social.observe(route,None,approved+QUIET*3);
+        social.observe(route,Some(ids(&[11])),approved+QUIET*4);
+        social.consent_activated(route,11,approved+PERSON_COOLDOWN);
+        assert!(social.reserve(approved+PERSON_COOLDOWN+QUIET,&ids(&[11])).is_none());
+    }
+
+    #[test]
+    fn completed_conversation_does_not_trigger_late_introduction(){
+        let now=Instant::now();let route=route();let mut social=SocialState::default();
+        social.observe(route,Some(ids(&[11])),now);
+        social.completed_turn(route,11);
+        assert!(social.reserve(now+QUIET,&ids(&[11])).is_none());
+    }
+
     #[test]
     fn recognition_is_account_bound_transient_and_newcomer_revokes_ticket(){
         let now=Instant::now();let r=route();let mut social=SocialState::default();

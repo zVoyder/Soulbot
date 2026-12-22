@@ -231,6 +231,8 @@ struct Reply {
     reply: String,
     wav: Vec<u8>,
     chunks: u32,
+    #[serde(rename="modelLabel")]
+    model_label: Option<String>,
     #[serde(rename="endCall")]
     end_call: bool,
 }
@@ -560,6 +562,7 @@ impl NativeVoice{
 }
 
 impl TalkRuntime for DesktopVoiceRuntime {
+    fn generated_model(&self)->Option<String>{soulbot_core::engines::generated_local_model().map(|model|format!("Local · {model}"))}
     fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, String> {
         if let Some(Ok(text))=self.prepared_asr.take_exact(wav,cancel){
             return Ok(speech_guard::filter(text,self.speech_language.map(|l|l.native)));
@@ -904,6 +907,7 @@ struct CaptureRuntime<'a> {
     conversation:Option<(&'a DesktopMemory,&'a ConversationTicket)>,
     person: Option<(&'a DesktopMemory, &'a DesktopPersonRecall)>,
     call_end: &'a AtomicBool,
+    model_label: &'a Mutex<Option<String>>,
 }
 
 impl CaptureRuntime<'_> {
@@ -941,7 +945,8 @@ impl TalkRuntime for CaptureRuntime<'_> {
     fn opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{
         self.check()?;
         let prompt=self.prompt(messages)?;
-        let result=if let Some(cloud)=self.cloud.reply(&prompt,"",cancel)?{cloud}else{self.runtime.reply_for_request(&prompt,"",cancel)?};
+        let (source,result)=if let Some((source,cloud))=self.cloud.reply(&prompt,"",cancel)?{(Some(source),cloud)}else{let text=self.runtime.reply_for_request(&prompt,"",cancel)?;(self.runtime.generated_model(),text)};
+        if let Ok(mut label)=self.model_label.lock(){*label=source;}
         self.check()?;
         Ok(result)
     }
@@ -955,7 +960,8 @@ impl TalkRuntime for CaptureRuntime<'_> {
         self.check()?;
         let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Talk could not find the current user turn.")?;
         let scoped=with_call_intent(self.prompt(messages)?);
-        let raw=if let Some(cloud)=self.cloud.reply(&scoped,&request.content,cancel)?{cloud}else{self.runtime.reply_for_request(&scoped,&request.content,cancel)?};
+        let (source,raw)=if let Some((source,cloud))=self.cloud.reply(&scoped,&request.content,cancel)?{(Some(source),cloud)}else{let text=self.runtime.reply_for_request(&scoped,&request.content,cancel)?;(self.runtime.generated_model(),text)};
+        if let Ok(mut label)=self.model_label.lock(){*label=source;}
         let mut parser=soulbot_core::call_intent::CallIntentStream::new(&request.content);
         let mut response=parser.push(&raw);
         let (tail,intent)=parser.finish();response.push_str(&tail);
@@ -976,9 +982,11 @@ impl TalkRuntime for CaptureRuntime<'_> {
             if !spoken.is_empty(){emit(&spoken)?;response.push_str(&spoken);}
             Ok(())
         };
-        if self.cloud.stream(&scoped,&request.content,cancel,&mut deliver)?.is_none(){
+        let source=if let Some((source,_))=self.cloud.stream(&scoped,&request.content,cancel,&mut deliver)?{Some(source)}else{
             self.runtime.stream_for_request(&scoped,&request.content,cancel,&mut deliver)?;
-        }
+            self.runtime.generated_model()
+        };
+        if let Ok(mut label)=self.model_label.lock(){*label=source;}
         drop(deliver);
         let (tail,intent)=parser.finish();
         if !tail.is_empty(){emit(&tail)?;response.push_str(&tail);}
@@ -1317,12 +1325,12 @@ async fn companion_greet(window:WebviewWindow,desktop:State<'_,Desktop>,capture_
     let memory=Arc::clone(&desktop.memory);
     let cloud=Arc::clone(&desktop.cloud);
     tauri::async_runtime::spawn_blocking(move||{
-        let no_end=AtomicBool::new(false);
+        let no_end=AtomicBool::new(false);let model_label=Mutex::new(None);
         let person=match identity{Some(id)=>memory.person_recall(id)?,None=>None};
         let scoped=CaptureRuntime{runtime:&runtime,cloud:&cloud,capture:&active,id:capture_id,
             memory:recall.as_deref().map(|r|(memory.as_ref(),r)),
             conversation:ticket.as_deref().map(|r|(memory.as_ref(),r)),
-            person:person.as_ref().map(|r|(memory.as_ref(),r)),call_end:&no_end};
+            person:person.as_ref().map(|r|(memory.as_ref(),r)),call_end:&no_end,model_label:&model_label};
         scoped.check()?;
         let language=local_speech_language(Some(language))?.map(|l|l.qwen).unwrap_or("the companion profile or remembered conversation language; otherwise English");
         let greeting=soulbot_core::voice_reply::opening_messages(&soul,language,false,false);
@@ -1336,7 +1344,8 @@ async fn companion_greet(window:WebviewWindow,desktop:State<'_,Desktop>,capture_
             chunks=sequence+1;Ok(())
         }).map_err(|e|e.to_string())?;
         scoped.check()?;
-        Ok(Reply{transcript:String::new(),reply:reply.reply,wav:reply.wav,chunks,end_call:false})
+        let actual_model=model_label.lock().ok().and_then(|label|label.clone());
+        Ok(Reply{transcript:String::new(),reply:reply.reply,wav:reply.wav,chunks,model_label:actual_model,end_call:false})
     }).await.map_err(|_|"Opening speech was unavailable.".to_owned())?
 }
 
@@ -1378,9 +1387,9 @@ async fn talk(
             Some(identity)=>memory.person_recall(identity)?,
             None=>None,
         };
-        let call_end=AtomicBool::new(false);
+        let call_end=AtomicBool::new(false);let model_label=Mutex::new(None);
         let scoped_runtime=CaptureRuntime {
-            runtime:&runtime,cloud:&cloud,capture:&active,id:capture_id,call_end:&call_end,
+            runtime:&runtime,cloud:&cloud,capture:&active,id:capture_id,call_end:&call_end,model_label:&model_label,
             memory:memory_recall.as_deref().map(|recall|(memory.as_ref(),recall)),
             conversation:conversation_ticket.as_deref().map(|ticket|(memory.as_ref(),ticket)),
             person:person_recall.as_ref().map(|recall|(memory.as_ref(),recall)),
@@ -1444,11 +1453,13 @@ async fn talk(
                 let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:memory-warning","This turn could not update local Person Memory.");
             }
         }
+        let actual_model=model_label.lock().ok().and_then(|label|label.clone());
         Ok(Reply {
             transcript: reply.transcript,
             reply: reply.reply,
             wav: reply.wav,
             chunks,
+            model_label:actual_model,
             end_call:call_end.load(Ordering::Acquire),
         })
     })
@@ -2104,7 +2115,7 @@ struct DiscordEvents(AppHandle);
 #[cfg(all(feature="discord",windows))]
 #[derive(Clone,Serialize)]
 #[serde(rename_all="camelCase")]
-struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,speaker_name:Option<String>,role:&'static str,text:&'a str,persona_revision:String}
+struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,speaker_name:Option<String>,role:&'static str,text:&'a str,model_label:Option<&'a str>,persona_revision:String}
 #[cfg(all(feature="discord",windows))]
 impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
     fn stage(&self,_speaker:u64,stage:soulbot_core::TalkStage){
@@ -2120,12 +2131,12 @@ impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
         if frame.consent_now()==soulbot_core::discord::VoiceConsent::None{return;}
         // This live-caption callback does not archive text or retain raw audio.
         let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
-            guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),speaker_name:frame.speaker_display_name(),role:"user",text,persona_revision:revision.to_string(),
+            guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),speaker_name:frame.speaker_display_name(),role:"user",text,model_label:None,persona_revision:revision.to_string(),
         });
     }
-    fn hosted_assistant_caption(&self,channel:soulbot_core::discord::Channel,text:&str,revision:u64){
+    fn hosted_assistant_caption(&self,channel:soulbot_core::discord::Channel,text:&str,model:Option<&str>,revision:u64){
         let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
-            guild:channel.guild.to_string(),channel:channel.channel.to_string(),speaker:"companion".into(),speaker_name:None,role:"assistant",text,persona_revision:revision.to_string(),
+            guild:channel.guild.to_string(),channel:channel.channel.to_string(),speaker:"companion".into(),speaker_name:None,role:"assistant",text,model_label:model,persona_revision:revision.to_string(),
         });
     }
 }

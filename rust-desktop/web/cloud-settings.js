@@ -6,13 +6,13 @@
   const events=window.__TAURI__?.event,invoke=window.__TAURI__?.core?.invoke;
   const panel=document.getElementById('cloud-settings');
   if(!events?.listen||!panel)return;
-  const modeSelect=document.getElementById('cloud-mode-select'),budget=document.getElementById('cloud-billing-select');
+  const localMode=document.getElementById('cloud-mode-local'),autoMode=document.getElementById('cloud-mode-auto'),budget=document.getElementById('cloud-billing-select'),race=document.getElementById('cloud-race-select');
   const mode=document.getElementById('cloud-mode'),list=document.getElementById('cloud-provider-list'),
     status=document.getElementById('cloud-status'),lastRoute=document.getElementById('cloud-last-route'),
     open=document.getElementById('open-settings');
-  const dialogs=new Set(['refresh','local','automatic','free-only','potentially-paid']);
+  const dialogs=new Set(['refresh','local','automatic','free-only','potentially-paid','race-on','race-off']);
   const providers=new Map([['gemini','Google Gemini'],['groq','Groq'],['cloudflare','Cloudflare Workers AI'],['openrouter','OpenRouter'],['cohere','Cohere (evaluation or paid)'],['openai','OpenAI'],['anthropic','Anthropic Claude'],['nvidia','NVIDIA NIM'],['custom','Custom OpenAI-compatible']]);
-  for(const p of providers.keys()){for(const verb of ['disable','forget','verify','select'])dialogs.add(verb+'/'+p);}
+  for(const p of providers.keys()){for(const verb of ['enable','disable','forget','verify'])dialogs.add(verb+'/'+p);}
   const request=action=>{
     if(!dialogs.has(action))return;
     // The Rust navigation callback rejects the navigation and opens only the
@@ -28,19 +28,23 @@
   function paint(data){
     if(!data?.settings||!Array.isArray(data.providers))return;
     panel.hidden=false;
-    const selected=data.settings.cloudAutomatic?(data.settings.preferredProvider?'select/'+String(data.settings.preferredProvider).toLowerCase():'automatic'):'local';
-    mode.textContent='Mode: '+(selected==='local'?'Local Only':selected==='automatic'?'Cloud Automatic':providers.get(selected.slice(7)))+' · '+(data.settings.freeOnly?'Free models only':'Explicitly enabled paid or custom models permitted');
-    modeSelect.replaceChildren();
-    for(const [value,label] of [['local','Local Only'],['automatic','Cloud Automatic']]){const e=elem('option',label);e.value=value;modeSelect.append(e);}
-    for(const config of data.settings.providers){const id=String(config.provider).toLowerCase(),view=data.providers.find(v=>v.provider===config.provider);if(config.enabled&&view?.hasKey){const e=elem('option',providers.get(id));e.value='select/'+id;modeSelect.append(e);}}
-    modeSelect.value=selected;budget.checked=Boolean(data.settings.freeOnly);
+    const isCloud=Boolean(data.settings.cloudAutomatic);
+    mode.textContent='Mode: '+(isCloud?'Cloud Automatic':'Local Only')+' · '+(data.settings.freeOnly?'Free models only':'Explicitly enabled paid or custom models permitted');
+    const paintMode=(button,active)=>{if(!button)return;button.className='button cloud-mode-choice'+(active?' is-active':'');button.setAttribute?.('aria-pressed',String(active));};
+    paintMode(localMode,!isCloud);paintMode(autoMode,isCloud);
+    budget.checked=Boolean(data.settings.freeOnly);if(race)race.checked=data.settings.raceFree!==false;
     lastRoute.textContent='Last used: '+(data.lastRoute||'Local')+(Number.isFinite(data.firstTextMs)?' · First text: '+data.firstTextMs+' ms':'');
     list.replaceChildren();
-    for(const config of data.settings.providers){
+    const viewFor=config=>data.providers.find(v=>v.provider===config.provider);
+    // Bound cards are always grouped above unused providers. Within that
+    // group active cards come first; priority gives a stable useful order.
+    const sorted=[...data.settings.providers].sort((a,b)=>Number(!!viewFor(b)?.hasKey)-Number(!!viewFor(a)?.hasKey)||Number(!!(b.enabled&&viewFor(b)?.hasKey))-Number(!!(a.enabled&&viewFor(a)?.hasKey))||a.priority-b.priority);
+    for(const config of sorted){
       const id=String(config.provider).toLowerCase();if(!providers.has(id))continue;
       const view=data.providers.find(v=>v.provider===config.provider);
-      const card=elem('div',null,'cloud-provider-card');card.append(elem('h4',view?.name||providers.get(id)));
-      card.append(elem('p',(config.enabled?'Enabled':'Disabled')+' · '+(view?.hasKey?'Key saved in Windows':'No key')+' · '+(view?.status||''),'detail'));
+      const state=view?.hasKey?(config.enabled?'active':'bound'):'unbound';
+      const card=elem('div',null,'cloud-provider-card cloud-provider-'+state);const header=elem('div',null,'cloud-provider-header');header.append(elem('h4',view?.name||providers.get(id)),elem('span',state==='active'?'Enabled':state==='bound'?'Key saved · Disabled':'Not configured','cloud-provider-badge'));card.append(header);
+      card.append(elem('p',(view?.hasKey?'Key saved in Windows':'No key')+(view?.status?' · '+view.status:''),'detail'));
       card.append(elem('p','Model: '+(config.model||'Not configured')+' · Priority: '+config.priority,'detail'));
       card.append(elem('p',view?.verifiedPlan||'Plan unknown','device-note'));
       if(config.accountOrEndpoint)card.append(elem('p',config.accountOrEndpoint,'device-note'));
@@ -71,14 +75,17 @@
       });
       actions.append(configure);
       if(config.enabled)actions.append(button('Disable','disable/'+id));
+      else if(view?.hasKey)actions.append(button('Enable','enable/'+id));
       if(view?.hasKey){actions.append(button('Remove API key','forget/'+id));if(id==='openrouter')actions.append(button('Check quota','verify/'+id));}
       card.append(editor);
       card.append(actions);if(view?.portal)card.append(elem('p','Create or manage your key at '+view.portal,'device-note'));
       list.append(card);
     }
   }
-  modeSelect?.addEventListener('change',()=>request(modeSelect.value));
+  localMode?.addEventListener('click',()=>request('local'));
+  autoMode?.addEventListener('click',()=>request('automatic'));
   budget?.addEventListener('change',()=>request(budget.checked?'free-only':'potentially-paid'));
+  race?.addEventListener('change',()=>request(race.checked?'race-on':'race-off'));
   void events.listen('soulbot:cloud-state',event=>paint(event.payload));
   void events.listen('soulbot:cloud-status',event=>{status.textContent=String(event.payload||'').slice(0,320);});
   open?.addEventListener('click',()=>request('refresh'));

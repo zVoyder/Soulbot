@@ -90,11 +90,12 @@
       </div>
       <section id="cloud-settings" class="card settings-card" aria-labelledby="cloud-settings-title" hidden>
         <h3 id="cloud-settings-title">AI providers</h3>
-        <p class="detail">Choose where your companion generates text. Voice recognition and synthesis stay local. Cloud Automatic races up to two configured free providers, uses the first complete spoken response and cancels the other. Both requests may count toward quota. If the cloud is too slow, the local model takes over.</p>
+        <p class="detail">Choose where your companion generates text. Voice recognition and synthesis stay local. Cloud Automatic tries enabled providers; if the cloud is too slow, the local model takes over. Optionally race two free providers and keep only the first useful answer.</p>
         <p class="detail" id="cloud-mode">Mode: Local · Free models only</p>
         <div class="cloud-mode-row">
-          <label for="cloud-mode-select">AI mode<select id="cloud-mode-select"><option value="local">Local Only</option><option value="automatic">Cloud Automatic</option></select></label>
+          <div class="cloud-mode-control"><span class="detail">AI Mode</span><div class="cloud-mode-buttons" role="group" aria-label="AI mode"><button id="cloud-mode-local" class="button cloud-mode-choice is-active" type="button" aria-pressed="true">Local Only</button><button id="cloud-mode-auto" class="button cloud-mode-choice" type="button" aria-pressed="false">Cloud Automatic</button></div></div>
           <label class="cloud-free-toggle"><input id="cloud-billing-select" type="checkbox" checked> Free models only</label>
+          <label class="cloud-free-toggle cloud-race-toggle"><input id="cloud-race-select" type="checkbox" checked> Parallel requests <span class="device-note">(fastest wins)</span></label>
         </div>
         <p class="device-note">Cloud mode sends your Talk transcript, relevant memories and companion context to your enabled providers. Discord voice and memory consolidation remain local. Verify billing and disable auto-recharge in your provider account; an API key alone does not establish a free plan.</p>
         <p class="detail" id="cloud-last-route">Last used: Local</p>

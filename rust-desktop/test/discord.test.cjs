@@ -130,7 +130,7 @@ test('Talk uses joined voice, not gateway readiness; transfer drops prior captio
   status({...a,voiceJoined:true});assert.equal(stages.at(-1),'Online on Discord');
   caption({personaRevision:'1',speaker:'101',text:'Ciao'});assert.deepEqual(output.pop(),['discord','Ciao','Discord · Speaker 101']);
   ctx.workspaceTalk=false;caption({personaRevision:'1',speaker:'101',text:'while away from Talk'});assert.deepEqual(output.pop(),['discord','while away from Talk','Discord · Speaker 101']);
-  caption({personaRevision:'1',speaker:'companion',role:'assistant',text:'Ciao, come va?'});assert.deepEqual(output.pop(),['soulbot','Ciao, come va?']);
+  caption({personaRevision:'1',speaker:'companion',role:'assistant',text:'Ciao, come va?',modelLabel:'Local · qwen'});assert.deepEqual(output.pop(),['soulbot','Ciao, come va?',undefined,'Local · qwen']);
   ctx.workspaceTalk=true;assert.equal(stages.at(-1),'Online on Discord');
   status({...a,voiceJoined:true,switchingCompanion:true,personaRevision:'2'});
   assert.equal(stages.at(-1),'Switching Companion…');

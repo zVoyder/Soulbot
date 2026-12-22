@@ -30,6 +30,8 @@ impl std::error::Error for TalkError {}
 pub trait TalkRuntime: Send+Sync {
     /// True only when the just-completed model answer requested end of call.
     fn ending_call(&self) -> bool { false }
+    /// Actual model for the current/last inference on the calling thread, not a configured preference.
+    fn generated_model(&self) -> Option<String> { None }
 
     fn transcribe(&self, wav:&[u8], cancel:&AtomicBool)->Result<String,String>;
     fn reply(&self, messages:&[ChatMessage], cancel:&AtomicBool)->Result<String,String>;

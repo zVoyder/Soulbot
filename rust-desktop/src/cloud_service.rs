@@ -14,7 +14,7 @@ pub(crate) struct CloudState {settings:CloudSettings,providers:Vec<ProviderView>
 #[serde(rename_all="camelCase")]
 struct ProviderView{provider:Provider,name:&'static str,portal:&'static str,has_key:bool,status:&'static str,free_model:bool,verified_plan:&'static str}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum DialogAction{Refresh,Local,Automatic,Select(Provider),FreeOnly,PotentiallyPaid,Disable(Provider),Forget(Provider),Verify(Provider)}
+pub(crate) enum DialogAction{Refresh,Local,Automatic,FreeOnly,PotentiallyPaid,RaceOn,RaceOff,Enable(Provider),Disable(Provider),Forget(Provider),Verify(Provider)}
 impl DialogAction{
     pub(crate) fn parse(path:&str)->Option<Self>{
         let path=path.strip_prefix("/cloud-dialog/")?;
@@ -23,16 +23,27 @@ impl DialogAction{
         if path=="automatic"{return Some(Self::Automatic);}
         if path=="free-only"{return Some(Self::FreeOnly);}
         if path=="potentially-paid"{return Some(Self::PotentiallyPaid);}
+        if path=="race-on"{return Some(Self::RaceOn);}
+        if path=="race-off"{return Some(Self::RaceOff);}
         let (verb,id)=path.split_once('/')?;
         let p=Provider::all().into_iter().find(|p|p.id()==id)?;
-        Some(match verb{"select"=>Self::Select(p),"disable"=>Self::Disable(p),"forget"=>Self::Forget(p),"verify"=>Self::Verify(p),_=>return None})
+        Some(match verb{"enable"=>Self::Enable(p),"disable"=>Self::Disable(p),"forget"=>Self::Forget(p),"verify"=>Self::Verify(p),_=>return None})
     }
 }
 struct DialogGuard<'a>(&'a AtomicBool);
 impl Drop for DialogGuard<'_>{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
 impl CloudService{
     pub(crate) fn new(path:PathBuf)->Self{
-        let settings=std::fs::read(&path).ok().filter(|v|v.len()<=16*1024).and_then(|v|serde_json::from_slice::<CloudSettings>(&v).ok()).filter(|s|s.validate().is_ok()).unwrap_or_default();
+        let mut settings=std::fs::read(&path).ok().filter(|v|v.len()<=16*1024).and_then(|v|serde_json::from_slice::<CloudSettings>(&v).ok()).filter(|s|s.validate().is_ok()).unwrap_or_default();
+        // Migrate the already-authorized automatic free route from the
+        // previous UI. Its initial activation or provider save required
+        // native approval and a real saved credential. Never infer paid approval.
+        if settings.cloud_automatic&&settings.preferred_provider.is_none()&&settings.free_only&&settings.ordered().iter().any(|p|p.key_slot().ok().is_some_and(|slot|native::read(&slot).is_ok())){
+            settings.cloud_mode_approved=true;
+        }
+        // Old fixed-provider configurations must not silently expand to
+        // other providers. A user can choose Automatic explicitly now.
+        if settings.preferred_provider.is_some(){settings.preferred_provider=None;settings.cloud_automatic=false;settings.cloud_mode_approved=false;}
         Self{path,settings:Mutex::new(settings),router:CloudRouter::default(),last_route:Mutex::new("Local"),first_text_ms:AtomicU64::new(u64::MAX),dialog_busy:AtomicBool::new(false)}
     }
     fn current(&self)->Result<CloudSettings,String>{self.settings.lock().map(|s|s.clone()).map_err(|_|"Cloud settings are unavailable.".into())}
@@ -46,7 +57,7 @@ impl CloudService{
         }).collect();
         Ok(CloudState{settings,providers,last_route:self.last_route.lock().map(|value|*value).unwrap_or("Local"),first_text_ms:match self.first_text_ms.load(Ordering::Acquire){u64::MAX=>None,n=>Some(n)}})
     }
-    fn save(&self,settings:CloudSettings,owner:usize)->Result<(),String>{
+    fn save(&self,mut settings:CloudSettings,owner:usize)->Result<(),String>{
         settings.validate()?;
         let before=self.current()?;
         // Never allow a compromised renderer to silently enable a cloud route
@@ -55,8 +66,13 @@ impl CloudService{
         let expanded=settings.providers.iter().any(|p|before.providers.iter().find(|old|old.provider==p.provider).is_none_or(|old|
             (p.enabled&&!old.enabled)||(p.enabled&&(p.model!=old.model||p.account_or_endpoint!=old.account_or_endpoint))||
             (p.allow_paid&&!old.allow_paid)||(p.free_account_confirmed&&!old.free_account_confirmed)));
-        if (settings.cloud_automatic&&(!before.cloud_automatic||settings.preferred_provider!=before.preferred_provider))||(!settings.free_only&&before.free_only)||expanded{
-            native::approve(owner,"Cloud settings", "Cloud Automatic may send your Talk transcript and relevant memory to two enabled free providers at once to choose the fastest answer; both requests may count toward free quotas. Verify any free tier and disable auto-recharge in those accounts. Potentially paid or custom models may incur charges only when specifically enabled outside Free models only. Save these settings?")?;
+        let paid_route=settings.cloud_automatic&&!settings.free_only&&settings.ordered().iter().any(|p|p.allow_paid&&!p.free_model()&&p.key_slot().ok().is_some_and(|slot|native::read(&slot).is_ok()));
+        let needs_cloud=settings.cloud_automatic&&!before.cloud_mode_approved;
+        let needs_paid=paid_route&&!before.paid_mode_approved;
+        if needs_cloud||needs_paid||expanded{
+            native::approve(owner,"Cloud settings", "Cloud Automatic sends your Talk transcript and relevant memory to enabled providers. When parallel requests are enabled, two free providers may receive the same request; both may count toward quota. Verify any free tier and disable auto-recharge in those accounts. Potentially paid or custom models may incur charges only when specifically enabled outside Free models only. Save these settings?")?;
+            if settings.cloud_automatic{settings.cloud_mode_approved=true;}
+            if paid_route{settings.paid_mode_approved=true;}
         }
         self.persist(settings)
     }
@@ -86,18 +102,17 @@ impl CloudService{
         match action{
             DialogAction::Refresh=>unreachable!(),
             DialogAction::Local=>{settings.cloud_automatic=false;settings.preferred_provider=None;self.persist(settings)?;if let Ok(mut route)=self.last_route.lock(){*route="Local";}Ok("Local only.".into())},
-            DialogAction::Automatic|DialogAction::Select(_)=>{
-                let selected=match action{DialogAction::Select(p)=>Some(p),_=>None};
-                settings.cloud_automatic=true;settings.preferred_provider=selected;
+            DialogAction::Automatic=>{
+                settings.cloud_automatic=true;settings.preferred_provider=None;
                 let has_route=settings.ordered().iter().any(|p|p.key_slot().ok().is_some_and(|slot|native::read(&slot).is_ok()));
                 if !has_route{
-                    if selected.is_some(){return Err("Configure an eligible provider and save its API key first.".into());}
                     // No configured credential can leave the machine; subsequent
                     // enabling a provider in cloud mode requires native consent.
                     self.persist(settings)?;return Ok("Cloud Automatic selected; no eligible key yet, using local fallback.".into());
                 }
                 self.save(settings,owner)?;Ok("AI mode selected; local fallback remains available.".into())},
-            DialogAction::FreeOnly=>{settings.free_only=true;self.persist(settings)?;Ok("Free models only.".into())},
+            DialogAction::FreeOnly=>{settings.free_only=true;settings.paid_mode_approved=false;self.persist(settings)?;Ok("Free models only.".into())},
+            DialogAction::RaceOn|DialogAction::RaceOff=>{settings.race_free=action==DialogAction::RaceOn;self.persist(settings)?;Ok(if action==DialogAction::RaceOn{"Parallel free-provider race enabled; both requests may count toward quota."}else{"Sequential provider fallback enabled."}.into())},
             DialogAction::PotentiallyPaid=>{
                 settings.free_only=false;
                 let paid_route=settings.cloud_automatic&&settings.ordered().iter().any(|p|p.allow_paid&&!p.free_model()&&p.key_slot().ok().is_some_and(|slot|native::read(&slot).is_ok()));
@@ -105,8 +120,21 @@ impl CloudService{
                 // alone. A real paid route still needs owner confirmation.
                 if paid_route{self.save(settings,owner)?;}else{self.persist(settings)?;}
                 Ok("Potentially billed models require separate provider approval.".into())},
-            DialogAction::Disable(provider)=>{settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?.enabled=false;self.save(settings,owner)?;Ok("Provider disabled.".into())},
-            DialogAction::Forget(provider)=>{self.forget_key(provider,owner)?;settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?.enabled=false;self.save(settings,owner)?;Ok("Provider key removed.".into())},
+            DialogAction::Enable(provider)=>{
+                let config=settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?;
+                native::read(&config.key_slot()?)?;
+                config.enabled=true;
+                if !config.eligible(settings.free_only){return Err("This saved provider is not eligible in the current billing mode.".into());}
+                // A saved, confirmed free account is the same exact endpoint and credential.
+                // Re-enabling it is a direct user choice, not a new account or paid scope.
+                if config.allow_paid||(settings.cloud_automatic&&!settings.cloud_mode_approved){self.save(settings,owner)?;}else{self.persist(settings)?;}
+                Ok("Provider enabled using saved key.".into())
+            },
+            DialogAction::Disable(provider)=>{
+                settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?.enabled=false;
+                if settings.preferred_provider==Some(provider){settings.preferred_provider=None;settings.cloud_automatic=false;}
+                self.persist(settings)?;Ok("Provider disabled; key preserved.".into())},
+            DialogAction::Forget(provider)=>{self.forget_key(provider,owner)?;settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?.enabled=false;if settings.preferred_provider==Some(provider){settings.preferred_provider=None;settings.cloud_automatic=false;}self.persist(settings)?;Ok("Provider key removed.".into())},
             DialogAction::Verify(provider)=>{
                 native::approve(owner,"Read-only quota check","Query the selected provider for key quota metadata? This sends only authentication to that provider, not a model prompt or memories.")?;
                 let quota=self.verify_key(provider)?;
@@ -122,12 +150,16 @@ impl CloudService{
         if self.dialog_busy.swap(true,Ordering::AcqRel){return Err("An AI settings operation is already active.".into());}
         let _guard=DialogGuard(&self.dialog_busy);
         let mut settings=self.current()?;
-        let mut config=self.configuration(provider)?;
+        let prior=self.configuration(provider)?;
+        let mut config=prior.clone();
+        let prior_has_key=prior.key_slot().ok().is_some_and(|slot|native::read(&slot).is_ok());
         config.model=model;config.account_or_endpoint=account_or_endpoint;config.priority=priority;config.valid()?;
-        config.enabled=true;config.free_account_confirmed=config.free_model()&&confirm_free;config.allow_paid=!config.free_model();
+        config.enabled=prior.enabled||!prior_has_key;config.free_account_confirmed=config.free_model()&&confirm_free;config.allow_paid=!config.free_model();
         if config.free_model()&&!confirm_free{return Err("Confirm this account has no billing or automatic recharge.".into());}
-        if settings.cloud_automatic||config.allow_paid{
+        let same_saved_scope=key.is_empty()&&(prior.model==config.model||(prior.free_model()&&config.free_model()&&prior.free_account_confirmed&&config.free_account_confirmed))&&prior.account_or_endpoint==config.account_or_endpoint&&prior.free_account_confirmed==config.free_account_confirmed&&prior.allow_paid==config.allow_paid&&native::read(&config.key_slot()?).is_ok();
+        if (settings.cloud_automatic&&config.enabled&&(!same_saved_scope||!settings.cloud_mode_approved))||(config.allow_paid&&!same_saved_scope){
             native::approve(owner,"Confirm provider change",&format!("Provider: {}\nModel: {}\nEndpoint: {}\nPriority: {}\n{}\nSave API key and enable this exact provider?",config.provider.name(),config.model,config.endpoint()?.host_str().unwrap_or("provider"),config.priority,if config.allow_paid{"This model is not verified free. It may incur charges only if Free models only is disabled."}else{"Only proceed for a confirmed free or zero-spend account. Talk text may be sent to this provider."}))?;
+            if settings.cloud_automatic&&config.enabled{settings.cloud_mode_approved=true;if config.allow_paid&&!settings.free_only{settings.paid_mode_approved=true;}}
         }
         let slot=config.key_slot()?;
         if key.is_empty(){native::read(&slot)?;}else{native::store(&slot,key)?;}
@@ -145,7 +177,7 @@ impl CloudService{
     }
     /// Only owner-private local Talk explicitly put in cloud mode enters here.
     /// Discord participants' data and local consolidation remain on-device.
-    pub(crate) fn stream(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<Option<String>,String>{
+    pub(crate) fn stream(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<Option<(String,String)>,String>{
         let settings=self.current()?;
         self.first_text_ms.store(u64::MAX,Ordering::Release);
         if !settings.cloud_automatic{if let Ok(mut route)=self.last_route.lock(){*route="Local";}return Ok(None);}
@@ -153,16 +185,16 @@ impl CloudService{
         if !matches!(plan.purpose,ReplyPurpose::Opening|ReplyPurpose::Conversation){return Ok(None);}
         crate::clock_context::add_clock(&mut plan.messages);
         let started=Instant::now();let mut measured_emit=|part:&str|{let elapsed=started.elapsed().as_millis().min(u128::from(u64::MAX-1)) as u64;let _=self.first_text_ms.compare_exchange(u64::MAX,elapsed,Ordering::AcqRel,Ordering::Acquire);emit(part)};
-        self.router.route_stream(&settings,RaceLimits::default(),cancel,|p,events|{
+        self.router.route_stream_attributed(&settings,RaceLimits::default(),cancel,|p,events|{
             let slot=p.key_slot().map_err(|_|Failure::Unavailable)?;
             let Ok(key)=native::read(&slot)else{return Ok(None);};
             start_stream_completion(p,&key,&plan.messages,plan.max_tokens,events).map(Some)
         },&mut measured_emit).map(|result|{
-            if let Ok(mut route)=self.last_route.lock(){*route=result.as_ref().map(|(p,_)|p.name()).unwrap_or("Local fallback");}
-            result.map(|(_,text)|text)
+            if let Ok(mut route)=self.last_route.lock(){*route=result.as_ref().map(|(p,_,_)|p.name()).unwrap_or("Local fallback");}
+            result.map(|(provider,model,text)|(format!("{} · {}",provider.name(),model),text))
         })
     }
-    pub(crate) fn reply(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool)->Result<Option<String>,String>{
+    pub(crate) fn reply(&self,messages:&[ChatMessage],request:&str,cancel:&AtomicBool)->Result<Option<(String,String)>,String>{
         self.stream(messages,request,cancel,&mut |_|Ok(()))
     }
 }
@@ -229,6 +261,7 @@ mod tests{
     #[test]fn renderer_can_only_request_fixed_native_dialog_actions(){
         assert!(DialogAction::parse("/cloud-dialog/configure/groq").is_none());
         assert_eq!(DialogAction::parse("/cloud-dialog/automatic"),Some(DialogAction::Automatic));
+        assert_eq!(DialogAction::parse("/cloud-dialog/enable/groq"),Some(DialogAction::Enable(Provider::Groq)));
         for invalid in ["/cloud-dialog/configure/groq/extra","/cloud-dialog/configure/custom?secret=x","/cloud-dialog/unknown/groq","/cloud-dialog/forget/discord","/cloud-dialog/shell","/cloud-dialog/configure/https://evil.example"]{
             assert!(DialogAction::parse(invalid).is_none());
         }
@@ -243,6 +276,25 @@ mod tests{
         store.save(defaults,0).unwrap();
         let raw=std::fs::read_to_string(path).unwrap();
         assert!(!raw.contains("\"apiKey\""));assert!(!raw.contains("\"secret\""));
+    }
+    #[test]fn disabling_provider_keeps_key_binding_and_never_switches_fixed_route_to_others(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("cloud-providers.json");let store=CloudService::new(path);
+        let mut settings=store.current().unwrap();settings.cloud_automatic=true;settings.preferred_provider=Some(Provider::Groq);
+        let provider=settings.providers.iter_mut().find(|p|p.provider==Provider::Groq).unwrap();provider.enabled=true;provider.free_account_confirmed=true;
+        let key_slot=provider.key_slot().unwrap();let model=provider.model.clone();store.persist(settings).unwrap();
+        assert!(store.run_dialog(DialogAction::Disable(Provider::Groq),0).is_ok());
+        let disabled=store.current().unwrap();assert!(!disabled.cloud_automatic);assert!(disabled.preferred_provider.is_none());
+        let provider=disabled.providers.iter().find(|p|p.provider==Provider::Groq).unwrap();assert!(!provider.enabled);assert!(provider.free_account_confirmed);assert_eq!(provider.key_slot().unwrap(),key_slot);assert_eq!(provider.model,model);
+    }
+    #[test]fn approved_free_mode_can_switch_without_native_confirmation(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("cloud-providers.json");let store=CloudService::new(path);
+        let mut settings=store.current().unwrap();settings.cloud_automatic=true;settings.cloud_mode_approved=true;
+        let p=settings.providers.iter_mut().find(|p|p.provider==Provider::Groq).unwrap();p.enabled=true;p.free_account_confirmed=true;store.persist(settings).unwrap();
+        assert!(store.run_dialog(DialogAction::Local,0).is_ok());let mut back=store.current().unwrap();assert!(back.cloud_mode_approved);back.cloud_automatic=true;
+        // On this test platform native confirmation fails, so a successful
+        // write proves the already approved scope is not re-prompted.
+        assert!(store.save(back,0).is_ok());assert!(store.current().unwrap().cloud_mode_approved);
+        assert!(DialogAction::parse("/cloud-dialog/select/groq").is_none());
     }
     #[test]fn restrictive_mode_changes_do_not_require_native_dialogs(){
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("cloud-providers.json");

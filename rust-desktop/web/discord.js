@@ -96,7 +96,7 @@
   api.onDiscordCaption?.(caption=>{
     if(phase!=='gatewayTaskRunning'||!captions||typeof caption?.text!=='string'||(captionPersona&&caption.personaRevision!==captionPersona))return;
     const item=document.createElement('li');
-    item.textContent=(caption.role==='assistant'?'Companion':'Speaker '+String(caption.speaker))+' · Room '+String(caption.channel)+': '+caption.text.slice(0,8000);
+    item.textContent=(caption.role==='assistant'?'Companion':'Speaker '+String(caption.speaker))+' · Room '+String(caption.channel)+': '+caption.text.slice(0,8000)+(caption.role==='assistant'&&typeof caption.modelLabel==='string'?' · '+caption.modelLabel.slice(0,200):'');
     captions.append(item);
     while(captions.childElementCount>20)captions.firstElementChild.remove();
   });

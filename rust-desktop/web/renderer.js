@@ -314,7 +314,7 @@ api?.onDiscordCaption?.(caption=>{
   if(discordHandoff||!s?.hostingSelected||!s.voiceJoined||s.switchingCompanion||s.companionUnavailable||
       s.phase!=='gatewayTaskRunning'||!s.personaRevision||caption?.personaRevision!==s.personaRevision)return;
   const name=typeof caption.speakerName==='string'&&caption.speakerName.trim()?caption.speakerName.trim().slice(0,64):'Speaker '+String(caption.speaker);
-  if(caption.role==='assistant')append('soulbot',caption.text);
+  if(caption.role==='assistant')append('soulbot',caption.text,undefined,caption.modelLabel);
   else append('discord',caption.text,'Discord · '+name);
 });
 function cancelCompanion(){
@@ -505,7 +505,7 @@ async function refreshDevices() {
   }
 }
 
-function append(role, value, speakerName) {
+function append(role, value, speakerName, modelLabel) {
   if (typeof value !== 'string' || !value.trim()) return;
   const row = document.createElement('li');
   row.dataset.role = role;
@@ -517,7 +517,10 @@ function append(role, value, speakerName) {
   ui['live-caption-text'].textContent=value.trim().slice(0,8000);
   const text = document.createElement('span');
   text.textContent = value.trim().slice(0, 8000);
-  row.append(speaker, text);
+  if(role==='soulbot'&&typeof modelLabel==='string'&&modelLabel.trim()){
+    row.dataset.model='true';
+    const badge=document.createElement('span');badge.className='caption-model';badge.textContent=modelLabel.trim().slice(0,200);badge.title=badge.textContent;row.append(speaker,text,badge);
+  }else row.append(speaker, text);
   ui['transcript-list'].append(row);
   while (ui['transcript-list'].childElementCount > 500) ui['transcript-list'].firstElementChild.remove();
   ui['transcript-empty'].hidden = true;
@@ -786,7 +789,7 @@ function clearPlayoutTimer(turn){
 function acknowledgeOpening(turn){
   if(turn.opening&&turn.openingText&&!turn.openingCaptionShown){
     turn.openingCaptionShown=true;
-    append('soulbot',turn.openingText);
+    append('soulbot',turn.openingText,undefined,turn.modelLabel);
   }
 }
 function failPlayout(turn,message){
@@ -993,7 +996,7 @@ async function openingGreeting(session){
     if(!Number.isSafeInteger(reply?.chunks)||reply.chunks<=0||reply.chunks>4096){
       active=undefined;settleNativeTurn(session,'stop',id);show('listening','Microphone active. Speak when ready.');return;
     }
-    turn.openingText=typeof reply.reply==='string'?reply.reply.slice(0,200):'';
+    turn.openingText=typeof reply.reply==='string'?reply.reply.slice(0,200):'';turn.modelLabel=reply.modelLabel;
     turn.expectedChunks=reply.chunks;
     pumpStream(turn);
   }catch{
@@ -1048,7 +1051,7 @@ async function submit(session, segment) {
     if (active !== turn || session !== capture) return;
     turn.endRequested=reply?.endCall===true;
     if(!turn.captionShown)append('user', reply?.transcript);
-    append('soulbot', reply?.reply);
+    append('soulbot', reply?.reply,undefined,reply?.modelLabel);
     if(Number.isSafeInteger(reply?.chunks) && reply.chunks>0) {
       if(reply.chunks>4096){failPlayout(turn,'The reply exceeded the local audio packet limit.');return;}
       turn.expectedChunks=reply.chunks;

@@ -501,6 +501,10 @@ pub struct RoutingCandidate {
     pub minimum_available_bytes: u64,
 }
 
+thread_local! { static GENERATED_LOCAL_MODEL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+/// Attribution is confined to the inference thread, not shared across classifiers or sessions.
+pub fn generated_local_model()->Option<String>{GENERATED_LOCAL_MODEL.with(|slot|slot.borrow().clone())}
+
 pub struct LlamaRouter {
     active: Mutex<Option<(String, LlamaRuntime)>>,
 }
@@ -594,6 +598,7 @@ impl LlamaRouter {
         mut run: impl FnMut(&LlamaRuntime)->Result<T,EngineError>,
     ) -> Result<T, String> {
         use crate::routing::{Decision, Model, Tier, route};
+        GENERATED_LOCAL_MODEL.with(|slot|*slot.borrow_mut()=None);
         let stopped = || check_cancel(cancel).map_err(|error| error.to_string());
         let mut active = loop {
             stopped()?;
@@ -634,6 +639,7 @@ impl LlamaRouter {
                     let model = LlamaRuntime::new(config).map_err(|error| error.to_string())?;
                     *active = Some((id.into(), model));
                 }
+                GENERATED_LOCAL_MODEL.with(|slot|*slot.borrow_mut()=Some(id.to_owned()));
                 run(&active.as_ref().expect("local model selected").1)
                     .map_err(|error| error.to_string())
             })();
@@ -641,6 +647,7 @@ impl LlamaRouter {
             match result {
                 Ok(text) => return Ok(text),
                 Err(error) => {
+                    GENERATED_LOCAL_MODEL.with(|slot|*slot.borrow_mut()=None);
                     last_error = Some(error);
                     // A broken pack or local engine response does not trigger a cloud call,
                     // download or promotion to Deep. The next eligible candidate is local.
@@ -1107,5 +1114,5 @@ fn bounded_json(response:Response)->Result<Value,EngineError>{
 
 }
 #[cfg(feature = "native-http")]
-pub use native_http::{LlamaConfig, LlamaRouter, LlamaRuntime, LocalVoiceRuntime, RoutingCandidate};
+pub use native_http::{LlamaConfig, LlamaRouter, LlamaRuntime, LocalVoiceRuntime, RoutingCandidate, generated_local_model};
 
