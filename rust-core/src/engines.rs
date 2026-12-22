@@ -830,7 +830,7 @@ impl LlamaRuntime {
             return Err(EngineError::InvalidInput("Invalid local cloned voice request."));
         }
         let mut body=json!({"model":self.config.model_id,"input":text,"speaker_ref_b64":STANDARD.encode(reference),
-            "response_format":"pcm","stream_format":"audio"});
+            "response_format":"pcm","stream_format":"audio","seed":42,"n_predict":(text.chars().count()*6).clamp(192,1024)});
         if let Some(lang)=language{body["lang"]=json!(lang);}
         if let Some(transcript)=transcript.filter(|t|!t.trim().is_empty()){body["speaker_ref_text"]=json!(transcript);}
         for _ in 0..2 {

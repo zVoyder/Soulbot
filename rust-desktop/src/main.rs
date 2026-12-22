@@ -565,6 +565,7 @@ impl DesktopVoiceRuntime {
 fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_language:Option<SpeechLanguage>, cancel:&AtomicBool, activity:Arc<ActivityLease>, engine_resources: Option<PathBuf>) -> Result<ActiveRuntime, String> {
     let stt_id=character.as_ref().and_then(|p|p.stt_id.as_deref());
     let voice_id=character.as_ref().and_then(|p|p.voice_id.as_deref());
+    let prefer_reference_detail=character.as_ref().is_some_and(|p|p.prefer_reference_detail);
     let preferred_language=local_speech_language(character.as_ref().and_then(|p|p.language.as_deref()))?.or(speech_language);
     let voice_language=qwen_voice_language(preferred_language);
     let (native_language,tts_language,recommended)=voice_language.unwrap_or(("auto","Auto","Serena"));
@@ -686,8 +687,11 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
             language:speech_language.map(|l|l.whisper.to_owned()).or_else(||development_text("SOULBOT_WHISPER_LANGUAGE"))}),
         _=>return Err("Speech recognition configuration is unavailable.".into()),
     }};
+    if clone_reference.is_some()&&prefer_reference_detail&&!library.reference_clone_ready(){
+        return Err("Install the reference-conditioned Qwen Base package to use this clone preference.".into());
+    }
     let voice=if let Some(speaker)=native_choice { VoiceSynthesis::Native(NativeVoice::new(&library,speaker,cancel)?.with_language(native_language)) }
-    else if let Some(reference)=clone_reference.as_ref().filter(|_|library.llama_clone_ready()&&preferred_language.is_some()&&voice_language.is_some()){
+    else if let Some(reference)=clone_reference.as_ref().filter(|_|!prefer_reference_detail&&library.llama_clone_ready()&&preferred_language.is_some()&&voice_language.is_some()){
         VoiceSynthesis::LlamaClone(LlamaCloneVoice::new(&library,&llama_executable,llama_accelerated.as_ref(),
             reference.wav.clone(),reference.transcript.clone(),preferred_language.expect("qualified language"),cancel)?)
     }
@@ -1282,14 +1286,16 @@ async fn voice_studio_preview(window:WebviewWindow,desktop:State<'_,Desktop>,id:
         let _activity=activity;
         let reference=library.studio_reference(&id)?;
         let cancel=AtomicBool::new(false);
-        let language=local_speech_language(library.active().as_ref().and_then(|profile|profile.language.as_deref()))?;
-        if library.llama_clone_ready()&&language.is_some()&&qwen_voice_language(language).is_some(){
+        let active=library.active();
+        let language=local_speech_language(active.as_ref().and_then(|profile|profile.language.as_deref()))?;
+        let prefer_reference_detail=active.as_ref().is_some_and(|p|p.prefer_reference_detail);
+        if !prefer_reference_detail&&library.llama_clone_ready()&&language.is_some()&&qwen_voice_language(language).is_some(){
             let engines=configured_engines(resources.as_deref())?;
             LlamaCloneVoice::new(&library,&engines.llama,engines.llama_accelerated.as_ref(),reference.wav,reference.transcript,language.expect("qualified language"),&cancel)?.speak(&text,&cancel)
         }else if library.native_base_ready(){
             NativeVoice::new_base(&library,&reference.wav,reference.transcript.as_deref(),&cancel)?.speak(&text,&cancel)
-        }else if library.llama_clone_ready(){
-            Err("Choose a supported language for your active character to preview the new cloned voice.".into())
+        }else if library.llama_clone_ready()&&!library.reference_clone_ready(){
+            Err(if prefer_reference_detail{"Install the reference-conditioned Qwen Base package to preview this mode.".into()}else{"Choose a supported language for your active character to preview the new cloned voice.".into()})
         }else{
             let worker=library.qwen_worker(qwen_speech::Choice::clone_base(),&cancel)?;
             worker.synthesize_clone(&text,"Auto",&reference.wav,reference.transcript.as_deref(),&cancel).map_err(|e|e.to_string())

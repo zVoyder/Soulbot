@@ -197,3 +197,16 @@ test('Delete requires confirmation and only removes the selected profile, with c
   assert.equal(e('talk-character').textContent,'Nova');
   assert.equal(e('core-character-name').textContent,'Nova');
 });
+
+test('Clone reference detail preference is only offered on a cloned voice and saved locally',async()=>{
+  const shell=await build(),el=shell.byId;
+  assert.equal(el('clone-detail-option').hidden,true);
+  el('character-voice').value='clone-demo';
+  el('character-voice').dispatchEvent(new Event('input'));
+  assert.equal(el('clone-detail-option').hidden,false);
+  el('clone-reference-detail').checked=true;
+  el('clone-reference-detail').dispatchEvent(new Event('change'));
+  el('character-form').dispatchEvent(new Event('submit',{cancelable:true}));
+  await ticks();await ticks();
+  assert.equal(shell.calls.find(([cmd])=>cmd==='saveCharacter')[1].preferReferenceDetail,true);
+});

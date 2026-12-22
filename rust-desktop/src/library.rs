@@ -180,6 +180,7 @@ impl Library {
     }
     pub fn native_ready(&self)->bool {self.native_bin.is_some()&&matches!(self.catalogue.status(&self.models_dir,NATIVE_TTS_PACK),Ok(InstallStatus::Installed))}
     fn native_base_enabled(&self)->bool{self.native_bin.is_some()&&option_env!("SOULBOT_NATIVE_QWENTTS_BASE_TESTED")==Some("1")}
+    pub fn reference_clone_ready(&self)->bool{self.native_base_ready()||self.speech.ready(Choice::clone_base())}
     pub fn native_base_ready(&self)->bool{self.native_base_enabled()&&matches!(self.catalogue.status(&self.models_dir,NATIVE_BASE_PACK),Ok(InstallStatus::Installed))}
     fn native_view(&self,speaker:&str)->ModelView{
         ModelView{id:native_voice_id(speaker),kind:"tts",title:format!("Qwen Native · {speaker} (fast)") ,

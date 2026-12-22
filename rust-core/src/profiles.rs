@@ -13,6 +13,7 @@ const MAX_AVATAR_BYTES:usize=3*1024*1024;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all="camelCase", deny_unknown_fields)]
 pub struct ProfileDraft {
+    pub prefer_reference_detail:bool,
     pub id:Option<String>,
     pub name:String,
     pub family_name:Option<String>,
@@ -27,6 +28,8 @@ pub struct ProfileDraft {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all="camelCase")]
 pub struct Profile {
+    #[serde(default)]
+    pub prefer_reference_detail:bool,
     pub id:String,
     pub name:String,
     pub family_name:Option<String>,
@@ -231,6 +234,7 @@ impl ProfileStore {
         }
         let id=if self.snapshot.items.is_empty(){"desktop-default"}else{"desktop-starter-souly"}.to_owned();
         let starter=Profile{
+            prefer_reference_detail:false,
             id:id.clone(),name:"Souly".into(),family_name:None,display_name:None,
             soul:"Description:
 You are Souly, a friendly, neutral and practical voice assistant.
@@ -260,6 +264,7 @@ Core pillars:
         };
         if old_index.is_none()&&next.items.len()>=MAX_PROFILES{return Err("The character library is full.".into());}
         let profile=Profile{
+            prefer_reference_detail:draft.prefer_reference_detail,
             id:if let Some(i)=old_index{next.items[i].id.clone()}else{stable_id()?},
             name,family_name:optional(draft.family_name,100)?,display_name:optional(draft.display_name,100)?,
             soul:field(&draft.soul,8_000,true)?,model_id:optional(draft.model_id,120)?,
@@ -289,7 +294,7 @@ Core pillars:
             let raw=general_purpose::STANDARD.decode(encoded).map_err(|_|"Invalid portable avatar.")?;
             avatar_data_url(&raw)
         }).transpose()?;
-        let profile=Profile{id:stable_id()?,name,
+        let profile=Profile{id:stable_id()?,name,prefer_reference_detail:false,
             family_name:optional(data.family_name,100)?,display_name:optional(data.display_name,100)?,
             soul:field(&data.soul,8_000,true)?,model_id:optional(data.model_id,120)?,
             stt_id:optional(data.stt_id,120)?,language:character_language(data.language)?,voice_id:optional(data.voice_id,120)?,avatar_data_url:avatar};
@@ -432,7 +437,7 @@ mod tests{
         let mut s=ProfileStore::open(&p).unwrap();
         let a=s.save(ProfileDraft{name:"Mario".into(),soul:"Warm but honest".into(),..Default::default()}).unwrap();
         let id=a.active_id.unwrap();
-        s.save(ProfileDraft{id:Some(id.clone()),name:"Mario".into(),family_name:Some("Rossi".into()),display_name:Some("Mario Rossi".into()),soul:"Warm but honest".into(),model_id:Some("model-a".into()),stt_id:Some("transcribe-it".into()),language:Some("it".into()),voice_id:Some("voice-it".into())}).unwrap();
+        s.save(ProfileDraft{id:Some(id.clone()),name:"Mario".into(),family_name:Some("Rossi".into()),display_name:Some("Mario Rossi".into()),soul:"Warm but honest".into(),model_id:Some("model-a".into()),stt_id:Some("transcribe-it".into()),language:Some("it".into()),voice_id:Some("voice-it".into()),prefer_reference_detail:true}).unwrap();
         let added=s.save(ProfileDraft{name:"Sera".into(),..Default::default()}).unwrap();
         assert_eq!(added.active_id.as_deref(),Some(id.as_str()));
         s.activate(&added.items[1].id).unwrap();
@@ -441,6 +446,7 @@ mod tests{
         assert_eq!(reopened.snapshot().items[0].name_for_talk(),"Mario Rossi");
         assert_eq!(reopened.snapshot().items[0].id,id);
         assert_eq!(reopened.snapshot().items[0].language.as_deref(),Some("it"));
+        assert!(reopened.snapshot().items[0].prefer_reference_detail);
         let encoded=PortableCharacter::from_profile(&reopened.snapshot().items[0],None).encode().unwrap();
         assert_eq!(PortableCharacter::decode(&encoded).unwrap().language.as_deref(),Some("it"));
         assert!(character_language(Some("invalid".into())).is_err());

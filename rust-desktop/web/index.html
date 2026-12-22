@@ -263,6 +263,9 @@
                 <select id="character-voice" name="voiceId"><option value="">Host default</option></select>
               </label>
             </div>
+            <label id="clone-detail-option" hidden><span><input id="clone-reference-detail" type="checkbox"> Prefer reference detail for cloned voices</span>
+              <small class="device-note">Off: use the fast local GPU clone when available. On: keep the reference-conditioned Base engine, which may preserve more of the original speaking style but uses more CPU.</small>
+            </label>
             <p class="device-note">Automatic follows the character language. Explicit selections take precedence. Packages must be installed before Talk.</p>
             </details>
             </div>

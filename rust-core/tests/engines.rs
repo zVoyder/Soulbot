@@ -284,6 +284,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
   assert v['lang']=='it' and v['input']=='Ciao, Soulbot!' and v['response_format']=='pcm' and v['stream_format']=='audio'
   assert base64.b64decode(v['speaker_ref_b64']).startswith(b'RIFF')
   assert v['speaker_ref_text']=='Synthetic reference.'
+  assert v['seed']==42 and 192<=v['n_predict']<=1024
   if 'gpu' in sys.argv[0]:
    self.send_error(500);return
   self.send_response(200);self.send_header('Content-Type','audio/pcm;rate=24000;encoding=signed-int;bits=16');self.send_header('Content-Length','9600');self.end_headers()

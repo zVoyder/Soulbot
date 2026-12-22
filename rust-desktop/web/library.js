@@ -7,7 +7,7 @@
   const controls=Object.fromEntries([
     'talk-character','talk-avatar','sidebar-character-list','sidebar-characters-empty','sidebar-character-feedback','character-form','character-fields','character-editor-title','character-profile-panel','character-soul-panel','character-pillars','character-feedback','new-character',
     'character-list','characters-empty','character-name','character-family','character-display','character-soul',
-    'character-language','character-advanced','character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
+    'character-language','character-advanced','clone-detail-option','clone-reference-detail','character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
     'save-character','activate-character','delete-character','open-profile','open-soul','open-memory','core-character-name','core-character-status','export-menu','export-character','export-profile','export-with-memory','import-character','import-character-file','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
   ].map(id=>[id,byId(id)]));
   const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice','character-pillars','character-language'];
@@ -180,6 +180,8 @@
     controls['new-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['save-character'].disabled=busy||!draftReady||!isFn('saveCharacter');
     controls['activate-character'].disabled=busy||!saved||dirty||item?.id===snapshot.activeId||!isFn('activateCharacter');
+    controls['clone-detail-option'].hidden=!controls['character-voice'].value.startsWith('clone-');
+    controls['clone-reference-detail'].disabled=busy||!draftReady;
     controls['delete-character'].disabled=busy||!saved||!isFn('deleteCharacter');
     controls['activate-character'].textContent=saved&&item.id===snapshot.activeId?'Active character':'Set active';
     controls['pick-avatar'].disabled=busy||!saved||!isFn('pickAvatar');
@@ -223,6 +225,7 @@
     controls['character-language'].value=item?.language||(item?previousLanguage:'auto');
     if(!controls['character-language'].value)controls['character-language'].value='auto';
     controls['character-advanced'].open=Boolean(item?.sttId||item?.voiceId||item?.modelId);
+    controls['clone-reference-detail'].checked=Boolean(item?.preferReferenceDetail);
     selectModels(controls['character-model'],'llm',item?.modelId||'');
     selectModels(controls['character-stt'],'stt',item?.sttId||'');
     selectModels(controls['character-voice'],'tts',item?.voiceId||'');
@@ -448,6 +451,7 @@
     void loadModels(true);
   });
   for(const id of fieldIds) controls[id].addEventListener('input',()=>{dirty=true;editorButtons();});
+  controls['clone-reference-detail'].addEventListener('change',()=>{dirty=true;editorButtons();});
   controls['new-character'].addEventListener('click',()=>{
     if(!draftId&&draftReady) {
       controls['character-name'].focus();
@@ -481,7 +485,7 @@
     const soul=pillars?'Description:\n'+description+'\n\nCore pillars:\n'+pillars:description;
     if(Array.from(soul).reduce((count,char)=>{const point=char.codePointAt(0);return count+(point<128?1:point<2048?2:point<65536?3:4);},0)>8000){showCore('soul');feedback('character','The Soul is too long. Use fewer than 8,000 UTF-8 bytes.',true);return;}
     void characterAction('saveCharacter',{...(draftId?{id:draftId}:{}),name,familyName,displayName,soul,
-      modelId:modelId||null,sttId:sttId||null,voiceId:voiceId||null,language:language||"auto"},'Character saved.');
+      modelId:modelId||null,sttId:sttId||null,voiceId:voiceId||null,language:language||"auto",preferReferenceDetail:voiceId.startsWith('clone-')&&controls['clone-reference-detail'].checked===true},'Character saved.');
   });
   controls['activate-character'].addEventListener('click',()=>{
     if(!draftId||dirty)return;
