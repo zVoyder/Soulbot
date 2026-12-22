@@ -66,11 +66,12 @@ test('rejected Rust lease does not ask the browser for the microphone',async()=>
 });
 
 test('lease, WAV, selected device, barge-in, tray Stop',async()=>{
-  let turn=0;
-  const shell=preview(async name=>{
+  let turn=0, finishInterrupt;
+  const shell=preview(async (name,body)=>{
     if(name==='capture_begin')return 17;
     if(name==='talk'&&turn++===0)return {transcript:'First words',reply:'First reply',wav:[82,73,70,70]};
     if(name==='talk')return new Promise(()=>{});
+    if(name==='talk_interrupt'&&!finishInterrupt) return new Promise(resolve=>{finishInterrupt=resolve;});
   });
   await shell.start();await ticks();
   assert.equal(shell.calls.mic,1);
@@ -89,10 +90,16 @@ test('lease, WAV, selected device, barge-in, tray Stop',async()=>{
   const playback=shell.calls.playing;
   shell.frames(samples,9);
   assert.equal(playback.paused,true);
-  shell.frames(silence,18);
+  shell.frames(silence,18);await ticks();
+  assert.ok(shell.commands.some(([name,body])=>name==='talk_interrupt'&&body.captureId===17&&body.requestId===first.requestId));
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,1);
+  playback.dispatchEvent(new Event('ended'));
+  assert.ok(!shell.commands.some(([name])=>name==='talk_output_finished'));
+  finishInterrupt();await ticks();
   const second=shell.commands.filter(([name])=>name==='talk').at(-1)?.[1];
+  assert.notEqual(second.requestId,first.requestId);
   shell.events.get('soulbot:stop-listening')({payload:null});await ticks();
-  assert.ok(shell.commands.some(([name,body])=>name==='talk_interrupt'&&body.requestId===second.requestId));
+  assert.ok(shell.commands.some(([name,body])=>name==='talk_interrupt'&&body.captureId===17&&body.requestId===second.requestId));
   assert.ok(shell.commands.some(([name,body])=>name==='capture_end'&&body.captureId===17));
   assert.equal(shell.calls.tracksStopped,true);
   assert.equal(shell.elements.get('status-label').textContent,'Idle');
@@ -108,3 +115,20 @@ test('cancelled prompt releases lease that arrives late',async()=>{
   assert.ok(shell.commands.some(([name,body])=>name==='capture_end'&&body.captureId===23));
 });
 
+
+test('only completed current playback acknowledges that answer to native Talk',async()=>{
+  const shell=preview(async name=>{
+    if(name==='capture_begin')return 17;
+    if(name==='talk')return {transcript:'Heard',reply:'Reply',wav:[82,73,70,70]};
+  });
+  await shell.start();await ticks();
+  shell.frames(new Float32Array(2048).fill(.08),9);
+  shell.frames(new Float32Array(2048),18);await ticks();
+  const turn=shell.commands.find(([name])=>name==='talk')[1];
+  assert.ok(!shell.commands.some(([name])=>name==='talk_output_finished'));
+  shell.calls.playing.dispatchEvent(new Event('ended'));await ticks();
+  const [,payload]=shell.commands.find(([name])=>name==='talk_output_finished');
+  assert.equal(payload.requestId,turn.requestId);
+  assert.equal(payload.captureId,17);
+  assert.ok(!shell.commands.some(([name])=>name==='talk_interrupt'));
+});

@@ -16,7 +16,7 @@
     return String(error?.message||error||'Could not update local history.').replace(/^Error invoking remote method '[^']+':\s*/,'').slice(0,320);
   }
   function updateControls(){
-    fields['history-consent'].checked=enabled;
+    fields['history-consent'].textContent=enabled?'Pause saving captions':'Resume saving captions';
     fields['history-consent'].disabled=busy||!loaded;
     fields['history-search'].disabled=busy||!loaded;
     fields['history-query'].disabled=busy||!loaded;
@@ -90,11 +90,11 @@
     event.preventDefault();
     void load(fields['history-query'].value);
   });
-  fields['history-consent'].addEventListener('change',()=>{
-    const desired=fields['history-consent'].checked;
+  fields['history-consent'].addEventListener('click',()=>{
+    const desired=!enabled;
     void mutate(async()=>{
       await api.archiveSetConsent({personaId,enabled:desired});
-      return desired?'Saving is on for this character. Applies from the next Talk start.':
+      return desired?'Caption saving resumes for this character the next time you start Talk.':
         'Saving is off. Existing captions stay until you delete them.';
     });
   });

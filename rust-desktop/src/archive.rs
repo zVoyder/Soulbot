@@ -59,6 +59,7 @@ struct ArchiveState {
 pub struct DesktopArchive {
     path: PathBuf,
     state: Mutex<ArchiveState>,
+    legacy_scopes: Vec<ArchiveScope>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,9 +86,12 @@ pub struct HistorySnapshot {
     entries: Vec<HistoryEntry>,
 }
 impl DesktopArchive {
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, legacy_profiles: &[Profile]) -> Self {
+        let mut legacy_scopes=vec![DesktopPersona::from_profile(None).scope];
+        legacy_scopes.extend(legacy_profiles.iter().map(|p|DesktopPersona::from_profile(Some(p)).scope));
         Self {
             path,
+            legacy_scopes,
             state: Mutex::new(ArchiveState {
                 database: None,
                 generation: 0,
@@ -105,14 +109,16 @@ impl DesktopArchive {
         create: bool,
     ) -> Result<Option<&'a TranscriptArchive>, String> {
         if state.database.is_none() {
-            if !create {
-                match std::fs::symlink_metadata(&self.path) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(_) => return Err("Could not check the local transcript archive.".into()),
-                    Ok(_) => {}
-                }
-            }
-            state.database = Some(TranscriptArchive::open(&self.path).map_err(|e| e.to_string())?);
+            let pre_existing=match std::fs::symlink_metadata(&self.path) {
+                Err(error) if error.kind()==std::io::ErrorKind::NotFound=>false,
+                Err(_)=>return Err("Could not check the local transcript archive.".into()),
+                Ok(_)=>true,
+            };
+            if !create&&!pre_existing{return Ok(None);}
+            let database=TranscriptArchive::open(&self.path).map_err(|e|e.to_string())?;
+            database.migrate_desktop_defaults(if pre_existing{&self.legacy_scopes}else{&[]})
+                .map_err(|e|e.to_string())?;
+            state.database=Some(database);
         }
         Ok(state.database.as_ref())
     }
@@ -120,8 +126,8 @@ impl DesktopArchive {
         let mut state = self.lock()?;
         let generation = state.generation;
         let allowed = self
-            .database(&mut state, false)?
-            .map(|db| db.has_consent(&persona.scope))
+            .database(&mut state, true)?
+            .map(|db| db.establish_desktop_default(&persona.scope))
             .transpose()
             .map_err(|e| e.to_string())?
             .unwrap_or(false);
@@ -163,7 +169,7 @@ impl DesktopArchive {
     }
     pub fn set_consent(&self, persona: &DesktopPersona, enabled: bool) -> Result<(), String> {
         let mut state = self.lock()?;
-        if let Some(db) = self.database(&mut state, enabled)? {
+        if let Some(db) = self.database(&mut state, true)? {
             db.set_consent(&persona.scope, enabled)
                 .map_err(|e| e.to_string())?;
         }
@@ -180,7 +186,7 @@ impl DesktopArchive {
     ) -> Result<HistorySnapshot, String> {
         let mut state = self.lock()?;
         let (archive_enabled, entries) = if let Some(db) = self.database(&mut state, false)? {
-            let enabled = db.has_consent(&persona.scope).map_err(|e| e.to_string())?;
+            let enabled = db.desktop_default_enabled(&persona.scope).map_err(|e| e.to_string())?;
             let result = match query.map(str::trim).filter(|q| !q.is_empty()) {
                 Some(query) => db.search(&persona.scope, query, HISTORY_LIMIT),
                 None => db.list(&persona.scope, HISTORY_LIMIT),
@@ -191,7 +197,7 @@ impl DesktopArchive {
                 result.into_iter().map(HistoryEntry::from).collect(),
             )
         } else {
-            (false, Vec::new())
+            (true, Vec::new())
         };
         Ok(HistorySnapshot {
             persona_id: persona.scope.persona_id.clone(),
@@ -227,7 +233,7 @@ mod tests {
     };
     static NEXT: AtomicU64 = AtomicU64::new(0);
     #[test]
-    fn desktop_history_ticket_requires_opt_in_and_revocation_invalidates_pending_captions() {
+    fn desktop_history_defaults_on_and_revocation_invalidates_pending_captions() {
         let dir = std::env::temp_dir().join(format!(
             "soulbot-desktop-archive-{}-{}",
             std::process::id(),
@@ -236,7 +242,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("transcript.db");
         {
-            let storage = DesktopArchive::new(path.clone());
+            let storage = DesktopArchive::new(path.clone(), &[]);
             let persona = DesktopPersona {
                 scope: ArchiveScope {
                     persona_id: "fixture".into(),
@@ -245,9 +251,10 @@ mod tests {
                 },
                 name: "Fixture".into(),
             };
-            assert!(storage.ticket(&persona).unwrap().is_none());
+            assert!(storage.history(&persona,None).unwrap().archive_enabled);
             assert!(!path.exists());
-            storage.set_consent(&persona, true).unwrap();
+            assert!(storage.ticket(&persona).unwrap().is_some());
+            assert!(path.exists());
             let ticket = storage.ticket(&persona).unwrap().unwrap();
             assert!(
                 storage

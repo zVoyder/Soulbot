@@ -85,12 +85,29 @@ function stopAudio() {
   URL.revokeObjectURL(uri);
 }
 
+function settleNativeTurn(session, method, requestId, parameters={}) {
+  if (!session || !requestId) return;
+  const previous = session.turnSettlement;
+  const invoke = () => api?.[method]?.({requestId,...parameters});
+  const result = previous ? previous.then(invoke) : Promise.resolve().then(invoke);
+  session.turnSettlement = result;
+  // Suppress an unhandled rejection while the user is still speaking. submit
+  // awaits this same promise and fails closed before it sends a new utterance.
+  void result.catch(()=>undefined);
+}
+
 function stopTurn(endSession = false, session = capture) {
-  const requestId = endSession ? (session?.lastRequestId ?? active?.id) : active?.id;
+  const requestId = active?.id ?? playback?.requestId ?? (endSession ? session?.lastRequestId : undefined);
   active = undefined;
-  if (requestId) {
-    try { Promise.resolve(api?.stop?.({ requestId, interrupt: !endSession })).catch(() => undefined); }
-    catch { /* stopped locally even if host is already closing */ }
+  if (endSession) {
+    // capture_end releases the native session; keep an immediate cancellation for
+    // pending generation/output. A closed session is never used for new prompts.
+    if(requestId) {
+      try { void Promise.resolve(api?.stop?.({requestId,interrupt:false})).catch(()=>undefined); }
+      catch { /* already stopped locally */ }
+    }
+  } else {
+    settleNativeTurn(session,'stop',requestId,{interrupt:true});
   }
   stopAudio();
 }
@@ -111,8 +128,8 @@ function stopAll() {
   const prior = capture;
   capture = undefined;
   stopTurn(true, prior);
-  void api?.disarmCapture?.().catch(() => undefined);
   dispose(prior);
+  void api?.disarmCapture?.().catch(() => undefined);
   clearTranscript();
   show('idle', 'Microphone off.');
 }
@@ -151,14 +168,15 @@ function errorMessage(error) {
   return String(error?.message || error || 'The operation failed.').replace(/^Error invoking remote method '[^']+':\s*/, '').slice(0, 420);
 }
 
-async function playWave(wav, session) {
+async function playWave(wav, session, requestId) {
   if (session !== capture || (!ArrayBuffer.isView(wav) && !(wav instanceof ArrayBuffer)) || !wav.byteLength) return false;
   const uri = URL.createObjectURL(new Blob([wav], {type:'audio/wav'}));
   const audio = new Audio(uri);
   const version = ++outputRevision;
-  playback = { audio, uri, version };
+  playback = { audio, uri, version, requestId };
   function complete(stage, message) {
-    if (playback?.version !== version) return;
+    if (playback?.version !== version || session !== capture) return;
+    settleNativeTurn(session,stage==='listening'?'outputFinished':'stop',requestId);
     stopAudio();
     if (session === capture && !session.segment && !active) show(stage, message);
   }
@@ -187,12 +205,15 @@ async function submit(session, segment) {
   active = turn;
   show('transcribing','Sending this utterance to the local voice pipeline.');
   try {
+    if(session.turnSettlement) await session.turnSettlement;
+    if (active !== turn || session !== capture) return;
     const reply = await api.talk({ wav, requestId:id });
     if (active !== turn || session !== capture) return;
     active = undefined;
     if(!turn.captionShown)append('user', reply?.transcript);
     append('soulbot', reply?.reply);
-    if (!await playWave(reply?.wav, session) && session === capture && !session.segment && !active && !playback) {
+    if (!await playWave(reply?.wav, session, id) && session === capture && !session.segment && !active && !playback) {
+      if(reply?.reply) settleNativeTurn(session,'stop',id);
       show('listening', reply?.transcript ? 'Listening for your next turn.' : 'No speech recognized. Listening again.');
     }
   } catch (error) {
@@ -254,8 +275,7 @@ async function start() {
     const audio = { echoCancellation:true, noiseSuppression:true, autoGainControl:false, channelCount:1 };
     const mic = ui.microphone.value !== 'default' ? ui.microphone.value : getSelection('microphone');
     if (mic !== 'default') audio.deviceId = { exact:mic };
-    const memory=document.getElementById('talk-use-memory');
-    await api.armCapture?.({useMemory:memory?.checked===true&&!memory.disabled});
+    await api.armCapture?.();
     if (token !== generation) { void context.close().catch(() => undefined); return; }
     stream = await media.getUserMedia({ audio, video:false });
     if (token !== generation) { dispose({context,stream}); return; }

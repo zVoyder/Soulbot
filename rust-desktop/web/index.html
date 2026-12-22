@@ -25,13 +25,13 @@
         </svg>
         <div><p class="eyebrow">SOULBOT / DESKTOP</p><h1>Soulbot</h1></div>
       </div>
-      <span class="preview">Rust development preview</span>
+      <span class="preview">Local workspace</span>
     </header>
 
     <nav id="workspace-nav" class="workspace-nav" aria-label="Workspace">
       <button type="button" class="nav-button" data-screen="talk" aria-controls="screen-talk" aria-current="page">Talk</button>
       <button type="button" class="nav-button" data-screen="characters" aria-controls="screen-characters">Characters</button>
-      <button type="button" class="nav-button" data-screen="models" aria-controls="screen-models">Models</button>
+      <button type="button" class="nav-button" data-screen="models" aria-controls="screen-models">Packages</button>
       <button type="button" class="nav-button" data-screen="history" aria-controls="screen-history">History</button>
       <button type="button" class="nav-button" data-screen="discord" aria-controls="screen-discord" hidden>Discord</button>
     </nav>
@@ -40,11 +40,14 @@
 
     <section class="console" aria-labelledby="voice-title">
       <div class="voice-heading">
-        <div>
+        <div class="voice-intro">
           <p class="eyebrow">MICROPHONE SESSION</p>
           <h2 id="voice-title">Talk to your character</h2>
-          <p id="talk-character" class="talk-character" hidden></p>
-          <p class="detail">Uses configured local engines. A Discord account is not needed for Talk.</p>
+          <div class="talk-persona">
+            <span id="talk-avatar" class="avatar talk-avatar" aria-hidden="true"></span>
+            <p id="talk-character" class="talk-character">Your local voice companion</p>
+          </div>
+          <p class="detail">Talk runs on this PC. Choose Talk to turn on your microphone.</p>
         </div>
         <span class="status" id="status-pill" data-stage="idle"><span class="status-dot" aria-hidden="true"></span><span id="status-label">Idle</span></span>
       </div>
@@ -64,9 +67,6 @@
         <button id="stop" class="button button-secondary" type="button" disabled>Stop</button>
         <p id="status-message" role="status" aria-live="polite">Microphone off.</p>
       </div>
-      <label class="history-opt-in" for="talk-use-memory">
-        <input id="talk-use-memory" type="checkbox" disabled> Use this character's approved local Memory for this Talk session
-      </label>
     </section>
 
     <section class="transcript" aria-labelledby="transcript-title">
@@ -81,7 +81,7 @@
         <p class="empty" id="transcript-empty">Finished utterances and replies appear here.</p>
         <ol class="entries" id="transcript-list" aria-live="polite" aria-label="Conversation transcript"></ol>
       </div>
-      <p class="device-note">This live view clears on close. Audio is not archived; optional local text history is managed separately.</p>
+      <p class="device-note">This live view clears when you close the workspace. Only your final desktop captions can appear in History. No audio is stored.</p>
       <p class="feedback" data-error="true" id="history-talk-warning" role="status" hidden></p>
     </section>
     </div>
@@ -102,6 +102,7 @@
           <ul id="character-list" class="character-list"></ul>
           <p id="characters-empty" class="detail">Loading characters…</p>
         </aside>
+        <div class="character-editor-stack">
         <form id="character-form" class="card character-form" autocomplete="off">
           <fieldset id="character-fields" disabled>
             <legend id="character-editor-title">Character details</legend>
@@ -146,12 +147,19 @@
             </div>
           </fieldset>
         </form>
-      </div>
+        <p id="memory-inactive" class="card detail" hidden>Set this character as active to manage their local Memory.</p>
       <section id="desktop-memory-panel" class="card history-controls" aria-labelledby="desktop-memory-title" hidden>
-        <h3 id="desktop-memory-title">Local Character Memory</h3>
+        <div class="panel-heading">
+          <div><p class="eyebrow">PERSONAL NOTES</p><h3 id="desktop-memory-title">Memory</h3></div>
+          <button type="button" class="button button-secondary" id="memory-clear" disabled>Clear memory</button>
+        </div>
         <p id="memory-persona" class="detail"></p>
-        <p class="detail">Save short notes you approve for the active character. Notes are not automatically learned from speech and are separate from Discord and Conversation History.</p>
-        <button type="button" class="button button-secondary" id="memory-consent" disabled>Enable Memory</button>
+        <p class="detail">Notes you save help this character remember your preferences. Memory is separate from captions in History and from Discord.</p>
+        <details class="privacy-controls">
+          <summary>Memory privacy</summary>
+          <p class="device-note">Clearing memory deletes notes for this character without changing History.</p>
+          <button type="button" class="button button-secondary button-small" id="memory-consent" disabled>Manage memory</button>
+        </details>
         <p class="feedback" id="memory-feedback" role="status"></p>
         <form id="memory-form" class="character-form" autocomplete="off">
           <label for="memory-label">Note label
@@ -167,47 +175,60 @@
         </form>
         <ul class="history-entries" id="memory-notes" aria-label="Saved local character notes"></ul>
       </section>
+        </div>
+      </div>
     </section>
 
     <section id="screen-models" class="workspace-pane" aria-labelledby="model-title" hidden>
       <div class="page-heading">
         <div>
           <p class="eyebrow">LOCAL RUNTIME</p>
-          <h2 id="model-title">Models &amp; Voices</h2>
-          <p class="detail">Download the language, speech recognition, and speech synthesis models you want to run locally.</p>
+          <h2 id="model-title">Packages</h2>
+          <p class="detail">Install one language model, one transcription pack, and one voice to start talking. Packages run locally after download.</p>
         </div>
         <button type="button" id="refresh-models" class="button button-secondary">Refresh</button>
       </div>
       <p class="feedback" id="models-feedback" role="status"></p>
-      <ul class="model-list" id="model-list" aria-label="Model catalog"></ul>
-      <p id="models-empty" class="detail">Loading the catalog…</p>
+      <div id="model-list" class="package-groups" aria-label="Package catalog">
+        <section class="package-group" aria-labelledby="packages-llm-title">
+          <header><span class="package-tag">01</span><div><h3 id="packages-llm-title">Language models (LLMs)</h3><p class="detail">Think and respond. Choose a model that fits your computer.</p></div></header>
+          <ul class="model-list" id="packages-llm" aria-label="Language models"></ul>
+        </section>
+        <section class="package-group" aria-labelledby="packages-stt-title">
+          <header><span class="package-tag">02</span><div><h3 id="packages-stt-title">Transcription</h3><p class="detail">Turn your speech into text.</p></div></header>
+          <ul class="model-list" id="packages-stt" aria-label="Transcription packages"></ul>
+        </section>
+        <section class="package-group" aria-labelledby="packages-tts-title">
+          <header><span class="package-tag">03</span><div><h3 id="packages-tts-title">Voices</h3><p class="detail">Read replies aloud in your character’s voice.</p></div></header>
+          <ul class="model-list" id="packages-tts" aria-label="Voice packages"></ul>
+        </section>
+      </div>
+      <p id="models-empty" class="detail">Loading packages…</p>
     </section>
 
     <section id="screen-history" class="workspace-pane" aria-labelledby="history-title" hidden>
       <div class="page-heading">
         <div>
           <p class="eyebrow">LOCAL TRANSCRIPTS</p>
-          <h2 id="history-title">Conversation History</h2>
+          <h2 id="history-title">History</h2>
           <p id="history-persona" class="detail"></p>
-          <p class="detail">Only your finalized desktop speech can be saved here. Audio, assistant replies and Discord conversations are not stored in this history.</p>
+          <p class="detail">See the final captions of what you said in desktop Talk. History stays on this PC and does not include audio, replies, Discord conversations, or Memory notes.</p>
         </div>
       </div>
-      <div class="card history-controls">
-        <label class="history-opt-in" for="history-consent">
-          <input id="history-consent" type="checkbox" disabled aria-describedby="history-consent-help">
-          Save my final desktop speech for this character
-        </label>
-        <p id="history-consent-help" class="device-note">Off by default and separate from Live Transcript. Enabling applies from the next Talk start. Turning it off stops saving immediately.</p>
-      </div>
+      <details class="card privacy-controls">
+        <summary>History privacy</summary>
+        <p id="history-consent-help" class="device-note">Your desktop captions are saved locally by default. Pausing saving leaves existing captions in place.</p>
+        <button id="history-consent" type="button" class="button button-secondary button-small" disabled>Manage saving</button>
+      </details>
       <form class="history-search" id="history-search-form" role="search">
         <label for="history-query">Search saved captions
           <input id="history-query" type="search" maxlength="160" placeholder="Search words in your captions" disabled>
         </label>
         <button id="history-search" type="submit" class="button button-secondary" disabled>Search</button>
-        <button id="history-clear" type="button" class="button button-secondary" disabled>Delete all</button>
+        <button id="history-clear" type="button" class="button button-secondary" disabled>Clear history</button>
       </form>
       <p class="feedback" id="history-feedback" role="status"></p>
-      <p class="empty" id="history-empty">Open History to see local saved captions.</p>
+      <p class="empty" id="history-empty">No captions loaded yet.</p>
       <ul class="history-entries" id="history-entries" aria-label="Saved captions"></ul>
     </section>
 

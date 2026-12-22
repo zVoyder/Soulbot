@@ -1,6 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
 <title id="title">Souly</title>
 <desc id="description">A single mint-colored upward flame with two dark eyes on a transparent background.</desc>
-<path d="M118 23c30 17 51 46 48 78 14-7 22-20 21-40 26 23 39 48 37 78-3 50-42 85-97 85-53 0-91-34-94-80-2-29 12-51 37-73 21-18 40-31 48-48Z" fill="#a9f4c8"/>
-<g fill="#101615"><ellipse cx="97" cy="145" rx="17" ry="22"/><ellipse cx="153" cy="145" rx="17" ry="22"/></g>
+<path d="M118 23c30 17 51 46 48 78 14-7 22-20 21-40 26 23 39 48 37 78-3 50-42 85-97 85-53 0-91-34-94-80-2-29 12-51 37-73 21-18 40-31 48-48Z" fill="#a9f4c8" stroke="#317b67" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<defs><linearGradient id="eye" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#293b34"/><stop offset="0.62" stop-color="#101715"/><stop offset="1" stop-color="#0d1110"/></linearGradient></defs>
+<g fill="url(#eye)"><path d="M96 123c11 0 17 10 17 22 0 13-7 22-17 22s-17-9-17-22c0-12 6-22 17-22Z"/><path d="M153 123c11 0 17 10 17 22 0 13-7 22-17 22s-17-9-17-22c0-12 6-22 17-22Z"/></g>
 </svg>

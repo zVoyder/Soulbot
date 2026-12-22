@@ -111,6 +111,20 @@ impl ProfileStore {
         self.snapshot=next;
         Ok(self.snapshot())
     }
+    /// One local starter only for an empty catalogue. The old fallback ID
+    /// retains any existing local notes and History for the default persona.
+    pub fn seed_souly(&mut self, mascot: &[u8])->Result<(),String>{
+        if !self.snapshot.items.is_empty(){return Ok(());}
+        let id="desktop-default".to_owned();
+        let starter=Profile{
+            id:id.clone(),name:"Souly".into(),family_name:None,display_name:None,
+            soul:"You are Souly, a friendly, neutral and practical voice assistant. Reply naturally in the speaker's language. Be concise, honest about uncertainty, and helpful without making up facts.".into(),
+            model_id:None,voice_id:None,avatar_data_url:Some(avatar_data_url(mascot)?),
+        };
+        self.persist(ProfileSnapshot{active_id:Some(id),items:vec![starter]})?;
+        Ok(())
+    }
+
     pub fn save(&mut self,draft:ProfileDraft)->Result<ProfileSnapshot,String>{
         let mut next=self.snapshot();
         let name=field(&draft.name,100,false)?;
@@ -166,6 +180,28 @@ mod tests{
         assert_eq!(reopened.snapshot().items[0].name_for_talk(),"Mario Rossi");
         assert_eq!(reopened.snapshot().items[0].id,id);
     }
+    #[test]
+    fn starter_souly_is_safe_and_does_not_replace_an_existing_character() {
+        let folder=tempfile::tempdir().unwrap();
+        let p=folder.path().join("characters.json");
+        let img=image::DynamicImage::new_rgba8(16,16);
+        let mut bytes=Cursor::new(Vec::new());
+        img.write_to(&mut bytes,ImageFormat::Png).unwrap();
+        let mut store=ProfileStore::open(&p).unwrap();
+        store.seed_souly(bytes.get_ref()).unwrap();
+        let starter=store.active().unwrap();
+        assert_eq!(starter.id,"desktop-default");
+        assert_eq!(starter.name,"Souly");
+        assert!(starter.avatar_data_url.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        assert!(starter.soul.contains("friendly, neutral and practical"));
+        store.save(ProfileDraft{id:Some("desktop-default".into()),name:"My Soul".into(),soul:"My own rules".into(),..Default::default()}).unwrap();
+        let mut store=ProfileStore::open(p).unwrap();
+        store.seed_souly(b"untrusted bytes must not be read for an existing profile").unwrap();
+        assert_eq!(store.snapshot().items.len(),1);
+        assert_eq!(store.active().unwrap().name,"My Soul");
+        assert_eq!(store.active().unwrap().soul,"My own rules");
+    }
+
     #[test]
     fn reencodes_only_supported_bounded_avatars_and_can_remove_them(){
         let folder=tempfile::tempdir().unwrap();

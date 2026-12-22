@@ -11,7 +11,7 @@ class Element extends EventTarget{
 }
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
 async function build(){
-  let current={personaId:'mario',personaName:'Mario',enabled:false,notes:[]};
+  let current={personaId:'mario',personaName:'Mario',enabled:true,notes:[]};
   const calls=[],elements=new Map(),tab=new Element();
   const byId=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
   const responses={
@@ -20,6 +20,7 @@ async function build(){
     memory_save_note:body=>current={...current,notes:[
       ...current.notes.filter(note=>note.label!==body.label),{label:body.label,summary:body.summary},
     ]},
+    memory_clear:body=>current={...current,notes:[]},
     memory_forget_note:body=>current={...current,notes:current.notes.filter(note=>note.label!==body.label)},
     capture_begin:()=>12,
   };
@@ -34,16 +35,15 @@ async function build(){
 }
 const clicked=node=>node.dispatchEvent(new Event('click'));
 const submit=node=>node.dispatchEvent(new Event('submit',{cancelable:true}));
-test('local Memory defaults off, saves and edits only explicit scoped notes, then deletes',async()=>{
+test('local Memory defaults on, saves and edits scoped notes, and can clear only that character',async()=>{
   const shell=await build(),el=shell.byId;
   assert.deepEqual(shell.calls.map(call=>call[0]),['memory_snapshot']);
-  assert.equal(el('talk-use-memory').disabled,true);
-  clicked(el('memory-consent'));await ticks();
-  assert.deepEqual(JSON.parse(JSON.stringify(shell.calls.find(call=>call[0]==='memory_set_consent')[1])),{personaId:'mario',enabled:true});
+  assert.equal(el('memory-clear').disabled,true);
+  assert.equal(el('memory-save').disabled,false);
   el('memory-label').value='style';el('memory-summary').value='Prefer brief answers.';submit(el('memory-form'));await ticks();
   const row=el('memory-notes').children[0];
   assert.equal(row.children[1].textContent,'Prefer brief answers.');
-  assert.equal(el('talk-use-memory').disabled,false);
+  assert.equal(el('memory-clear').disabled,false);
   clicked(row.children[2].children[0]);
   assert.equal(el('memory-label').readOnly,true);
   el('memory-summary').value='Prefer detailed answers.';submit(el('memory-form'));await ticks();
@@ -51,22 +51,25 @@ test('local Memory defaults off, saves and edits only explicit scoped notes, the
   assert.equal(revised.children[1].textContent,'Prefer detailed answers.');
   const saved=shell.calls.filter(call=>call[0]==='memory_save_note');
   assert.deepEqual(JSON.parse(JSON.stringify(saved[1][1])),{personaId:'mario',label:'style',summary:'Prefer detailed answers.'});
-  clicked(revised.children[2].children[1]);await ticks();
+  shell.window.confirm=()=>false;
+  clicked(el('memory-clear'));await ticks();
+  assert.equal(el('memory-notes').children.length,1);
+  shell.window.confirm=()=>true;
+  clicked(el('memory-clear'));await ticks();
+  const clear=shell.calls.find(call=>call[0]==='memory_clear');
+  assert.deepEqual(JSON.parse(JSON.stringify(clear[1])),{personaId:'mario'});
   assert.equal(el('memory-notes').children.length,0);
-  assert.equal(el('talk-use-memory').disabled,true);
+  assert.equal(el('memory-clear').disabled,true);
 });
-test('ambient capture does not request Memory, explicit check sets only a boolean; persona changes reset it',async()=>{
+test('capture has no per-session Memory payload; character changes load only that profile',async()=>{
   const shell=await build(),el=shell.byId;
   await shell.window.soulbot.armCapture();
   await shell.window.soulbot.armCapture({useMemory:true});
   const payloads=shell.calls.filter(call=>call[0]==='capture_begin').map(call=>JSON.parse(JSON.stringify(call[1])));
   assert.deepEqual(Object.keys(payloads[0]),['nonce']);
-  assert.deepEqual(Object.keys(payloads[1]),['nonce','useMemory']);
-  assert.equal(payloads[1].useMemory,true);
-  el('talk-use-memory').checked=true;
+  assert.deepEqual(Object.keys(payloads[1]),['nonce']);
   shell.update({personaId:'rosa',personaName:'Rosa',enabled:true,notes:[{label:'language',summary:'Italian.'}]});
   await ticks();
-  assert.equal(el('talk-use-memory').checked,false);
   assert.match(el('memory-persona').textContent,/Rosa/);
   assert.equal(el('memory-notes').children.length,1);
 });

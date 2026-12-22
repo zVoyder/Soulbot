@@ -70,24 +70,31 @@ impl DesktopMemory {
     }
 
     pub fn snapshot(&self,identity:&DesktopMemoryIdentity)->Result<DesktopMemorySnapshot,String> {
-        let recall=match self.with(false,|db|db.review(&identity.id,DELIVERY,SCOPE)){
-            Ok(data)=>data,
-            Err(MemoryError::Unavailable)=>None,
-            Err(error)=>return Err(error.to_string()),
-        };
+        let (enabled,recall)=self.with(false,|db|{
+            let enabled=db.desktop_preference(&identity.id)?.unwrap_or(true);
+            let recall=match db.review(&identity.id,DELIVERY,SCOPE) {
+                Ok(notes)=>Some(notes),
+                Err(MemoryError::Unavailable)=>None,
+                Err(error)=>return Err(error),
+            };
+            Ok((enabled,recall))
+        }).map_err(|error|error.to_string())?.unwrap_or((true,None));
         let notes=recall.as_ref().map(|value|value.notes().iter().map(|note| DesktopNote {
             label:note.label.clone(),summary:note.summary.clone(),
         }).collect()).unwrap_or_default();
-        Ok(DesktopMemorySnapshot {persona_id:identity.id.clone(),persona_name:identity.name.clone(),enabled:recall.is_some(),notes})
+        Ok(DesktopMemorySnapshot {persona_id:identity.id.clone(),persona_name:identity.name.clone(),enabled,notes})
     }
 
     pub fn set_consent(&self,identity:&DesktopMemoryIdentity,enabled:bool)->Result<(),String> {
-        self.with(enabled,|db|db.set_consent(&identity.id,DELIVERY,SCOPE,enabled)).map_err(|error|error.to_string())?;
+        self.with(true,|db|db.set_consent(&identity.id,DELIVERY,SCOPE,enabled)).map_err(|error|error.to_string())?;
         Ok(())
     }
 
     pub fn save(&self,identity:&DesktopMemoryIdentity,label:&str,summary:&str)->Result<(),String> {
-        self.with(false,|db|db.save(&identity.id,DELIVERY,SCOPE,ApprovedSummary{label,summary}))
+        self.with(true,|db|{
+            db.default_desktop_on(&identity.id)?;
+            db.save(&identity.id,DELIVERY,SCOPE,ApprovedSummary{label,summary})
+        })
             .map_err(|error|error.to_string())?.ok_or_else(||"Enable Memory for this character before saving a note.".into())
     }
 
@@ -95,15 +102,19 @@ impl DesktopMemory {
         Ok(self.with(false,|db|db.forget(&identity.id,DELIVERY,SCOPE,label)).map_err(|error|error.to_string())?.unwrap_or(false))
     }
 
-    /// Called only when the owner explicitly checks use Memory at Talk start.
-    pub fn recall(&self,identity:DesktopMemoryIdentity,use_memory:bool)->Result<Option<DesktopRecall>,String>{
-        if !use_memory{return Ok(None);}
+    /// Recall approved local-owner notes when starting direct desktop Talk.
+    /// No implicit raw speech or Discord notes can enter this scope.
+    pub fn recall(&self,identity:DesktopMemoryIdentity)->Result<Option<DesktopRecall>,String>{
         let record=match self.with(false,|db|db.recall(&identity.id,DELIVERY,SCOPE,true)) {
             Ok(data)=>data,
             Err(MemoryError::Unavailable)=>None,
             Err(error)=>return Err(error.to_string()),
         };
         Ok(record.filter(|recall|!recall.notes().is_empty()).map(|recall|DesktopRecall{identity,recall}))
+    }
+
+    pub fn clear(&self,identity:&DesktopMemoryIdentity)->Result<usize,String>{
+        Ok(self.with(false,|db|db.clear_desktop(&identity.id)).map_err(|error|error.to_string())?.unwrap_or(0))
     }
 
     pub fn still_authorized(&self,snapshot:&DesktopRecall)->bool{
@@ -147,16 +158,17 @@ mod tests{
         let local=DesktopMemoryIdentity{id:"mario".into(),name:"Mario".into()};
         let other=DesktopMemoryIdentity{id:"rosa".into(),name:"Rosa".into()};
         assert!(local.check("rosa").is_err());
-        assert!(!store.snapshot(&local).unwrap().enabled);
-        assert!(store.recall(local.clone(),true).unwrap().is_none());
-        assert!(store.save(&local,"language","Italian").is_err());
+        assert!(store.snapshot(&local).unwrap().enabled);
+        assert!(store.recall(local.clone()).unwrap().is_none());
         assert!(!path.exists());
+        store.set_consent(&local,false).unwrap();
+        assert!(!store.snapshot(&local).unwrap().enabled);
+        assert!(store.save(&local,"language","Italian").is_err());
         store.set_consent(&local,true).unwrap();
         store.save(&local,"language","Prefer Italian.").unwrap();
         store.save(&local,"tone","Keep replies brief.").unwrap();
-        assert!(store.recall(local.clone(),false).unwrap().is_none());
-        assert!(store.recall(other.clone(),true).unwrap().is_none());
-        let old=store.recall(local.clone(),true).unwrap().unwrap();
+        assert!(store.recall(other.clone()).unwrap().is_none());
+        let old=store.recall(local.clone()).unwrap().unwrap();
         let messages=vec![
             ChatMessage{role:"system",content:"Use the character's voice.".into()},
             ChatMessage{role:"user",content:"Can you help me?".into()},
@@ -169,20 +181,19 @@ mod tests{
         assert!(store.still_authorized(&old));
         store.save(&local,"language","Prefer French.").unwrap();
         assert!(!store.still_authorized(&old));
-        let current=store.recall(local.clone(),true).unwrap().unwrap();
+        let current=store.recall(local.clone()).unwrap().unwrap();
         assert!(store.forget(&local,"tone").unwrap());
         assert!(!store.still_authorized(&current));
-        store.set_consent(&local,false).unwrap();
-        assert!(!store.snapshot(&local).unwrap().enabled);
-        store.set_consent(&local,true).unwrap();
-        assert!(store.recall(local.clone(),true).unwrap().is_none());
+        assert_eq!(store.clear(&local).unwrap(),1);
+        assert!(store.snapshot(&local).unwrap().enabled);
+        assert!(store.recall(local.clone()).unwrap().is_none());
         // A Discord account using the same character ID still cannot see any
         // desktop facts, and its own notes are never injected into local Talk.
         let mut discord=CharacterMemory::open(&path).unwrap();
         let private=Delivery::DiscordEphemeral{account:1,guild:2,channel:3};
         discord.set_consent(&local.id,private,Scope::PortablePersonal,true).unwrap();
         discord.save(&local.id,private,Scope::PortablePersonal,ApprovedSummary{label:"remote",summary:"Discord-only input."}).unwrap();
-        assert!(store.recall(local,true).unwrap().is_none());
+        assert!(store.recall(local).unwrap().is_none());
         drop((discord,store));
         std::fs::remove_dir_all(directory).unwrap();
     }

@@ -5,10 +5,10 @@
   const nav=[...document.querySelectorAll('#workspace-nav [data-screen]')];
   const pages=Object.fromEntries(nav.map(button=>[button.dataset.screen,byId('screen-'+button.dataset.screen)]));
   const controls=Object.fromEntries([
-    'talk-character','character-form','character-fields','character-editor-title','character-feedback','new-character',
+    'talk-character','talk-avatar','character-form','character-fields','character-editor-title','character-feedback','new-character',
     'character-list','characters-empty','character-name','character-family','character-display','character-soul',
     'character-model','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
-    'save-character','activate-character','refresh-models','models-feedback','model-list','models-empty',
+    'save-character','activate-character','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
   ].map(id=>[id,byId(id)]));
   const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-voice'];
   const downloadStates={available:'Available',downloading:'Downloading',installed:'Installed',error:'Download error'};
@@ -71,8 +71,8 @@
     controls['characters-empty'].hidden=snapshot.items.length>0;
     controls['characters-empty'].textContent='No saved characters yet.';
     const current=find(snapshot.activeId);
-    controls['talk-character'].textContent=current?'Active character: '+display(current):'';
-    controls['talk-character'].hidden=!current;
+    controls['talk-character'].textContent=current?display(current):'Your local voice companion';
+    if(controls['talk-avatar']) avatar(controls['talk-avatar'],current||{name:'Soulbot'});
   }
   function editorButtons() {
     const item=find(draftId), saved=!!item;
@@ -87,7 +87,7 @@
     avatar(controls['avatar-preview'],item||{name:controls['character-name'].value||'New'});
   }
   function selectModels(target,kind,selected) {
-    const options=[new Option('Host default','')];
+    const options=[new Option('Automatic','')];
     const visible=[...models.values()].filter(item=>item.kind===kind);
     for(const item of visible) {
       const tag=item.status==='installed'?'':' (not installed)';
@@ -115,6 +115,8 @@
     selectModels(controls['character-model'],'llm',item?.modelId||'');
     selectModels(controls['character-voice'],'tts',item?.voiceId||'');
     paintCharacters();editorButtons();
+    controls['character-form'].dataset.personaId=draftId||'';
+    window.dispatchEvent(new Event('soulbot:character-editor-changed'));
   }
   function chooseEditor(id) {
     if(busy||id===draftId&&draftReady)return;
@@ -189,7 +191,7 @@
       const button=document.createElement('button');button.type='button';button.className='button button-secondary';
       button.addEventListener('click',()=>void modelAction(item.id));
       const progress=document.createElement('progress');progress.className='model-progress';progress.hidden=true;
-      row.append(text,button,progress);controls['model-list'].append(row);
+      row.append(text,button,progress);(controls['packages-'+item.kind]||controls['model-list']).append(row);
       parts={row,title,meta,status,button,progress};modelCards.set(item.id,parts);
     }
     const {row,title,meta,status,button,progress}=parts;
@@ -226,19 +228,19 @@
   async function loadModels(force=false) {
     if(loadingModels)return loadingModels;
     if(!isFn('models')) {
-      feedback('models','The model catalog is unavailable in this desktop build.',true);
+      feedback('models','The package catalog is unavailable in this desktop build.',true);
       controls['models-empty'].textContent='Catalog unavailable.';
       return;
     }
     if(!force&&models.size)return;
-    feedback('models','Loading model catalog…');
+    feedback('models','Loading package catalog…');
     const rev=++revisions;
     loadingModels=(async()=>{
       try {
         const result=await api.models();
-        if(!Array.isArray(result))throw new Error('The desktop host did not return a model catalog.');
+        if(!Array.isArray(result))throw new Error('The desktop host did not return a package catalog.');
         for(const entry of result)setModel(entry,rev);
-        if(!models.size)controls['models-empty'].textContent='No catalog models found.';
+        if(!models.size)controls['models-empty'].textContent='No packages found.';
         feedback('models','');
       } catch(error) {
         feedback('models',cleanError(error),true);

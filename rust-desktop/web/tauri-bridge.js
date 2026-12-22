@@ -10,12 +10,12 @@
     return () => { disposed = true; if (detach) detach(); };
   }
   window.soulbot = Object.freeze({
-    async armCapture({useMemory=false}={}) {
+    async armCapture() {
       const current = ++version;
       const nonce = 'capture-' + current;
       pendingNonce = nonce;
       let id;
-      try { id = await app.core.invoke('capture_begin',useMemory===true?{nonce,useMemory:true}:{nonce}); }
+      try { id = await app.core.invoke('capture_begin',{nonce}); }
       finally { if (pendingNonce === nonce) pendingNonce=null; }
       if (current !== version) {
         await app.core.invoke('capture_end',{captureId:id});
@@ -38,7 +38,8 @@
       const result = await app.core.invoke('talk',{captureId,requestId,wav:Array.from(new Uint8Array(wav))});
       return {...result, wav:Array.isArray(result.wav)?Uint8Array.from(result.wav):undefined};
     },
-    async stop({requestId}) { await app.core.invoke('talk_interrupt',{requestId}); },
+    async stop({requestId}) { if(captureId) await app.core.invoke('talk_interrupt',{captureId,requestId}); },
+    async outputFinished({requestId}) { if(captureId) await app.core.invoke('talk_output_finished',{captureId,requestId}); },
     onStatus(callback) { return listen('soulbot:status',callback); },
     onStopListening(callback) { return listen('soulbot:stop-listening',callback); },
     discordStatus() { return app.core.invoke('discord_status'); },
@@ -59,6 +60,7 @@
     memorySnapshot() { return app.core.invoke('memory_snapshot'); },
     memoryConsent({personaId,enabled}) { return app.core.invoke('memory_set_consent',{personaId,enabled}); },
     memorySave({personaId,label,summary}) { return app.core.invoke('memory_save_note',{personaId,label,summary}); },
+    memoryClear({personaId}) { return app.core.invoke('memory_clear',{personaId}); },
     memoryForget({personaId,label}) { return app.core.invoke('memory_forget_note',{personaId,label}); },
     archiveHistory({query}) { return app.core.invoke('archive_history',{query}); },
     archiveSetConsent({personaId,enabled}) { return app.core.invoke('archive_set_consent',{personaId,enabled}); },

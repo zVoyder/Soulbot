@@ -14,7 +14,7 @@ class Element extends EventTarget {
 const settle=async()=>{for(let i=0;i<3;i++)await new Promise(r=>setImmediate(r));};
 test('History uses local IPC consent, literal search, safe text and scoped deletion from the desktop UI',async()=>{
   const nav=new Element(), nodes=new Map(), listeners=new Map(), calls=[], confirmations=[];
-  let consent=false;
+  let consent=true;
   let entries=[{id:'utterance-1',text:'<img src=x onerror=alert(1)> caffè',timestampMs:90000}];
   const window={confirm:message=>{confirmations.push(message);return true;},__TAURI__:{
     core:{invoke:async(command,body)=>{
@@ -40,13 +40,16 @@ test('History uses local IPC consent, literal search, safe text and scoped delet
   assert.equal(el('history-consent').disabled,true);
   action(nav,'click');await settle();
   assert.equal(el('history-persona').textContent,'Active character: Nerea');
-  assert.equal(el('history-consent').checked,false);
+  assert.equal(el('history-consent').textContent,'Pause saving captions');
   assert.equal(el('history-consent').disabled,false);
   assert.equal(el('history-entries').children[0].children[0].children[1].textContent,entries[0].text);
   assert.equal(el('history-entries').children[0].children[0].children[1].children.length,0);
-  el('history-consent').checked=true;action(el('history-consent'),'change');await settle();
-  assert.equal(el('history-consent').checked,true);
-  assert.match(el('history-feedback').textContent,/next Talk start/);
+  action(el('history-consent'),'click');await settle();
+  assert.equal(el('history-consent').textContent,'Resume saving captions');
+  assert.match(el('history-feedback').textContent,/Existing captions stay/);
+  action(el('history-consent'),'click');await settle();
+  assert.equal(el('history-consent').textContent,'Pause saving captions');
+  assert.match(el('history-feedback').textContent,/next time you start Talk/);
   el('history-query').value='missing';action(el('history-search-form'),'submit');await settle();
   assert.equal(el('history-entries').children.length,0);
   assert.match(el('history-empty').textContent,/No captions match/);

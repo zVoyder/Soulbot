@@ -260,6 +260,12 @@ impl TranscriptArchive {
                 PRIMARY KEY(persona,route,guild,channel,speaker),
                 CHECK((route=0 AND guild='' AND channel='') OR (route=1 AND guild<>'' AND channel<>''))
             ) STRICT;
+            CREATE TABLE IF NOT EXISTS local_history_opt_out(
+                persona TEXT NOT NULL, speaker TEXT NOT NULL, PRIMARY KEY(persona,speaker)
+            ) STRICT;
+            CREATE TABLE IF NOT EXISTS local_history_default_schema(
+                version INTEGER PRIMARY KEY CHECK(version=1)
+            ) STRICT;
             CREATE TABLE IF NOT EXISTS transcript_caption (
                 row_id INTEGER PRIMARY KEY,
                 persona TEXT NOT NULL, route INTEGER NOT NULL, guild TEXT NOT NULL,
@@ -293,12 +299,64 @@ impl TranscriptArchive {
         } else {
             "DELETE FROM transcript_opt_in WHERE persona=? AND route=? AND guild=? AND channel=? AND speaker=?"
         };
-        self.db.execute(
-            query,
-            params![s.persona, s.route, s.guild, s.channel, s.speaker],
-        )?;
+        let tx=self.db.unchecked_transaction()?;
+        tx.execute(query,params![s.persona,s.route,s.guild,s.channel,s.speaker])?;
+        if matches!(scope.source, ArchiveSource::Desktop) {
+            let update=if enabled {
+                "DELETE FROM local_history_opt_out WHERE persona=?1 AND speaker=?2"
+            } else {
+                "INSERT OR IGNORE INTO local_history_opt_out(persona,speaker) VALUES(?1,?2)"
+            };
+            tx.execute(update,params![s.persona,s.speaker])?;
+        }
+        tx.commit()?;
         Ok(())
     }
+
+    /// The old schema represented denial by deleting opt-in rows. Preserve
+    /// absent consent for known profiles when upgrading an existing archive.
+    /// Fresh archives pass no scopes and take the new desktop default.
+    pub fn migrate_desktop_defaults(&self, old_scopes:&[ArchiveScope])->Result<(),ArchiveError>{
+        let tx=self.db.unchecked_transaction()?;
+        let first=tx.execute("INSERT OR IGNORE INTO local_history_default_schema(version) VALUES(1)", [])?!=0;
+        if first {
+            for scope in old_scopes {
+                if !matches!(scope.source,ArchiveSource::Desktop){return Err(ArchiveError::InvalidInput("Expected a desktop history scope."));}
+                let s=Scope::try_from(scope)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO local_history_opt_out(persona,speaker)
+                     SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM transcript_opt_in
+                       WHERE persona=?1 AND speaker=?2 AND route=0 AND guild='' AND channel='')",
+                    params![s.persona,s.speaker],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// This default is only available to native local desktop scopes. The
+    /// ordinary explicit opt-in API for Discord remains unchanged.
+    pub fn desktop_default_enabled(&self, scope:&ArchiveScope)->Result<bool,ArchiveError>{
+        if !matches!(scope.source,ArchiveSource::Desktop){return Err(ArchiveError::InvalidInput("Expected a desktop history scope."));}
+        let s=Scope::try_from(scope)?;
+        Ok(self.db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM local_history_opt_out WHERE persona=?1 AND speaker=?2)",
+            params![s.persona,s.speaker],|row|row.get(0),
+        )?)
+    }
+    pub fn establish_desktop_default(&self, scope:&ArchiveScope)->Result<bool,ArchiveError>{
+        if !matches!(scope.source,ArchiveSource::Desktop){return Err(ArchiveError::InvalidInput("Expected a desktop history scope."));}
+        let s=Scope::try_from(scope)?;
+        self.db.execute(
+            "INSERT OR IGNORE INTO transcript_opt_in(persona,route,guild,channel,speaker)
+             SELECT ?1,0,'','',?2 WHERE NOT EXISTS(
+               SELECT 1 FROM local_history_opt_out WHERE persona=?1 AND speaker=?2)",
+            params![s.persona,s.speaker],
+        )?;
+        self.has_consent(scope)
+    }
+
     pub fn has_consent(&self, scope: &ArchiveScope) -> Result<bool, ArchiveError> {
         let s = Scope::try_from(scope)?;
         let allowed=self.db.query_row(
@@ -576,6 +634,34 @@ mod tests {
             Err(ArchiveError::InvalidPath)
         ));
     }
+    #[test]
+    fn desktop_defaults_preserve_legacy_opt_out_and_never_approve_discord() {
+        let f=Fixture::new();
+        let db=TranscriptArchive::open(&f.archive_path()).unwrap();
+        let scope=|id:&str|ArchiveScope{persona_id:id.into(),speaker_id:"desktop-owner".into(),source:ArchiveSource::Desktop};
+        let allowed=scope("allowed");
+        let denied=scope("denied");
+        let fresh=scope("fresh");
+        let discord=ArchiveScope{persona_id:"fresh".into(),speaker_id:"7".into(),
+            source:ArchiveSource::Discord{guild_id:"8".into(),channel_id:"9".into()}};
+        db.set_consent(&allowed,true).unwrap();
+        db.migrate_desktop_defaults(&[allowed.clone(),denied.clone()]).unwrap();
+        assert!(db.establish_desktop_default(&allowed).unwrap());
+        assert!(!db.desktop_default_enabled(&denied).unwrap());
+        assert!(!db.establish_desktop_default(&denied).unwrap());
+        assert!(db.desktop_default_enabled(&fresh).unwrap());
+        assert!(db.establish_desktop_default(&fresh).unwrap());
+        assert!(!db.has_consent(&discord).unwrap());
+        assert!(db.establish_desktop_default(&discord).is_err());
+        db.set_consent(&fresh,false).unwrap();
+        drop(db);
+        let reopened=TranscriptArchive::open(&f.archive_path()).unwrap();
+        reopened.migrate_desktop_defaults(&[allowed,denied,fresh.clone()]).unwrap();
+        assert!(!reopened.establish_desktop_default(&fresh).unwrap());
+        reopened.set_consent(&fresh,true).unwrap();
+        assert!(reopened.establish_desktop_default(&fresh).unwrap());
+    }
+
     #[cfg(unix)]
     #[test]
     fn does_not_follow_a_sqlite_file_symbolic_link() {

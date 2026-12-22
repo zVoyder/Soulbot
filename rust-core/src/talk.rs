@@ -35,7 +35,23 @@ pub trait TalkRuntime: Send+Sync {
 #[derive(Debug, Eq, PartialEq)]
 pub struct TalkReply { pub transcript: String, pub reply: String, pub wav: Vec<u8> }
 #[derive(Default)]
-struct State { active:Option<Job>, history:Vec<ChatMessage> }
+struct State {
+    active:Option<Job>,
+    history:Vec<ChatMessage>,
+    /// The latest rendered reply can be discarded until playback completes
+    /// or a subsequent turn is accepted.
+    pending_output:Option<String>,
+}
+fn add_prompt_message(prompt:&mut Vec<ChatMessage>,message:ChatMessage) {
+    if message.role=="user" {
+        if let Some(last)=prompt.last_mut().filter(|last|last.role=="user"){
+            let older=last.content.chars().rev().take(1200).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+            last.content=format!("Previous interrupted request, for context only: {older}\n\nCurrent request: {}",message.content);
+            return;
+        }
+    }
+    prompt.push(message);
+}
 #[derive(Clone)]
 struct Job { id:String, cancelled:Arc<AtomicBool> }
 impl Job {
@@ -66,6 +82,12 @@ impl TalkCoordinator {
         let job=Job{id:request_id.to_owned(),cancelled:Arc::new(AtomicBool::new(false))};
         {
             let mut state=self.state();
+            // The player may fail before it can acknowledge completion.
+            // Never use an unconfirmed assistant answer to guide a new turn.
+            if state.pending_output.take().is_some()
+                && state.history.last().is_some_and(|message|message.role=="assistant") {
+                state.history.pop();
+            }
             if let Some(prior)=state.active.replace(job.clone()) {prior.cancel();}
         }
         let result=(||{
@@ -83,9 +105,9 @@ impl TalkCoordinator {
             {
                 let state=self.state();
                 if !Self::is_current(&state,&job) {return Err(TalkError::Cancelled);}
-                prompt.extend_from_slice(&state.history);
+                for message in state.history.iter().cloned() {add_prompt_message(&mut prompt,message);}
             }
-            prompt.push(user.clone());
+            add_prompt_message(&mut prompt,user);
             self.verify(&job)?;
             notify(TalkStage::Thinking,&transcript);
             let reply=runtime.reply(&prompt,job.flags());
@@ -108,6 +130,7 @@ impl TalkCoordinator {
                 if !turn.wav.is_empty(){
                     state.history.push(ChatMessage{role:"user",content:turn.transcript.clone()});
                     state.history.push(ChatMessage{role:"assistant",content:turn.reply.clone()});
+                    state.pending_output=Some(job.id.clone());
                     let excess=state.history.len().saturating_sub(8);
                     state.history.drain(..excess);
                 }
@@ -116,17 +139,29 @@ impl TalkCoordinator {
         } else if result.is_ok() {return Err(TalkError::Cancelled);}
         result
     }
-    /// Barge-in cancels the answer in progress without dropping completed conversation turns.
+    /// Barge-in cancels active generation or removes the latest unplayed
+    /// assistant contribution, while keeping the user's own utterance.
     pub fn interrupt(&self,request_id:&str) {
         let mut state=self.state();
-        if state.active.as_ref().map(|job|job.id==request_id).unwrap_or(false){
+        if state.active.as_ref().is_some_and(|job|job.id==request_id){
             if let Some(job)=state.active.take(){job.cancel();}
+        } else if state.active.is_none() && state.pending_output.as_deref()==Some(request_id) {
+            state.pending_output=None;
+            if state.history.last().is_some_and(|message|message.role=="assistant"){state.history.pop();}
         }
+    }
+
+    /// The renderer signals this only when the matching audio really ends.
+    /// A delayed completion event cannot finalize any newer turn.
+    pub fn output_finished(&self,request_id:&str){
+        let mut state=self.state();
+        if state.pending_output.as_deref()==Some(request_id){state.pending_output=None;}
     }
     /// End the current local conversation, cancel work and forget transient turns.
     pub fn stop(&self) {
         let mut state=self.state();
         if let Some(job)=state.active.take(){job.cancel();}
         state.history.clear();
+        state.pending_output=None;
     }
 }

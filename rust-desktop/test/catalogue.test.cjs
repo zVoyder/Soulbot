@@ -72,7 +72,7 @@ test('character edits, local avatar bytes, activation stops Talk and leaves the 
   shell.buttons[1].click();await tick();
   assert.equal(shell.el.get('screen-talk').hidden,true);
   assert.equal(shell.el.get('screen-characters').hidden,false);
-  assert.equal(shell.el.get('talk-character').textContent,'Active character: Aurel');
+  assert.equal(shell.el.get('talk-character').textContent,'Aurel');
   shell.el.get('new-character').click();
   shell.el.get('character-name').value='Mira';
   shell.el.get('character-family').value='Dawn';
@@ -80,7 +80,7 @@ test('character edits, local avatar bytes, activation stops Talk and leaves the 
   shell.el.get('character-form').dispatchEvent(new Event('submit',{cancelable:true}));
   await tick();
   assert.equal(shell.el.get('character-name').value,'Mira');
-  assert.equal(shell.el.get('talk-character').textContent,'Active character: Aurel');
+  assert.equal(shell.el.get('talk-character').textContent,'Aurel');
   const input=shell.el.get('avatar-file');
   input.files=[{type:'image/png',size:3,name:'mira.png',arrayBuffer:async()=>Uint8Array.of(1,2,3).buffer}];
   input.dispatchEvent(new Event('change'));
@@ -92,7 +92,7 @@ test('character edits, local avatar bytes, activation stops Talk and leaves the 
   shell.el.get('activate-character').click();await tick();
   const index=shell.calls.findIndex(([key])=>key==='activate');
   assert.deepEqual(shell.calls[index-1],['pause']);
-  assert.equal(shell.el.get('talk-character').textContent,'Active character: Mira Dawn');
+  assert.equal(shell.el.get('talk-character').textContent,'Mira Dawn');
   shell.el.get('remove-avatar').click();await tick();
   assert.equal(shell.el.get('avatar-preview').children.length,0);
   assert.equal(shell.el.get('avatar-preview').textContent,'MD');
@@ -102,12 +102,14 @@ test('download, cancel, progress and host-installed status are distinct',async()
   const item={id:'a-local-model',kind:'llm',title:'Local model',bytes:1000,license:'MIT',status:'available'};
   const requested=[];let current=item, finishDownload;
   const shell=setup({
-    models:async()=>[current],
+    models:async()=>[current,{id:'local-stt',kind:'stt',title:'Local transcription',status:'available'},{id:'ocal-voice',kind:'tts',title:'Local voice',status:'available'}],
     downloadModel:async({id})=>{requested.push(['download',id]);await new Promise(r=>{finishDownload=r;});},
     cancelModel:async({id})=>{requested.push(['cancel',id]);current=item;shell.emit(current);finishDownload();},
   });
   shell.buttons[2].click();await tick();assert.deepEqual(requested,[]);
-  const card=shell.el.get('model-list').children[0],button=card.children[1],progress=card.children[2];
+  assert.equal(shell.el.get('packages-stt').children.length,1);
+  assert.equal(shell.el.get('packages-tts').children.length,1);
+  const card=shell.el.get('packages-llm').children[0],button=card.children[1],progress=card.children[2];
   button.click();await tick();assert.deepEqual(requested,[['download',item.id]]);
   current={...item,status:'downloading',receivedBytes:1000};shell.emit(current);
   assert.equal(button.textContent,'Cancel');

@@ -165,6 +165,42 @@ impl CharacterMemory {
         Ok(())
     }
 
+    /// Missing desktop preferences inherit the product default. Explicit
+    /// revocations are rows too and must never be treated as missing.
+    pub fn desktop_preference(&self, persona: &str) -> Result<Option<bool>, MemoryError> {
+        let key = access(persona, Delivery::DesktopPrivate, Scope::DesktopOnly)?;
+        Ok(self.db.query_row(
+            "SELECT enabled FROM consent WHERE persona=?1 AND principal=?2 AND bucket=?3",
+            params![key.persona,key.principal,key.bucket], |row| row.get(0),
+        ).optional()?)
+    }
+
+    /// Initialize only the exact desktop-owner scope, and only if absent.
+    /// This does not opt in Discord accounts or undo a persisted opt-out.
+    pub fn default_desktop_on(&mut self, persona: &str) -> Result<(), MemoryError> {
+        let key = access(persona, Delivery::DesktopPrivate, Scope::DesktopOnly)?;
+        self.db.execute(
+            "INSERT INTO consent(persona,principal,bucket,enabled,revision) VALUES(?1,?2,?3,1,1)
+             ON CONFLICT(persona,principal,bucket) DO NOTHING",
+            params![key.persona,key.principal,key.bucket],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the current desktop owner's notes for one character without
+    /// changing the setting. Bump the revision to fence all pending answers.
+    pub fn clear_desktop(&mut self, persona: &str) -> Result<usize, MemoryError> {
+        let key = access(persona, Delivery::DesktopPrivate, Scope::DesktopOnly)?;
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let count = tx.execute(
+            "DELETE FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3",
+            params![key.persona,key.principal,key.bucket],
+        )?;
+        bump(&tx,&key)?;
+        tx.commit()?;
+        Ok(count)
+    }
+
     /// Explicit confirmed user write only. Never saves a raw input or audio by
     /// default. A short typed note does not confer any action permission.
     pub fn save(&mut self,persona:&str,delivery:Delivery,scope:Scope,approved:ApprovedSummary<'_>)->Result<(),MemoryError>{
@@ -251,6 +287,38 @@ mod tests{
     fn db()->CharacterMemory{CharacterMemory::initialize(Connection::open_in_memory().unwrap()).unwrap()}
     fn private(account:u64,guild:u64,channel:u64)->Delivery{Delivery::DiscordEphemeral{account,guild,channel}}
     fn note(text:&str)->ApprovedSummary<'_>{ApprovedSummary{label:"style",summary:text}}
+
+    #[test] fn default_local_memory_does_not_override_explicit_disabling_or_discord() {
+        let mut store=db();
+        let private=private(1,10,20);
+        assert!(store.desktop_preference("mario").unwrap().is_none());
+        store.default_desktop_on("mario").unwrap();
+        assert_eq!(store.desktop_preference("mario").unwrap(),Some(true));
+        assert!(store.review("mario",private,Scope::PortablePersonal).is_err());
+        store.set_consent("mario",Delivery::DesktopPrivate,Scope::DesktopOnly,false).unwrap();
+        store.default_desktop_on("mario").unwrap();
+        assert_eq!(store.desktop_preference("mario").unwrap(),Some(false));
+        assert!(store.save("mario",Delivery::DesktopPrivate,Scope::DesktopOnly,note("not saved")).is_err());
+    }
+
+    #[test] fn clearing_local_memory_preserves_other_scopes_and_fences_old_result() {
+        let mut store=db();
+        let desktop=Delivery::DesktopPrivate;
+        let discord=private(4,8,15);
+        for id in ["mario","rosa"] {
+            store.default_desktop_on(id).unwrap();
+            store.save(id,desktop,Scope::DesktopOnly,note(id)).unwrap();
+        }
+        store.set_consent("mario",discord,Scope::PortablePersonal,true).unwrap();
+        store.save("mario",discord,Scope::PortablePersonal,note("remote")).unwrap();
+        let old=store.recall("mario",desktop,Scope::DesktopOnly,true).unwrap();
+        assert_eq!(store.clear_desktop("mario").unwrap(),1);
+        assert_eq!(store.desktop_preference("mario").unwrap(),Some(true));
+        assert!(store.review("mario",desktop,Scope::DesktopOnly).unwrap().notes().is_empty());
+        assert!(!store.still_authorized(&old,"mario",desktop,Scope::DesktopOnly).unwrap());
+        assert_eq!(store.review("rosa",desktop,Scope::DesktopOnly).unwrap().notes()[0].summary,"rosa");
+        assert_eq!(store.review("mario",discord,Scope::PortablePersonal).unwrap().notes()[0].summary,"remote");
+    }
 
     #[test] fn portable_facts_follow_only_the_same_persona_and_authenticated_account(){
         let mut store=db();let a=private(1,10,20);let b=private(1,11,21);

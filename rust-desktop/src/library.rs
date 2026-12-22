@@ -52,8 +52,10 @@ fn kind_name(kind: ModelKind) -> &'static str {
 }
 impl Library {
     pub fn open(root: PathBuf) -> Result<Self, String> {
+        let mut profiles=ProfileStore::open(root.join("characters.json"))?;
+        profiles.seed_souly(include_bytes!("../assets/soul-mascot.png"))?;
         Ok(Self {
-            profiles: Mutex::new(ProfileStore::open(root.join("characters.json"))?),
+            profiles: Mutex::new(profiles),
             catalogue: ModelCatalogue::bundled().map_err(|e| e.to_string())?,
             models_dir: root.join("models"),
             downloads: Mutex::default(),

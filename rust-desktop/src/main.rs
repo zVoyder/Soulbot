@@ -371,7 +371,7 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String, use_memory:Option<bool>) -> Result<u64, String> {
+async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String) -> Result<u64, String> {
     require_main(&window)?;
     if !valid_request_id(&nonce){return Err("Invalid Talk start request.".into());}
     let activity = Arc::new(desktop.protect_activity()?);
@@ -398,7 +398,7 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     let memory=Arc::clone(&desktop.memory);
     let memory_identity=DesktopMemoryIdentity::from_profile(character.as_ref());
     let result=tauri::async_runtime::spawn_blocking(move || {
-        let notes=memory.recall(memory_identity,use_memory.unwrap_or(false))?;
+        let notes=memory.recall(memory_identity)?;
         let mut runtime=configured_runtime(library, character, &cancel, activity, engine_resources)?;
         runtime.memory_recall=notes.map(Arc::new);
         Ok(runtime)
@@ -436,17 +436,33 @@ fn capture_end(
     Ok(())
 }
 
+fn validate_talk_callback(window:&WebviewWindow,request_id:&str)->Result<(),String>{
+    require_main(window)?;
+    if !valid_request_id(request_id){return Err("Invalid Talk request ID.".into());}
+    Ok(())
+}
+
 #[tauri::command]
 fn talk_interrupt(
-    window: WebviewWindow,
-    desktop: State<'_, Desktop>,
-    request_id: String,
-) -> Result<(), String> {
-    require_main(&window)?;
-    if !valid_request_id(&request_id) {
-        return Err("Invalid Talk request ID.".into());
+    window:WebviewWindow, desktop:State<'_,Desktop>, capture_id:u64, request_id:String,
+)->Result<(),String>{
+    validate_talk_callback(&window,&request_id)?;
+    let _slot=desktop.runtime_slot();
+    if capture_id!=0 && desktop.active_capture.load(Ordering::SeqCst)==capture_id {
+        desktop.coordinator.interrupt(&request_id);
     }
-    desktop.coordinator.interrupt(&request_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn talk_output_finished(
+    window:WebviewWindow, desktop:State<'_,Desktop>, capture_id:u64, request_id:String,
+)->Result<(),String>{
+    validate_talk_callback(&window,&request_id)?;
+    let _slot=desktop.runtime_slot();
+    if capture_id!=0 && desktop.active_capture.load(Ordering::SeqCst)==capture_id {
+        desktop.coordinator.output_finished(&request_id);
+    }
     Ok(())
 }
 
@@ -714,6 +730,18 @@ fn memory_forget_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:
 }
 
 #[tauri::command]
+fn memory_clear(window: WebviewWindow, desktop: State<'_,Desktop>, persona_id: String) -> Result<DesktopMemorySnapshot,String> {
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+    let identity=DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref());
+    identity.check(&persona_id)?;
+    desktop.memory.clear(&identity)?;
+    stop_capture(window.app_handle());
+    desktop.memory.snapshot(&identity)
+}
+
+#[tauri::command]
 fn archive_history(window:WebviewWindow,desktop:State<'_,Desktop>,query:Option<String>)->Result<HistorySnapshot,String>{
     require_main(&window)?;
     let persona=DesktopPersona::from_library(&desktop.library);
@@ -884,10 +912,10 @@ fn main() {
             capture_begin,
             capture_cancel_pending,
             capture_end,
-            talk_interrupt,
+            talk_interrupt, talk_output_finished,
             talk, characters, save_character, activate_character, pick_avatar, remove_avatar, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
-            memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note,
+            memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
             discord_status, discord_configure, discord_forget, discord_start, discord_stop
         ])
         .setup(|app| {
@@ -900,7 +928,8 @@ fn main() {
             let root=app.path().app_data_dir()?;
             let library=Library::open(root.clone()).map_err(std::io::Error::other)?;
             let engine_resources = app.path().resource_dir().ok();
-            app.manage(Desktop::new(library, DesktopArchive::new(root.join("transcripts.sqlite3")), DesktopMemory::new(root.join("character-memory.sqlite3")), engine_resources));
+            let archive=DesktopArchive::new(root.join("transcripts.sqlite3"),&library.characters().items);
+            app.manage(Desktop::new(library,archive,DesktopMemory::new(root.join("character-memory.sqlite3")),engine_resources));
             let open = MenuItem::with_id(app, "open", "Open Soulbot", true, None::<&str>)?;
             let hide = MenuItem::with_id(app, "hide", "Close workspace", true, None::<&str>)?;
             let stop = MenuItem::with_id(app, "stop", "Stop listening", true, None::<&str>)?;

@@ -34,6 +34,7 @@ fn talks_through_local_stages_and_uses_the_chosen_soul(){
     assert_eq!(result.transcript,"Ciao Mario");assert_eq!(result.reply,"Ciao");assert_eq!(result.wav,wave());
     assert_eq!(*stages.lock().unwrap(),vec![TalkStage::Transcribing,TalkStage::Thinking,TalkStage::Speaking]);
     assert_eq!(runtime.0.lock().unwrap()[0].content,"You are Mario.");
+    c.output_finished("first");
     c.talk(&runtime,"second",&wave(),"You are Mario.",|_,_|{}).unwrap();
     assert_eq!(runtime.0.lock().unwrap().len(),4);
     c.stop();
@@ -61,4 +62,44 @@ fn late_result_cannot_escape_after_interruption(){
         blocked.release.wait();
         assert_eq!(first.join().unwrap(),Err(TalkError::Cancelled));
     });
+}
+
+#[test]
+fn interrupted_playback_keeps_user_context_but_forgets_unheard_assistant_text(){
+    let c=TalkCoordinator::new();
+    let runtime=LocalFixture::default();
+    c.talk(&runtime,"first",&wave(),"",|_,_|{}).unwrap();
+    c.interrupt("first");
+    c.output_finished("first"); // delayed player event after barge-in
+    c.talk(&runtime,"second",&wave(),"",|_,_|{}).unwrap();
+    let prompt=runtime.0.lock().unwrap();
+    assert!(!prompt.iter().any(|message|message.role=="assistant"));
+    assert_eq!(prompt.iter().filter(|message| message.role=="user").count(),1);
+    assert!(prompt.last().unwrap().content.contains("Previous interrupted request"));
+}
+
+#[test]
+fn completed_playback_and_newer_output_ignore_old_callbacks(){
+    let c=TalkCoordinator::new();
+    let runtime=LocalFixture::default();
+    c.talk(&runtime,"first",&wave(),"",|_,_|{}).unwrap();
+    c.output_finished("first");
+    c.interrupt("first");
+    c.talk(&runtime,"second",&wave(),"",|_,_|{}).unwrap();
+    c.output_finished("first"); // cannot acknowledge second
+    c.interrupt("first"); // cannot discard second
+    c.interrupt("second"); // still unplayed
+    c.talk(&runtime,"third",&wave(),"",|_,_|{}).unwrap();
+    let prompt=runtime.0.lock().unwrap();
+    assert_eq!(prompt.iter().filter(|message|message.role=="assistant").count(),1);
+    assert!(prompt.last().unwrap().content.contains("Previous interrupted request"));
+}
+
+#[test]
+fn failed_unacknowledged_playback_stays_out_of_the_next_reply(){
+    let c=TalkCoordinator::new();
+    let runtime=LocalFixture::default();
+    c.talk(&runtime,"failed-output",&wave(),"",|_,_|{}).unwrap();
+    c.talk(&runtime,"next",&wave(),"",|_,_|{}).unwrap();
+    assert!(!runtime.0.lock().unwrap().iter().any(|entry|entry.role=="assistant"));
 }

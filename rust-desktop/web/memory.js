@@ -6,8 +6,8 @@
   const panel=byId('desktop-memory-panel'), consent=byId('memory-consent'), list=byId('memory-notes');
   const message=byId('memory-feedback'), character=byId('memory-persona'), form=byId('memory-form');
   const label=byId('memory-label'), summary=byId('memory-summary'), save=byId('memory-save');
-  const cancel=byId('memory-cancel'), use=byId('talk-use-memory');
-  if (![panel,consent,list,message,character,form,label,summary,save,cancel,use].every(Boolean)) return;
+  const cancel=byId('memory-cancel'), clear=byId('memory-clear');
+  if (![panel,consent,list,message,character,form,label,summary,save,cancel,clear].every(Boolean)) return;
 
   let current=null, working=false, seq=0, editing=null;
   const validLabel=/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
@@ -21,7 +21,7 @@
   function apply(snapshot){
     if (!snapshot||typeof snapshot.personaId!=='string') return;
     if (current?.personaId!==snapshot.personaId) {
-      cleanDraft();use.checked=false;
+      cleanDraft();
     }
     current=snapshot;
     panel.hidden=false;
@@ -29,14 +29,18 @@
     render();
   }
   function render(){
-    const available=!!current, enabled=!!current?.enabled;
+    const selected=byId('character-form')?.dataset.personaId;
+    const available=!!current && (selected===undefined || selected===current.personaId);
+    panel.hidden=!available;
+    const inactive=byId('memory-inactive');
+    if(inactive) inactive.hidden=!current||!selected||available;
+    const enabled=available && !!current?.enabled;
     const notes=Array.isArray(current?.notes)?current.notes:[];
     consent.textContent=enabled?'Disable Memory and delete notes':'Enable Memory';
     consent.disabled=!available||working;
     for(const field of [label,summary,save,cancel])field.disabled=!enabled||working;
     cancel.hidden=!editing;
-    use.disabled=!enabled||!notes.length;
-    if(use.disabled)use.checked=false;
+    clear.disabled=!available||working||!notes.length||typeof api.memoryClear!=='function';
     list.replaceChildren();
     for(const note of notes){
       if(typeof note?.label!=='string'||typeof note?.summary!=='string')continue;
@@ -95,10 +99,15 @@
     void action(id=>api.memorySave({personaId:id,label:key,summary:value}),'Memory note saved.');
   });
   cancel.addEventListener('click',()=>{cleanDraft();render();notice('');});
-  use.addEventListener('change',()=>window.dispatchEvent(new Event('soulbot:pause-talk')));
+  clear.addEventListener('click',()=>{
+    if(!current||clear.disabled)return;
+    if(window.confirm?.('Delete all local memory notes for this character? History and other characters will not change.')!==true)return;
+    void action(id=>api.memoryClear({personaId:id}),'Memory cleared for this character.');
+  });
+  window.addEventListener('soulbot:character-editor-changed',()=>{cleanDraft();render();});
   document.querySelector('[data-screen="characters"]')?.addEventListener('click',()=>{void refresh();});
   window.addEventListener('soulbot:characters-updated',()=>{
-    ++seq;current=null;cleanDraft();use.checked=false;notice('');render();void refresh();
+    ++seq;current=null;cleanDraft();notice('');render();void refresh();
   });
   render();
   void refresh();
