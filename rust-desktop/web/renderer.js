@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
-  'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','speech-language','status-pill','status-label',
+  'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','status-pill','status-label',
   'status-message','speech-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
@@ -18,13 +18,9 @@ let sensitivity=Number(getSelection('mic-sensitivity'));
 if(!Number.isFinite(sensitivity)||sensitivity<0||sensitivity>100)sensitivity=65;
 let noiseSuppression=getSelection('noise-suppression')!=='disabled';
 const speechLanguages=new Set(['auto','it','en','de','fr','es','pt','ru','ja','zh','ko','ar','hi','nl','pl','tr','sv','ro','cs','el','yue','id','th','vi','ms','da','fi','fil','fa','hu','mk']);
-let speechLanguage=speechLanguages.has(getSelection('speech-language'))?getSelection('speech-language'):'auto';
-ui['speech-language'].value=speechLanguage;
-ui['speech-language'].addEventListener('change',()=>{
-  const selected=ui['speech-language'].value;
-  speechLanguage=speechLanguages.has(selected)?selected:'auto';
-  saveSelection('speech-language',speechLanguage);
-});
+// Legacy 0.1.2 global language is passed only for old profiles without a
+// saved character language. Explicit character settings always win natively.
+const speechLanguage=speechLanguages.has(getSelection('speech-language'))?getSelection('speech-language'):'auto';
 ui['mic-auto-sensitivity'].checked=automaticSensitivity;
 ui['mic-sensitivity'].value=String(sensitivity);
 ui['noise-suppression'].checked=noiseSuppression;

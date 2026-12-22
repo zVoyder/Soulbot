@@ -75,13 +75,6 @@
       <div class="card settings-card">
         <h3>Audio</h3>
         <p class="detail">Choose your microphone and playback device. Audio starts only when you choose Talk.</p>
-        <label for="speech-language" class="sensitivity-setting">Speech recognition language
-          <select id="speech-language">
-            <option value="auto">Automatic — detect the speaker's language</option>
-            <option value="it">Italiano</option><option value="en">English</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="es">Español</option><option value="pt">Português</option><option value="ru">Русский</option><option value="ja">日本語</option><option value="zh">中文</option><option value="ko">한국어</option><option value="ar">العربية</option><option value="hi">हिन्दी</option><option value="nl">Nederlands</option><option value="pl">Polski</option><option value="tr">Türkçe</option><option value="sv">Svenska</option><option value="ro">Română</option><option value="cs">Čeština</option><option value="el">Ελληνικά</option><option value="yue">廣東話</option><option value="id">Bahasa Indonesia</option><option value="th">ไทย</option><option value="vi">Tiếng Việt</option><option value="ms">Bahasa Melayu</option><option value="da">Dansk</option><option value="fi">Suomi</option><option value="fil">Filipino</option><option value="fa">فارسی</option><option value="hu">Magyar</option><option value="mk">Македонски</option>
-          </select>
-        </label>
-        <p class="device-note">Choose your language for more reliable local transcription, especially short phrases. Applies to the next Talk session; Discord still detects each speaker automatically.</p>
         <div class="mic-settings">
           <h3>Microphone detection</h3>
           <label class="setting-check"><input id="mic-auto-sensitivity" type="checkbox" checked> Automatically adjust sensitivity</label>
@@ -258,6 +251,15 @@
                 <input id="character-display" name="displayName" type="text" maxlength="100">
               </label>
             </div>
+            <label for="character-language">Character language
+              <select id="character-language" name="language">
+            <option value="auto">Automatic — detect the speaker’s language</option>
+            <option value="it">Italiano</option><option value="en">English</option><option value="de">Deutsch</option><option value="fr">Français</option><option value="es">Español</option><option value="pt">Português</option><option value="ru">Русский</option><option value="ja">日本語</option><option value="zh">中文</option><option value="ko">한국어</option><option value="ar">العربية</option><option value="hi">हिन्दी</option><option value="nl">Nederlands</option><option value="pl">Polski</option><option value="tr">Türkçe</option><option value="sv">Svenska</option><option value="ro">Română</option><option value="cs">Čeština</option><option value="el">Ελληνικά</option><option value="yue">廣東話</option><option value="id">Bahasa Indonesia</option><option value="th">ไทย</option><option value="vi">Tiếng Việt</option><option value="ms">Bahasa Melayu</option><option value="da">Dansk</option><option value="fi">Suomi</option><option value="fil">Filipino</option><option value="fa">فارسی</option><option value="hu">Magyar</option><option value="mk">Македонски</option>
+          </select>
+            </label>
+            <p class="device-note">Automatically selects a compatible installed voice and speech recognition. Discord keeps multilingual speaker detection.</p>
+            <details class="character-advanced" id="character-advanced">
+              <summary>Advanced model and voice overrides</summary>
             <div class="field-grid">
               <label for="character-model">Language model
                 <select id="character-model" name="modelId"><option value="">Host default</option></select>
@@ -269,7 +271,8 @@
                 <select id="character-voice" name="voiceId"><option value="">Host default</option></select>
               </label>
             </div>
-            <p class="device-note">A catalog model must be installed before it can be used in Talk.</p>
+            <p class="device-note">Automatic follows the character language. Explicit selections take precedence. Packages must be installed before Talk.</p>
+            </details>
             </div>
             <section id="character-soul-panel" class="character-soul-panel" aria-labelledby="soul-panel-title" hidden>
               <div class="soul-sanctum">

@@ -20,6 +20,8 @@ pub struct ProfileDraft {
     pub soul:String,
     pub model_id:Option<String>,
     pub stt_id:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub language:Option<String>,
     pub voice_id:Option<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -33,6 +35,8 @@ pub struct Profile {
     pub model_id:Option<String>,
     #[serde(default)]
     pub stt_id:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub language:Option<String>,
     pub voice_id:Option<String>,
     pub avatar_data_url:Option<String>,
 }
@@ -96,6 +100,8 @@ pub struct PortableCharacter {
     pub soul:String,
     pub model_id:Option<String>,
     pub stt_id:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub language:Option<String>,
     pub voice_id:Option<String>,
     pub avatar_data_url:Option<String>,
     pub memory:Option<Vec<PortableNote>>,
@@ -106,7 +112,7 @@ impl PortableCharacter {
     pub fn from_profile(p:&Profile,memory:Option<Vec<PortableNote>>)->Self{
         Self{schema_version:1,name:p.name.clone(),family_name:p.family_name.clone(),
             display_name:p.display_name.clone(),soul:p.soul.clone(),
-            model_id:p.model_id.clone(),stt_id:p.stt_id.clone(),voice_id:p.voice_id.clone().filter(|id|!id.starts_with("clone-")),
+            model_id:p.model_id.clone(),stt_id:p.stt_id.clone(),language:p.language.clone(),voice_id:p.voice_id.clone().filter(|id|!id.starts_with("clone-")),
             avatar_data_url:p.avatar_data_url.clone(),memory,owner_memory:None}
     }
     pub fn with_owner_memory(mut self,memory:Option<PortableOwnerMemory>)->Self{self.owner_memory=memory;self}
@@ -124,6 +130,7 @@ impl PortableCharacter {
     }
     fn validate(&self)->Result<(),String>{
         if self.schema_version!=1{return Err("Unsupported character file version.".into())}
+        character_language(self.language.clone())?;
         let mut seen=HashSet::new();
         if self.memory.as_ref().is_some_and(|notes|notes.len()>32||notes.iter().any(|n|{
             let l=n.label.as_bytes();
@@ -138,6 +145,13 @@ impl PortableCharacter {
 }
 pub struct ProfileStore { path:PathBuf, snapshot:ProfileSnapshot }
 
+pub fn character_language(value:Option<String>)->Result<Option<String>,String>{
+    match value.as_deref(){
+        None=>Ok(None),
+        Some("auto"|"it"|"en"|"de"|"fr"|"es"|"pt"|"ru"|"ja"|"zh"|"ko"|"ar"|"hi"|"nl"|"pl"|"tr"|"sv"|"ro"|"cs"|"el"|"yue"|"id"|"th"|"vi"|"ms"|"da"|"fi"|"fil"|"fa"|"hu"|"mk")=>Ok(value),
+        _=>Err("Choose a supported character language or Automatic.".into())
+    }
+}
 fn field(value:&str, maximum:usize, allow_lines:bool)->Result<String,String>{
     let s=value.trim();
     if s.chars().count()>maximum||s.chars().any(|c|c.is_control()&&!(allow_lines&&matches!(c,'\n'|'\r'|'\t'))){
@@ -222,7 +236,7 @@ Core pillars:
 - Be concise, curious and respectful.
 - Be honest about uncertainty and never invent facts.
 - Respect the speaker's autonomy and privacy.".into(),
-            model_id:None,stt_id:None,voice_id:None,avatar_data_url:Some(avatar_data_url(mascot)?),
+            model_id:None,stt_id:None,language:None,voice_id:None,avatar_data_url:Some(avatar_data_url(mascot)?),
         };
         let mut next=self.snapshot();
         if next.active_id.is_none(){next.active_id=Some(id);}
@@ -244,7 +258,7 @@ Core pillars:
             id:if let Some(i)=old_index{next.items[i].id.clone()}else{stable_id()?},
             name,family_name:optional(draft.family_name,100)?,display_name:optional(draft.display_name,100)?,
             soul:field(&draft.soul,8_000,true)?,model_id:optional(draft.model_id,120)?,
-            stt_id:optional(draft.stt_id,120)?,voice_id:optional(draft.voice_id,120)?,
+            stt_id:optional(draft.stt_id,120)?,language:character_language(draft.language)?,voice_id:optional(draft.voice_id,120)?,
             avatar_data_url:old_index.and_then(|i|next.items[i].avatar_data_url.clone()),
         };
         if let Some(i)=old_index {next.items[i]=profile;} else {
@@ -273,7 +287,7 @@ Core pillars:
         let profile=Profile{id:stable_id()?,name,
             family_name:optional(data.family_name,100)?,display_name:optional(data.display_name,100)?,
             soul:field(&data.soul,8_000,true)?,model_id:optional(data.model_id,120)?,
-            stt_id:optional(data.stt_id,120)?,voice_id:optional(data.voice_id,120)?,avatar_data_url:avatar};
+            stt_id:optional(data.stt_id,120)?,language:character_language(data.language)?,voice_id:optional(data.voice_id,120)?,avatar_data_url:avatar};
         prepare_memory(&profile,data.memory.as_deref(),data.owner_memory.as_ref())?;
         if next.items.is_empty(){next.active_id=Some(profile.id.clone());}
         next.items.push(profile);
@@ -380,7 +394,7 @@ mod tests{
         let mut s=ProfileStore::open(&p).unwrap();
         let a=s.save(ProfileDraft{name:"Mario".into(),soul:"Warm but honest".into(),..Default::default()}).unwrap();
         let id=a.active_id.unwrap();
-        s.save(ProfileDraft{id:Some(id.clone()),name:"Mario".into(),family_name:Some("Rossi".into()),display_name:Some("Mario Rossi".into()),soul:"Warm but honest".into(),model_id:Some("model-a".into()),stt_id:Some("transcribe-it".into()),voice_id:Some("voice-it".into())}).unwrap();
+        s.save(ProfileDraft{id:Some(id.clone()),name:"Mario".into(),family_name:Some("Rossi".into()),display_name:Some("Mario Rossi".into()),soul:"Warm but honest".into(),model_id:Some("model-a".into()),stt_id:Some("transcribe-it".into()),language:Some("it".into()),voice_id:Some("voice-it".into())}).unwrap();
         let added=s.save(ProfileDraft{name:"Sera".into(),..Default::default()}).unwrap();
         assert_eq!(added.active_id.as_deref(),Some(id.as_str()));
         s.activate(&added.items[1].id).unwrap();
@@ -388,6 +402,10 @@ mod tests{
         assert_eq!(reopened.active().unwrap().name,"Sera");
         assert_eq!(reopened.snapshot().items[0].name_for_talk(),"Mario Rossi");
         assert_eq!(reopened.snapshot().items[0].id,id);
+        assert_eq!(reopened.snapshot().items[0].language.as_deref(),Some("it"));
+        let encoded=PortableCharacter::from_profile(&reopened.snapshot().items[0],None).encode().unwrap();
+        assert_eq!(PortableCharacter::decode(&encoded).unwrap().language.as_deref(),Some("it"));
+        assert!(character_language(Some("invalid".into())).is_err());
     }
     #[test]
     fn starter_souly_is_safe_and_does_not_replace_an_existing_character() {

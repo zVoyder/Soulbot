@@ -139,3 +139,31 @@ test('Profile and Soul are distinct views; description and pillars save together
   assert.equal(el('character-soul').value,'A calm companion.');
   assert.equal(el('character-pillars').value,'Respect privacy.\nBe curious.');
 });
+
+test('character language persists independently with optional advanced overrides',async()=>{
+  const shell=await build(),el=shell.byId;
+  shell.nav[1].click();
+  assert.equal(el('character-language').value,'auto');
+  assert.equal(el('character-advanced').open,false);
+  el('character-language').value='it';
+  el('character-language').dispatchEvent(new Event('input'));
+  el('character-form').dispatchEvent(new Event('submit',{cancelable:true}));
+  await ticks();await ticks();
+  let saved=shell.calls.filter(([cmd])=>cmd==='saveCharacter').at(-1)[1];
+  assert.equal(saved.language,'it');
+  assert.equal(saved.sttId,null);
+  assert.equal(saved.voiceId,null);
+  shell.choose(1);await ticks();
+  assert.equal(el('character-language').value,'auto');
+  shell.choose(0);await ticks();
+  assert.equal(el('character-language').value,'it');
+  el('character-stt').value='whisper-large-v3-turbo-q5';
+  el('character-voice').value='piper-it-paola-medium';
+  el('character-form').dispatchEvent(new Event('submit',{cancelable:true}));
+  await ticks();await ticks();
+  saved=shell.calls.filter(([cmd])=>cmd==='saveCharacter').at(-1)[1];
+  assert.equal(saved.language,'it');
+  assert.equal(saved.sttId,'whisper-large-v3-turbo-q5');
+  assert.equal(saved.voiceId,'piper-it-paola-medium');
+  assert.equal(el('character-advanced').open,true);
+});

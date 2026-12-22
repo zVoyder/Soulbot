@@ -845,3 +845,8 @@ body { min-width:0; }
 #mic-test-level::-webkit-meter-bar{border:0;border-radius:6px;background:#293b31;}
 #mic-test-level::-webkit-meter-optimum-value{background:#a9f4c8;border-radius:6px;}
 .mic-threshold-marker{position:absolute;left:var(--threshold,50%);top:-3px;bottom:-3px;width:2px;background:#edf5ee;pointer-events:none;}
+
+.character-advanced {border-top:1px solid var(--line);padding-top:12px;min-width:0;}
+.character-advanced summary {color:var(--secondary);cursor:pointer;font-size:.86rem;font-weight:600;line-height:1.6;}
+.character-advanced[open] summary {margin-bottom:13px;}
+.character-advanced .device-note {margin-top:10px;}

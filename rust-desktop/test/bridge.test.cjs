@@ -15,12 +15,12 @@ class Element extends EventTarget {
   append(...n){this.children.push(...n)}
 }
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
-function preview(invoke, sidebarStored=null, cueSupport=false) {
+function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
   let processor, elapsed=0, animationFrame=0, width=1000, timerSeq=0;
   const timers=new Map();
   function advance(ms){elapsed+=ms;let ready;do{ready=[...timers.entries()].filter(([,timer])=>timer.at<=elapsed);for(const [id,timer] of ready){if(timers.delete(id))timer.callback();}}while(ready.length);}
-  const stored=new Map();if(sidebarStored)stored.set("soulbot:sidebar",sidebarStored);
+  const stored=new Map();if(sidebarStored)stored.set("soulbot:sidebar",sidebarStored);if(legacySpeechLanguage)stored.set("soulbot:speech-language",legacySpeechLanguage);
   const animationCallbacks=new Map();
   class Audio extends EventTarget {
     constructor(uri){super();this.uri=uri;}
@@ -598,10 +598,8 @@ test('denied microphone test lease never requests the browser microphone',async(
 });
 
 
-test('Italian speech recognition language is explicitly passed to the local native capture lease',async()=>{
-  const shell=preview(async name=>name==='capture_begin'?17:undefined),el=shell.elements;
-  el.get('speech-language').value='it';
-  el.get('speech-language').dispatchEvent(new Event('change'));
+test('legacy Italian preference is passed as fallback to the native capture lease',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:undefined,null,false,'it');
   assert.equal(shell.stored.get('soulbot:speech-language'),'it');
   assert.equal(shell.calls.mic,0);
   await shell.start();await ticks();

@@ -7,10 +7,10 @@
   const controls=Object.fromEntries([
     'talk-character','talk-avatar','sidebar-character-list','sidebar-characters-empty','sidebar-character-feedback','character-form','character-fields','character-editor-title','character-profile-panel','character-soul-panel','character-pillars','character-feedback','new-character',
     'character-list','characters-empty','character-name','character-family','character-display','character-soul',
-    'character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
+    'character-language','character-advanced','character-model','character-stt','character-voice','avatar-preview','avatar-note','avatar-file','pick-avatar','remove-avatar',
     'save-character','activate-character','open-profile','open-soul','open-memory','core-character-name','core-character-status','export-menu','export-character','export-profile','export-with-memory','import-character','import-character-file','refresh-models','models-feedback','model-list','models-empty','packages-llm','packages-stt','packages-tts',
   ].map(id=>[id,byId(id)]));
-  const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice','character-pillars'];
+  const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice','character-pillars','character-language'];
   const downloadStates={available:'Available',downloading:'Downloading',installed:'Installed',error:'Download error'};
   const kindLabels={llm:'Language model',stt:'Speech recognition',tts:'Voice'};
   const isFn=name=>typeof api?.[name]==='function';
@@ -217,6 +217,11 @@
     const split=soulText.startsWith('Description:\n')?soulText.indexOf(delimiter):-1;
     controls['character-soul'].value=split>=0?soulText.slice('Description:\n'.length,split):soulText;
     controls['character-pillars'].value=split>=0?soulText.slice(split+delimiter.length):'';
+    let previousLanguage='auto';
+    try{previousLanguage=localStorage.getItem('soulbot:speech-language')||'auto';}catch{}
+    controls['character-language'].value=item?.language||(item?previousLanguage:'auto');
+    if(!controls['character-language'].value)controls['character-language'].value='auto';
+    controls['character-advanced'].open=Boolean(item?.sttId||item?.voiceId||item?.modelId);
     selectModels(controls['character-model'],'llm',item?.modelId||'');
     selectModels(controls['character-stt'],'stt',item?.sttId||'');
     selectModels(controls['character-voice'],'tts',item?.voiceId||'');
@@ -465,13 +470,13 @@
   });
   controls['character-form'].addEventListener('submit',event=>{
     event.preventDefault();
-    const [name,familyName,displayName,description,modelId,sttId,voiceId,pillars]=fieldIds.map(id=>controls[id].value.trim());
+    const [name,familyName,displayName,description,modelId,sttId,voiceId,pillars,language]=fieldIds.map(id=>controls[id].value.trim());
     if(!name){showCore('profile');controls['character-name'].focus();feedback('character','Enter a character name.',true);return;}
     if(!description){showCore('soul');controls['character-soul'].focus();feedback('character','Describe this character’s Soul before saving.',true);return;}
     const soul=pillars?'Description:\n'+description+'\n\nCore pillars:\n'+pillars:description;
     if(Array.from(soul).reduce((count,char)=>{const point=char.codePointAt(0);return count+(point<128?1:point<2048?2:point<65536?3:4);},0)>8000){showCore('soul');feedback('character','The Soul is too long. Use fewer than 8,000 UTF-8 bytes.',true);return;}
     void characterAction('saveCharacter',{...(draftId?{id:draftId}:{}),name,familyName,displayName,soul,
-      modelId:modelId||null,sttId:sttId||null,voiceId:voiceId||null},'Character saved.');
+      modelId:modelId||null,sttId:sttId||null,voiceId:voiceId||null,language:language||"auto"},'Character saved.');
   });
   controls['activate-character'].addEventListener('click',()=>{
     if(!draftId||dirty)return;

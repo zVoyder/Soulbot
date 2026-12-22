@@ -251,6 +251,7 @@ struct DesktopVoiceRuntime {
     prepared_asr:PreparedSpeech,
     caption_transcriber:Option<WhisperConfig>,
     voice: VoiceSynthesis,
+    tts_language:&'static str,
     llama_path: PathBuf,
     llama_accelerated:Option<PathBuf>,
     legacy_model: Option<PathBuf>,
@@ -279,6 +280,22 @@ fn local_speech_language(value:Option<&str>)->Result<Option<SpeechLanguage>,Stri
     Ok(Some(SpeechLanguage{whisper,qwen,native}))
 }
 
+fn qwen_voice_language(language:Option<SpeechLanguage>)->Option<(&'static str,&'static str,&'static str)>{
+    match language.map(|l|l.native){
+        None=>Some(("auto","Auto","Serena")),
+        Some("it")=>Some(("italian","Italian","Serena")),
+        Some("en")=>Some(("english","English","Ryan")),
+        Some("zh")=>Some(("chinese","Chinese","Serena")),
+        Some("ja")=>Some(("japanese","Japanese","Ono_Anna")),
+        Some("ko")=>Some(("korean","Korean","Sohee")),
+        Some("de")=>Some(("german","German","Serena")),
+        Some("fr")=>Some(("french","French","Serena")),
+        Some("ru")=>Some(("russian","Russian","Serena")),
+        Some("pt")=>Some(("portuguese","Portuguese","Serena")),
+        Some("es")=>Some(("spanish","Spanish","Serena")),
+        _=>None,
+    }
+}
 enum Transcriber { Whisper(WhisperConfig), Qwen{worker:QwenSpeechWorker,language:Option<&'static str>}, Native{runtime:LlamaRuntime,language:Option<&'static str>} }
 // Tentative final ASR during a short pause. Keep one bounded exact WAV and
 // its transcript in capture-scoped RAM only. Reuse never occurs for different
@@ -323,6 +340,7 @@ struct NativeVoice{
     accelerated:Option<NativeTtsWorker>,
     acceleration_failed:AtomicBool,
     speaker:Option<&'static str>,
+    language:&'static str,
 }
 impl NativeVoice{
     fn new(library:&Library,speaker:&'static str,cancel:&AtomicBool)->Result<Self,String>{
@@ -331,7 +349,7 @@ impl NativeVoice{
         let accelerated=if option_env!("SOULBOT_NATIVE_QWENTTS_VULKAN_TESTED")==Some("1"){
             library.native_vulkan_executable().and_then(|exe|{let mut gpu=config(NativeDevice::Vulkan);gpu.executable=exe;NativeTtsWorker::new(gpu).ok()})
         }else{None};
-        Ok(Self{cpu:NativeTtsWorker::new(config(NativeDevice::Cpu))?,accelerated,acceleration_failed:AtomicBool::new(false),speaker:Some(speaker)})
+        Ok(Self{cpu:NativeTtsWorker::new(config(NativeDevice::Cpu))?,accelerated,acceleration_failed:AtomicBool::new(false),speaker:Some(speaker),language:"auto"})
     }
     fn new_base(library:&Library,wav:&[u8],transcript:Option<&str>,cancel:&AtomicBool)->Result<Self,String>{
         let (executable,talker,codec,cache)=library.native_base_engine(cancel)?;
@@ -339,8 +357,9 @@ impl NativeVoice{
         let accelerated=if option_env!("SOULBOT_NATIVE_QWENTTS_BASE_VULKAN_TESTED")==Some("1"){
             library.native_vulkan_executable().and_then(|exe|{let mut gpu=config(NativeDevice::Vulkan);gpu.executable=exe;NativeTtsWorker::new_base(gpu,wav,transcript).ok()})
         }else{None};
-        Ok(Self{cpu:NativeTtsWorker::new_base(config(NativeDevice::Cpu),wav,transcript)?,accelerated,acceleration_failed:AtomicBool::new(false),speaker:None})
+        Ok(Self{cpu:NativeTtsWorker::new_base(config(NativeDevice::Cpu),wav,transcript)?,accelerated,acceleration_failed:AtomicBool::new(false),speaker:None,language:"auto"})
     }
+    fn with_language(mut self,language:&'static str)->Self{self.language=language;self}
     fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
         if let Some(worker)=self.accelerated.as_ref().filter(|_|!self.acceleration_failed.load(Ordering::Acquire)){
             if worker.warm(cancel).is_ok(){return Ok(())}
@@ -351,8 +370,8 @@ impl NativeVoice{
     }
     fn worker_stream(&self,worker:&NativeTtsWorker,text:&str,cancel:&AtomicBool,mut emit:impl FnMut(Vec<u8>)->Result<(),String>)->Result<(),String>{
         match self.speaker{
-            Some(speaker)=>worker.synthesize_stream(text,"auto",speaker,cancel,&mut emit),
-            None=>worker.synthesize_clone_stream(text,"auto",cancel,&mut emit),
+            Some(speaker)=>worker.synthesize_stream(text,self.language,speaker,cancel,&mut emit),
+            None=>worker.synthesize_clone_stream(text,self.language,cancel,&mut emit),
         }
     }
     fn stream(&self,text:&str,cancel:&AtomicBool,emit:&mut dyn FnMut(&[u8])->Result<(),String>)->Result<(),String>{
@@ -369,8 +388,8 @@ impl NativeVoice{
     }
     fn worker_speak(&self,worker:&NativeTtsWorker,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
         match self.speaker{
-            Some(speaker)=>worker.synthesize(text,"auto",speaker,cancel),
-            None=>worker.synthesize_clone(text,"auto",cancel),
+            Some(speaker)=>worker.synthesize(text,self.language,speaker,cancel),
+            None=>worker.synthesize_clone(text,self.language,cancel),
         }
     }
     fn speak(&self,text:&str,cancel:&AtomicBool)->Result<Vec<u8>,String>{
@@ -411,9 +430,9 @@ impl TalkRuntime for DesktopVoiceRuntime {
     fn synthesize(&self, text: &str, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
         match &self.voice {
             VoiceSynthesis::Piper(config)=>config.synthesize(text,cancel).map_err(|e|e.to_string()),
-            VoiceSynthesis::Qwen{worker,speaker}=>worker.synthesize(text,"Auto",speaker,None,cancel)
+            VoiceSynthesis::Qwen{worker,speaker}=>worker.synthesize(text,self.tts_language,speaker,None,cancel)
                 .map_err(|e|e.to_string()),
-            VoiceSynthesis::Clone{worker,reference}=>worker.synthesize_clone(text,"Auto",&reference.wav,reference.transcript.as_deref(),cancel)
+            VoiceSynthesis::Clone{worker,reference}=>worker.synthesize_clone(text,self.tts_language,&reference.wav,reference.transcript.as_deref(),cancel)
                 .map_err(|e|e.to_string()),
             VoiceSynthesis::Native(voice)=>voice.speak(text,cancel),
         }
@@ -487,10 +506,13 @@ impl DesktopVoiceRuntime {
 fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_language:Option<SpeechLanguage>, cancel:&AtomicBool, activity:Arc<ActivityLease>, engine_resources: Option<PathBuf>) -> Result<ActiveRuntime, String> {
     let stt_id=character.as_ref().and_then(|p|p.stt_id.as_deref());
     let voice_id=character.as_ref().and_then(|p|p.voice_id.as_deref());
+    let preferred_language=local_speech_language(character.as_ref().and_then(|p|p.language.as_deref()))?.or(speech_language);
+    let voice_language=qwen_voice_language(preferred_language);
+    let (native_language,tts_language,recommended)=voice_language.unwrap_or(("auto","Auto","Serena"));
     let development_whisper=development_file("SOULBOT_WHISPER_MODEL")?;
     let native_preferred=stt_id==Some(NATIVE_ASR_PACK)
         || (library.native_asr_ready()&&development_whisper.is_none()&&
-            matches!(stt_id,None|Some("qwen3-asr-compact")));
+            stt_id.is_none());
     let native_asr=if native_preferred{
         match library.resolve(NATIVE_ASR_PACK,ModelKind::Stt,cancel){
             Ok(pack)=>Some(pack),
@@ -511,10 +533,11 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         },
         None=>None
     };
-    let native_choice=voice_id.and_then(native_speaker).or_else(||if voice_id.is_none()&&library.native_ready(){Some("Serena")}else{None});
+    let native_choice=voice_id.and_then(native_speaker).or_else(||if voice_id.is_none()&&voice_language.is_some()&&library.native_ready(){Some(recommended)}else{None});
     let clone_reference=voice_id.filter(|id|is_clone_id(id)).map(|id|library.studio_reference(id)).transpose()?;
     let qwen_voice=if clone_reference.is_some(){Some(qwen_speech::Choice::clone_base())}
-        else{voice_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Tts))};
+        else{voice_id.and_then(|id|qwen_speech::Choice::lookup(id,SpeechKind::Tts))
+            .or_else(||if voice_id.is_none()&&native_choice.is_none()&&voice_language.is_some(){library.automatic_qwen_voice(recommended)}else{None})};
     let mut speech_model_label=if native_asr.is_some(){"Qwen3-ASR Native Q8".to_owned()}else{
         qwen_stt.filter(|_|qwen_worker.is_some()).map(|choice|choice.title()).unwrap_or_default()
     };
@@ -575,8 +598,8 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         None => match development_file("SOULBOT_PIPER_MODEL")? {
             Some(model) => (model, development_file("SOULBOT_PIPER_CONFIG")?),
             None => {
-                let voice=library.installed_default(ModelKind::Tts,cancel)?
-                    .ok_or("Download a voice in Models before starting Talk.")?;
+                let voice=library.automatic_piper_voice(preferred_language.map(|l|l.native),cancel)?
+                    .ok_or("Install a voice that supports the character language in Packages, or set a voice override.")?;
                 (voice.primary_model, voice.config_file)
             }
         },
@@ -604,9 +627,9 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
             language:speech_language.map(|l|l.whisper.to_owned()).or_else(||development_text("SOULBOT_WHISPER_LANGUAGE"))}),
         _=>return Err("Speech recognition configuration is unavailable.".into()),
     }};
-    let voice=if let Some(speaker)=native_choice { VoiceSynthesis::Native(NativeVoice::new(&library,speaker,cancel)?) }
+    let voice=if let Some(speaker)=native_choice { VoiceSynthesis::Native(NativeVoice::new(&library,speaker,cancel)?.with_language(native_language)) }
     else if let Some(reference)=clone_reference.as_ref().filter(|_|library.native_base_ready()){
-        VoiceSynthesis::Native(NativeVoice::new_base(&library,&reference.wav,reference.transcript.as_deref(),cancel)?)
+        VoiceSynthesis::Native(NativeVoice::new_base(&library,&reference.wav,reference.transcript.as_deref(),cancel)?.with_language(native_language))
     }else{match (qwen_voice,piper_model){
         (Some(choice),None) if choice.profile==SpeechProfile::Clone=>VoiceSynthesis::Clone{
             worker:library.qwen_worker(choice,cancel)?,reference:clone_reference.ok_or("Choose a cloned voice in Voice Studio.")?},
@@ -617,11 +640,15 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     }};
     let engine = DesktopVoiceRuntime {
         _activity: activity,
-        transcriber, prepared_asr:PreparedSpeech::default(), caption_transcriber, voice,
+        transcriber, prepared_asr:PreparedSpeech::default(), caption_transcriber, voice,tts_language,
         llama_path: llama_executable, llama_accelerated, legacy_model, candidates, library, router: LlamaRouter::default(),
     };
     let soul = match character {
-        Some(character) => format!("You are {}. Answer in the speaker’s language. Character guidance: {}", character.name_for_talk(), character.soul),
+        Some(character) => {
+            let language_instruction=preferred_language.map(|lang|format!("Your default conversation language is {}. Answer in that language unless explicitly asked otherwise.",lang.qwen))
+                .unwrap_or_else(||"Answer in the speaker’s language.".into());
+            format!("You are {}. {} Character guidance: {}", character.name_for_talk(),language_instruction,character.soul)
+        },
         None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),
     };
@@ -699,7 +726,7 @@ fn require_main(window: &WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String,speech_language:Option<String>) -> Result<u64, String> {
     require_main(&window)?;
-    let speech_language=local_speech_language(speech_language.as_deref())?;
+    let fallback_language=local_speech_language(speech_language.as_deref())?;
     if !valid_request_id(&nonce){return Err("Invalid Talk start request.".into());}
     let activity = Arc::new(desktop.protect_activity()?);
     let id = desktop.next_capture.fetch_add(1, Ordering::SeqCst);
@@ -714,6 +741,10 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     }
     let library=Arc::clone(&desktop.library);
     let character=library.active();
+    let speech_language=match character.as_ref().and_then(|p|p.language.as_deref()){
+        Some(value)=>local_speech_language(Some(value)),
+        None=>Ok(fallback_language),
+    };
     let archive_ticket=match desktop.archive.ticket(&DesktopPersona::from_profile(character.as_ref())) {
         Ok(ticket)=>ticket,
         Err(_)=>{
@@ -726,7 +757,7 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
     let memory_identity=DesktopMemoryIdentity::from_profile(character.as_ref());
     let result=tauri::async_runtime::spawn_blocking(move || {
         let notes=memory.recall(memory_identity.clone())?;
-        let mut runtime=configured_runtime(library, character, speech_language, &cancel, activity, engine_resources)?;
+        let mut runtime=configured_runtime(library, character, speech_language?, &cancel, activity, engine_resources)?;
         runtime.memory_recall=notes.map(Arc::new);
         runtime.person_identity=Some(memory_identity);
         Ok(runtime)
@@ -1699,6 +1730,9 @@ mod speech_language_tests {
         assert_eq!(local_speech_language(Some("auto")).unwrap(),None);
         assert_eq!(local_speech_language(None).unwrap(),None);
         assert!(local_speech_language(Some("it --model other.gguf")).is_err());
+        assert_eq!(qwen_voice_language(local_speech_language(Some("it")).unwrap()),Some(("italian","Italian","Serena")));
+        assert_eq!(qwen_voice_language(local_speech_language(Some("ja")).unwrap()),Some(("japanese","Japanese","Ono_Anna")));
+        assert_eq!(qwen_voice_language(local_speech_language(Some("ar")).unwrap()),None);
     }
 }
 

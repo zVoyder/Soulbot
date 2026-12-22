@@ -388,6 +388,25 @@ impl Library {
         }else{Ok(None)}
     }
 
+    pub fn automatic_piper_voice(&self, language:Option<&str>,cancel:&AtomicBool)->Result<Option<InstalledModel>,String>{
+        for package in self.catalogue.packages().iter().filter(|p|p.kind==ModelKind::Tts &&
+            !matches!(p.id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK) &&
+            language.is_none_or(|lang|p.languages.iter().any(|tag|tag.split('-').next()==Some(lang)))) {
+            if matches!(self.catalogue.status(&self.models_dir,&package.id),Ok(InstallStatus::Installed)){
+                match self.resolve(&package.id,ModelKind::Tts,cancel){
+                    Ok(voice)=>return Ok(Some(voice)),
+                    Err(error) if cancel.load(Ordering::Acquire)=>return Err(error),
+                    Err(_)=>continue,
+                }
+            }
+        }
+        Ok(None)
+    }
+    pub fn automatic_qwen_voice(&self,speaker:&'static str)->Option<Choice>{
+        let choice=Choice{kind:SpeechKind::Tts,profile:soulbot_core::qwen_provider::Profile::Compact,speaker:Some(speaker)};
+        self.speech.ready(choice).then_some(choice)
+    }
+
     pub fn automatic_qwen_asr(&self)->Option<Choice> {
         // Keep a qualified installed Turbo as the fast quality route. Compact
         // Qwen wins over Whisper Base when the full local provider is verified.
