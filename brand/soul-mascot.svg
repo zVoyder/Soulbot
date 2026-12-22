@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title description">
+<title id="title">Soul</title>
+<desc id="description">A friendly, floating mint-green spirit with a warm golden light, on a dark green background.</desc>
+<defs><radialGradient id="bg"><stop stop-color="#294b3e"/><stop offset="1" stop-color="#101c19"/></radialGradient><linearGradient id="body" x1=".2" y1="0" x2=".8" y2="1"><stop stop-color="#e4ffe9"/><stop offset=".47" stop-color="#a8f4c9"/><stop offset="1" stop-color="#4fa895"/></linearGradient><radialGradient id="gold"><stop stop-color="#fff5c3"/><stop offset="1" stop-color="#e3a860"/></radialGradient></defs>
+<rect x="4" y="4" width="248" height="248" rx="56" fill="url(#bg)" stroke="#4d806a" stroke-width="2"/>
+<circle cx="128" cy="126" r="85" fill="none" stroke="#88d2b6" stroke-width="1.3" opacity=".17" stroke-dasharray="4 10"/>
+<path d="M37 151c23 39 158 54 192-3" fill="none" stroke="#84d2b0" stroke-width="1.3" opacity=".18" stroke-linecap="round"/>
+<ellipse cx="128" cy="213" rx="49" ry="7" fill="#060d0a" opacity=".32"/>
+<path d="M135 39c6 24-19 38-41 57-19 16-27 32-27 48 0 35 27 59 61 59s67-21 67-56c0-22-12-36-30-49-2 17-11 24-20 27 8-20 9-56-10-86Z" fill="#122d26" opacity=".5" transform="translate(0 5)"/>
+<path d="M135 35c6 24-19 38-41 57-19 16-27 32-27 48 0 35 27 59 61 59s67-21 67-56c0-22-12-36-30-49-2 17-11 24-20 27 8-20 9-56-10-86Z" fill="url(#body)" stroke="#d8ffdf" stroke-width="1.8" stroke-linejoin="round"/>
+<path d="M91 166c10 22 42 30 65 15" fill="none" stroke="#3d9684" stroke-width="2.2" stroke-linecap="round" opacity=".45"/>
+<g fill="#203c35"><ellipse cx="110" cy="145" rx="5.6" ry="7"/><ellipse cx="147" cy="145" rx="5.6" ry="7"/></g>
+<path d="M120 159c4.9 5 10 5 15 0" fill="none" stroke="#31594a" stroke-width="2.7" stroke-linecap="round"/>
+<ellipse cx="96" cy="158" rx="5" ry="2.7" fill="#ffe1c1" opacity=".42"/><ellipse cx="161" cy="158" rx="5" ry="2.7" fill="#ffe1c1" opacity=".42"/>
+<circle cx="203" cy="68" r="13" fill="#ffd290" opacity=".09"/><circle cx="203" cy="68" r="7" fill="url(#gold)"/><circle cx="58" cy="79" r="2.7" fill="#aaf4ce" opacity=".65"/><circle cx="40" cy="119" r="1.9" fill="#aaf4ce" opacity=".45"/><circle cx="213" cy="178" r="2.7" fill="#aaf4ce" opacity=".45"/>
+</svg>
