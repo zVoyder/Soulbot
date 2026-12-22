@@ -18,3 +18,13 @@ The native Rust updater is wired behind the **opt-in** Windows Cargo feature `re
 - Only advertise an automatic updater after the signed two-version test and public release checks pass. No updater keys or feed have been provisioned by this integration candidate.
 
 Primary references: [Tauri updater guide](https://v2.tauri.app/plugin/updater/), [Tauri CLI 2.12 signed versions](https://tauri.app/release/tauri-cli/v2.12.0/), [pinned updater API](https://docs.rs/tauri-plugin-updater/2.14.1/tauri_plugin_updater/).
+
+For the complete qualified-speech installer, `tools/prepare-signed-release-config.py`
+creates a fresh overlay combining the verified resource layout, real updater public
+key, strict signed-version setting, and a fixed HTTPS distribution endpoint. Supply
+only the public key file; keep the private key and password in protected build
+storage. The script validates key format, not a signature or successful update.
+Use `SOULBOT_RELEASE_REPOSITORY` with the exact same approved owner/repo at build
+time. Do not configure production auto-updates against the private development
+repository or a nonexistent/unverified public feed. A private QA build is not a
+published stable release.
