@@ -1452,6 +1452,24 @@ async fn talk(
     .map_err(|_| "The local Talk worker stopped.".to_string())?
 }
 
+/// Scoped owner-local write only. No command reads or returns a key.
+#[tauri::command]
+async fn cloud_save_provider(window:WebviewWindow,desktop:State<'_,Desktop>,provider:String,model:String,account_or_endpoint:String,priority:u8,api_key:String,confirm_free:bool)->Result<cloud_service::CloudState,String>{
+    require_main(&window)?;
+    #[cfg(all(windows,feature="discord"))]
+    {
+        let key=zeroize::Zeroizing::new(api_key);
+        if key.len()>1024||(!key.is_empty()&&!key.bytes().all(|b|b.is_ascii_graphic())){return Err("Invalid API key.".into());}
+        if desktop.active_capture.load(Ordering::Acquire)!=0||desktop.pending_capture.lock().is_ok_and(|s|s.is_some()){return Err("End Talk before changing cloud settings.".into());}
+        let provider=soulbot_core::cloud::Provider::all().into_iter().find(|p|p.id()==provider).ok_or("Unknown provider.")?;
+        let owner=window.hwnd().map(|h|h.0 as usize).map_err(|_|"Soulbot window unavailable.")?;
+        let cloud=Arc::clone(&desktop.cloud);let activity=desktop.protect_activity()?;
+        tauri::async_runtime::spawn_blocking(move||{let _activity=activity;cloud.configure_inline(provider,model,account_or_endpoint,priority,&key,confirm_free,owner)}).await.map_err(|_|"Provider setup interrupted.".to_owned())?
+    }
+    #[cfg(not(all(windows,feature="discord")))]
+    {let _=(desktop,provider,model,account_or_endpoint,priority,api_key,confirm_free);Err("Windows Credential Manager unavailable.".into())}
+}
+
 /// The renderer may request opening a *native* cloud settings dialog, but
 /// never invoke a credential/configuration command or supply its data. Every
 /// mutation is made and approved inside the native Windows UI.
@@ -2269,7 +2287,7 @@ fn main() {
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_open_view, memory_set_consent, memory_save_note, memory_forget_note, memory_forget_conversation, memory_clear,
             person_memory_snapshot, person_alias_save, person_alias_forget, person_fact_forget,
-            discord_status, discord_invite, discord_configure, discord_open_portal, discord_start, discord_stop
+            discord_status, discord_invite, discord_configure, discord_open_portal, discord_start, discord_stop, cloud_save_provider
         ])
         .setup(|app| {
             // An unsigned preview has no updater plugin config or verification key.

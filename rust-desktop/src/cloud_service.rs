@@ -14,7 +14,7 @@ pub(crate) struct CloudState {settings:CloudSettings,providers:Vec<ProviderView>
 #[serde(rename_all="camelCase")]
 struct ProviderView{provider:Provider,name:&'static str,portal:&'static str,has_key:bool,status:&'static str,free_model:bool,verified_plan:&'static str}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) enum DialogAction{Refresh,Local,Automatic,Select(Provider),FreeOnly,PotentiallyPaid,Configure(Provider),Disable(Provider),Forget(Provider),Verify(Provider)}
+pub(crate) enum DialogAction{Refresh,Local,Automatic,Select(Provider),FreeOnly,PotentiallyPaid,Disable(Provider),Forget(Provider),Verify(Provider)}
 impl DialogAction{
     pub(crate) fn parse(path:&str)->Option<Self>{
         let path=path.strip_prefix("/cloud-dialog/")?;
@@ -25,7 +25,7 @@ impl DialogAction{
         if path=="potentially-paid"{return Some(Self::PotentiallyPaid);}
         let (verb,id)=path.split_once('/')?;
         let p=Provider::all().into_iter().find(|p|p.id()==id)?;
-        Some(match verb{"select"=>Self::Select(p),"configure"=>Self::Configure(p),"disable"=>Self::Disable(p),"forget"=>Self::Forget(p),"verify"=>Self::Verify(p),_=>return None})
+        Some(match verb{"select"=>Self::Select(p),"disable"=>Self::Disable(p),"forget"=>Self::Forget(p),"verify"=>Self::Verify(p),_=>return None})
     }
 }
 struct DialogGuard<'a>(&'a AtomicBool);
@@ -89,30 +89,16 @@ impl CloudService{
             DialogAction::Automatic|DialogAction::Select(_)=>{
                 let selected=match action{DialogAction::Select(p)=>Some(p),_=>None};
                 settings.cloud_automatic=true;settings.preferred_provider=selected;
-                if !settings.ordered().iter().any(|p|p.key_slot().ok().is_some_and(|slot|native::read(&slot).is_ok())){return Err("Configure an eligible provider and save its API key first.".into());}
+                let has_route=settings.ordered().iter().any(|p|p.key_slot().ok().is_some_and(|slot|native::read(&slot).is_ok()));
+                if !has_route{
+                    if selected.is_some(){return Err("Configure an eligible provider and save its API key first.".into());}
+                    // No configured credential can leave the machine; subsequent
+                    // enabling a provider in cloud mode requires native consent.
+                    self.persist(settings)?;return Ok("Cloud Automatic selected; no eligible key yet, using local fallback.".into());
+                }
                 self.save(settings,owner)?;Ok("AI mode selected; local fallback remains available.".into())},
             DialogAction::FreeOnly=>{settings.free_only=true;self.persist(settings)?;Ok("Free models only.".into())},
             DialogAction::PotentiallyPaid=>{settings.free_only=false;self.save(settings,owner)?;Ok("Potentially billed models require separate provider approval.".into())},
-            DialogAction::Configure(provider)=>{
-                let old=self.configuration(provider)?;
-                let saved=native::prompt_provider(owner,&old)?;
-                let Some((mut config,key))=saved else{return Ok("Provider setup cancelled.".into());};
-                config.valid()?;
-                config.enabled=true;
-                if config.free_model(){
-                    native::approve(owner,"Confirm free provider account",&format!("Provider: {}\nModel: {}\nEndpoint: {}\nPriority: {}\nOnly continue if this account is free or strictly zero-spend, and auto-recharge is disabled. Plan may not be verifiable. Save the key and enable this provider?",config.provider.name(),config.model,config.endpoint()?.host_str().unwrap_or("provider"),config.priority))?;
-                    config.free_account_confirmed=true;config.allow_paid=false;
-                }else{
-                    native::approve(owner,"Potentially billed provider",&format!("Provider: {}\nModel: {}\nEndpoint: {}\nPriority: {}\nThis model is not verified free. Requests may incur charges if Free models only is disabled. Save key and allow this provider?",config.provider.name(),config.model,config.endpoint()?.host_str().unwrap_or("provider"),config.priority))?;
-                    config.allow_paid=true;config.free_account_confirmed=false;
-                }
-                let slot=config.key_slot()?;
-                *settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?=config;
-                // The user just approved this exact destination/model/billing scope in native UI.
-                native::store(&slot,&key)?;
-                self.persist(settings)?;self.router.clear();
-                Ok("Provider enabled. Key saved in Windows Credential Manager.".into())
-            }
             DialogAction::Disable(provider)=>{settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?.enabled=false;self.save(settings,owner)?;Ok("Provider disabled.".into())},
             DialogAction::Forget(provider)=>{self.forget_key(provider,owner)?;settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?.enabled=false;self.save(settings,owner)?;Ok("Provider key removed.".into())},
             DialogAction::Verify(provider)=>{
@@ -122,6 +108,25 @@ impl CloudService{
                 Ok(format!("OpenRouter: {tier}; remaining key limit: {}",quota.limit_remaining.map(|n|format!("${n:.2}")).unwrap_or("not reported".into())))
             }
         }
+    }
+    /// One narrow local-only IPC entry: key is supplied by the user in a
+    /// masked field, never returned, stored in the account's credential vault.
+    /// A native prompt still fences any change to an already active cloud route.
+    pub(crate) fn configure_inline(&self,provider:Provider,model:String,account_or_endpoint:String,priority:u8,key:&str,confirm_free:bool,owner:usize)->Result<CloudState,String>{
+        if self.dialog_busy.swap(true,Ordering::AcqRel){return Err("An AI settings operation is already active.".into());}
+        let _guard=DialogGuard(&self.dialog_busy);
+        let mut settings=self.current()?;
+        let mut config=self.configuration(provider)?;
+        config.model=model;config.account_or_endpoint=account_or_endpoint;config.priority=priority;config.valid()?;
+        config.enabled=true;config.free_account_confirmed=config.free_model()&&confirm_free;config.allow_paid=!config.free_model();
+        if config.free_model()&&!confirm_free{return Err("Confirm this account has no billing or automatic recharge.".into());}
+        if settings.cloud_automatic||config.allow_paid{
+            native::approve(owner,"Confirm provider change",&format!("Provider: {}\nModel: {}\nEndpoint: {}\nPriority: {}\n{}\nSave API key and enable this exact provider?",config.provider.name(),config.model,config.endpoint()?.host_str().unwrap_or("provider"),config.priority,if config.allow_paid{"This model is not verified free. It may incur charges only if Free models only is disabled."}else{"Only proceed for a confirmed free or zero-spend account. Talk text may be sent to this provider."}))?;
+        }
+        let slot=config.key_slot()?;
+        if key.is_empty(){native::read(&slot)?;}else{native::store(&slot,key)?;}
+        *settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?=config;
+        self.persist(settings)?;self.snapshot()
     }
     pub(crate) fn verify_key(&self,provider:Provider)->Result<soulbot_core::cloud::KeyQuota,String>{
         if provider!=Provider::OpenRouter{return Err("This provider has no supported read-only account-plan check. Review the provider dashboard.".into());}
@@ -156,11 +161,11 @@ impl CloudService{
 
 #[cfg(all(windows,feature="discord"))]
 mod native{
-    use std::{mem::size_of,ptr,slice,str};
+    use std::{ptr,slice,str};
     use zeroize::{Zeroize,Zeroizing};
     use windows_sys::Win32::{
-        UI::WindowsAndMessaging::{MessageBoxW,MB_OKCANCEL,MB_ICONWARNING,MB_DEFBUTTON2,IDOK,IDCANCEL,DialogBoxIndirectParamW,DLGTEMPLATE,GetWindowLongPtrW,SetWindowLongPtrW,GetDlgItemTextW,SetDlgItemTextW,SendDlgItemMessageW,EndDialog,GWLP_USERDATA,GWLP_HINSTANCE,WM_INITDIALOG,WM_COMMAND,WM_CLOSE},
-        Foundation::{GetLastError,ERROR_NOT_FOUND,HWND},
+        UI::WindowsAndMessaging::{MessageBoxW,MB_OKCANCEL,MB_ICONWARNING,MB_DEFBUTTON2,IDOK},
+        Foundation::{GetLastError,ERROR_NOT_FOUND},
         Security::Credentials::{CredDeleteW,CredFree,CredReadW,CredWriteW,CREDENTIALW,CRED_PERSIST_LOCAL_MACHINE,CRED_TYPE_GENERIC}
     };
     fn wide(text:&str)->Vec<u16>{text.encode_utf16().chain([0]).collect()}
@@ -188,82 +193,6 @@ mod native{
         if !valid_key(text){return Err("Invalid stored provider key.".into());}
         Ok(Zeroizing::new(text.to_owned()))
     }
-    // A native app-owned password edit (not the OS login prompt) supports
-    // normal paste. Neither keys nor field values are sent to the webview.
-    const CONFIG_ID:i32=1001;const KEY_ID:i32=1002;const EM_LIMITTEXT:u32=197;
-    struct NativeFields{config:Vec<u16>,password:Zeroizing<Vec<u16>>}
-    unsafe extern "system" fn provider_proc(hwnd:HWND,msg:u32,wparam:usize,lparam:isize)->isize{
-        match msg{
-            WM_INITDIALOG=>{
-                let fields=unsafe{&mut *(lparam as *mut NativeFields)};
-                unsafe{SetWindowLongPtrW(hwnd,GWLP_USERDATA,lparam);SetDlgItemTextW(hwnd,CONFIG_ID,fields.config.as_ptr());SendDlgItemMessageW(hwnd,CONFIG_ID,EM_LIMITTEXT,1024,0);SendDlgItemMessageW(hwnd,KEY_ID,EM_LIMITTEXT,1024,0);}
-                1
-            },
-            WM_COMMAND=>{
-                let id=(wparam&0xffff) as i32;
-                if id==IDOK||id==IDCANCEL{
-                    if id==IDOK{
-                        let ptr=unsafe{GetWindowLongPtrW(hwnd,GWLP_USERDATA)} as *mut NativeFields;
-                        if ptr.is_null(){unsafe{EndDialog(hwnd,IDCANCEL as isize);};return 1;}
-                        let fields=unsafe{&mut *ptr};
-                        unsafe{GetDlgItemTextW(hwnd,CONFIG_ID,fields.config.as_mut_ptr(),fields.config.len() as i32);GetDlgItemTextW(hwnd,KEY_ID,fields.password.as_mut_ptr(),fields.password.len() as i32);}
-                    }
-                    unsafe{SetDlgItemTextW(hwnd,KEY_ID,[0_u16].as_ptr());EndDialog(hwnd,id as isize);};return 1;
-                }0
-            },
-            WM_CLOSE=>{unsafe{SetDlgItemTextW(hwnd,KEY_ID,[0_u16].as_ptr());EndDialog(hwnd,IDCANCEL as isize);};1},
-            _=>0
-        }
-    }
-    fn provider_template(caption:&str,label:&str)->Vec<u32>{
-        // Standard DLGTEMPLATE/DLGITEMTEMPLATE resources, DWORD-aligned.
-        fn d(e:&mut Vec<u16>,value:u32){e.extend([value as u16,(value>>16)as u16]);}
-        fn w(e:&mut Vec<u16>,value:&str){e.extend(value.encode_utf16());e.push(0);}
-        fn item(e:&mut Vec<u16>,style:u32,rect:[u16;4],id:u16,class:u16,title:&str){
-            if e.len()%2!=0{e.push(0);}d(e,style);d(e,0);e.extend(rect);e.push(id);e.extend([0xffff,class]);w(e,title);e.push(0);
-        }
-        const CHILD_VISIBLE:u32=0x50000000; const TAB:u32=0x00010000; const BORDER:u32=0x00800000;
-        let mut e=Vec::new();d(&mut e,0x80C800C0);d(&mut e,0);e.push(6);e.extend([0,0,320,131]);e.extend([0,0]);w(&mut e,caption);e.push(9);w(&mut e,"Segoe UI");
-        item(&mut e,CHILD_VISIBLE,[9,8,302,18],0xffff,0x82,label);
-        item(&mut e,CHILD_VISIBLE|TAB|BORDER|0x80,[9,27,302,14],CONFIG_ID as u16,0x81,"");
-        item(&mut e,CHILD_VISIBLE,[9,47,302,12],0xffff,0x82,"API key (paste with Ctrl+V; stays on this PC)");
-        item(&mut e,CHILD_VISIBLE|TAB|BORDER|0x80|0x20,[9,61,302,14],KEY_ID as u16,0x81,"");
-        item(&mut e,CHILD_VISIBLE|TAB|1,[202,104,50,16],IDOK as u16,0x80,"Continue");
-        item(&mut e,CHILD_VISIBLE|TAB,[260,104,50,16],IDCANCEL as u16,0x80,"Cancel");
-        if e.len()%2!=0{e.push(0);}e.chunks_exact(2).map(|p|u32::from(p[0])|(u32::from(p[1])<<16)).collect()
-    }
-    pub(super) fn prompt_provider(owner:usize,old:&soulbot_core::cloud::ProviderConfig)->Result<Option<(soulbot_core::cloud::ProviderConfig,Zeroizing<String>)>,String>{
-        use soulbot_core::cloud::Provider;
-        if owner==0{return Err("Soulbot window unavailable for secure key setup.".into());}
-        let extra=matches!(old.provider,Provider::Cloudflare|Provider::Custom);
-        let label=match old.provider{Provider::Cloudflare=>"Account ID | Model ID | Priority",Provider::Custom=>"HTTPS chat completions URL | Model ID | Priority",_=>"Model ID | Priority"};
-        let values=if extra{format!("{} | {} | {}",old.account_or_endpoint,old.model,old.priority)}else{format!("{} | {}",old.model,old.priority)};
-        let mut user=wide(&values);if user.len()>1025{return Err("Provider configuration is too long.".into());}user.resize(1025,0);
-        let mut fields=NativeFields{config:user,password:Zeroizing::new(vec![0_u16;1025])};
-        let template=provider_template(&format!("Soulbot | {}",old.provider.name()),label);
-        let result=unsafe{DialogBoxIndirectParamW(GetWindowLongPtrW(owner as HWND,GWLP_HINSTANCE) as *mut std::ffi::c_void,template.as_ptr().cast::<DLGTEMPLATE>(),owner as HWND,Some(provider_proc),(&mut fields as *mut NativeFields) as isize)};
-        if result==IDCANCEL as isize{return Ok(None);}if result!=IDOK as isize{return Err("Native provider dialog could not open.".into());}
-        let user=fields.config;let password=fields.password;
-        let end=user.iter().position(|&n|n==0).ok_or("Invalid provider configuration.")?;
-        let fields=String::from_utf16(&user[..end]).map_err(|_|"Invalid provider configuration.")?;
-        let fields=fields.split('|').map(str::trim).collect::<Vec<_>>();
-        let mut config=old.clone();
-        let (model,priority)=if extra{
-            if fields.len()!=3{return Err("Use the displayed account/URL, model, and priority format.".into());}
-            config.account_or_endpoint=fields[0].into();(fields[1],fields[2])
-        }else{
-            if fields.len()!=2{return Err("Use the displayed model and priority format.".into());}
-            (fields[0],fields[1])
-        };
-        config.model=model.into();config.priority=priority.parse().map_err(|_|"Priority must be a number from 0 to 100.")?;
-        config.valid()?;
-        let end=password.iter().position(|&n|n==0).ok_or("Invalid API key.")?;
-        let mut bytes=Zeroizing::new(Vec::with_capacity(end));
-        for &n in &password[..end]{bytes.push(u8::try_from(n).map_err(|_|"Invalid API key.")?);}
-        let text=str::from_utf8(&bytes).map_err(|_|"Invalid API key.")?;
-        if !valid_key(text){return Err("Invalid API key.".into());}
-        Ok(Some((config,Zeroizing::new(text.to_owned()))))
-    }
     pub(super) fn store(slot:&str,key:&str)->Result<(),String>{
         if !valid_key(key){return Err("Invalid API key.".into());}
         let mut target=wide(slot);
@@ -282,7 +211,6 @@ mod native{
 mod native{
     pub(super) fn approve(_: usize,_:&str,_:&str)->Result<(),String>{Err("Windows confirmation unavailable.".into())}
     pub(super) fn read(_: &str)->Result<String,String>{Err("Windows Credential Manager unavailable.".into())}
-    pub(super) fn prompt_provider(_:usize,_: &soulbot_core::cloud::ProviderConfig)->Result<Option<(soulbot_core::cloud::ProviderConfig,String)>,String>{Err("Windows Credential Manager unavailable.".into())}
     pub(super) fn store(_: &str,_:&str)->Result<(),String>{Err("Windows Credential Manager unavailable.".into())}
     pub(super) fn remove(_: &str)->Result<(),String>{Err("Windows Credential Manager unavailable.".into())}
 }
@@ -291,7 +219,7 @@ mod native{
 mod tests{
     use super::*;
     #[test]fn renderer_can_only_request_fixed_native_dialog_actions(){
-        assert_eq!(DialogAction::parse("/cloud-dialog/configure/groq"),Some(DialogAction::Configure(Provider::Groq)));
+        assert!(DialogAction::parse("/cloud-dialog/configure/groq").is_none());
         assert_eq!(DialogAction::parse("/cloud-dialog/automatic"),Some(DialogAction::Automatic));
         for invalid in ["/cloud-dialog/configure/groq/extra","/cloud-dialog/configure/custom?secret=x","/cloud-dialog/unknown/groq","/cloud-dialog/forget/discord","/cloud-dialog/shell","/cloud-dialog/configure/https://evil.example"]{
             assert!(DialogAction::parse(invalid).is_none());
@@ -313,7 +241,8 @@ mod tests{
         let store=CloudService::new(path.clone());let mut settings=store.current().unwrap();
         settings.cloud_automatic=true;settings.preferred_provider=Some(Provider::Gemini);settings.free_only=false;store.persist(settings).unwrap();
         assert!(store.run_dialog(DialogAction::Local,0).is_ok());assert!(store.run_dialog(DialogAction::FreeOnly,0).is_ok());
-        let restored=CloudService::new(path).current().unwrap();assert!(!restored.cloud_automatic&&restored.free_only&&restored.preferred_provider.is_none());
+        let restored=CloudService::new(path.clone()).current().unwrap();assert!(!restored.cloud_automatic&&restored.free_only&&restored.preferred_provider.is_none());
+        let store=CloudService::new(path);assert!(store.run_dialog(DialogAction::Automatic,0).is_ok());assert!(store.current().unwrap().cloud_automatic);
     }
     #[test]fn malformed_metadata_fails_closed_to_local(){
         let dir=tempfile::tempdir().unwrap();

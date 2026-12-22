@@ -92,14 +92,14 @@
         <h3 id="cloud-settings-title">AI providers</h3>
         <p class="detail">Choose where your companion generates text. Voice recognition and synthesis stay local. Cloud Automatic tries enabled providers in priority order, then switches to the local model if unavailable.</p>
         <p class="detail" id="cloud-mode">Mode: Local · Free models only</p>
-        <div class="devices">
+        <div class="cloud-mode-row">
           <label for="cloud-mode-select">AI mode<select id="cloud-mode-select"><option value="local">Local Only</option><option value="automatic">Cloud Automatic</option></select></label>
+          <label class="cloud-free-toggle"><input id="cloud-billing-select" type="checkbox" checked> Free models only</label>
         </div>
-        <label class="call-sounds-setting"><input id="cloud-billing-select" type="checkbox" checked> Free models only</label>
         <p class="device-note">Cloud mode sends your Talk transcript, relevant memories and companion context to your enabled providers. Discord voice and memory consolidation remain local. Verify billing and disable auto-recharge in your provider account; an API key alone does not establish a free plan.</p>
         <p class="detail" id="cloud-last-route">Last used: Local</p>
         <div id="cloud-provider-list" class="cloud-provider-list"></div>
-        <p class="device-note">Use Configure to choose a model, priority, and paste the key into Soulbot’s protected password field. A lower priority number is tried first.</p>
+        <p class="device-note">Configure providers directly here. Keys are masked while editing and saved in Windows Credential Manager, never displayed again. A lower priority number is tried first.</p>
         <p id="cloud-status" class="feedback" role="status"></p>
       </section>
     </section>
