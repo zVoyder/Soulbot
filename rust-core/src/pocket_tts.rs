@@ -10,6 +10,9 @@ use std::{
 const RATE: u32 = 24_000;
 const LIMIT: usize = RATE as usize * 30 * 2;
 const BLOCK: usize = RATE as usize * 2 * 80 / 1000;
+// Hold only the last 10 ms of samples until EOF. Fade that one utterance
+// boundary, not the arbitrary chunks (which must stay sample-contiguous).
+const TAIL_BYTES: usize = RATE as usize * 2 * 10 / 1000;
 const TIMEOUT: Duration = Duration::from_secs(90);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 const MODEL: &str = "model.safetensors";
@@ -95,6 +98,11 @@ fn decode(mut input: impl Read, mut emit: impl FnMut(Vec<u8>) -> io::Result<()>)
     // Official v4.0.1 binary writes zero; tagged source instead writes 1 billion frames.
     if h != header(0) && h != header(2_000_000_000) { return Err(bad()); }
     let mut b = [0; BLOCK]; let mut carry = 0usize; let mut total = 0usize;
+    let mut tail=Vec::with_capacity(BLOCK+TAIL_BYTES);
+    let wave=|pcm:&[u8]|{
+        let mut wav=Vec::with_capacity(pcm.len()+44);
+        wav.extend_from_slice(&header(pcm.len() as u32));wav.extend_from_slice(pcm);wav
+    };
     loop {
         let n = match input.read(&mut b[carry..]) {
             Ok(n) => n, Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, Err(e) => return Err(e),
@@ -104,13 +112,29 @@ fn decode(mut input: impl Read, mut emit: impl FnMut(Vec<u8>) -> io::Result<()>)
         if even != 0 {
             total += even;
             if total > LIMIT { return Err(bad()); }
-            let mut wav = Vec::with_capacity(even + 44);
-            wav.extend_from_slice(&header(even as u32)); wav.extend_from_slice(&b[..even]); emit(wav)?;
+            tail.extend_from_slice(&b[..even]);
+            if tail.len()>TAIL_BYTES{
+                let end=tail.len()-TAIL_BYTES;
+                emit(wave(&tail[..end]))?;
+                tail.drain(..end);
+            }
         }
         carry = len - even;
         if carry != 0 { b[0] = b[even]; }
     }
     if carry != 0 || total == 0 { return Err(bad()); }
+    // A non-zero last PCM sample followed by silence creates an impulse
+    // (audible click). Ramp to zero in the retained tail without extending
+    // the waveform or modifying the interior of a packet/utterance.
+    let frames=tail.len()/2;
+    for (i,sample) in tail.chunks_exact_mut(2).enumerate(){
+        let value=i16::from_le_bytes([sample[0],sample[1]]) as i32;
+        let numerator=(frames-1-i) as i32;
+        let denominator=(frames.saturating_sub(1)).max(1) as i32;
+        let scaled=(value*numerator/denominator) as i16;
+        sample.copy_from_slice(&scaled.to_le_bytes());
+    }
+    emit(wave(&tail))?;
     Ok(())
 }
 struct ConfigGuard(PathBuf);
@@ -222,8 +246,32 @@ mod tests {
         for n in [0,2_000_000_000]{
             let src=[header(n).as_slice(),&[1,2,3,4]].concat();let mut result=Vec::new();
             decode(&src[..],|wav|{assert_eq!(wav[..44],header(4));result.extend_from_slice(&wav[44..]);Ok(())}).unwrap();
-            assert_eq!(result,&[1,2,3,4]);
+            assert_eq!(result,&[1,2,0,0]);
         }
+    }
+    #[test] fn only_utterance_tail_fades_to_zero_preserving_duration_and_interior(){
+        struct ShortReads<'a>(&'a [u8]);
+        impl Read for ShortReads<'_>{
+            fn read(&mut self,out:&mut [u8])->io::Result<usize>{
+                let n=out.len().min(self.0.len()).min(117);
+                out[..n].copy_from_slice(&self.0[..n]);self.0=&self.0[n..];Ok(n)
+            }
+        }
+        let frames=RATE as usize/4;
+        let pcm:Vec<_>=(0..frames).flat_map(|_|12_000i16.to_le_bytes()).collect();
+        let data=[header(0).as_slice(),pcm.as_slice()].concat();
+        let mut output=Vec::new();let mut packets=0;
+        decode(ShortReads(&data),|wav|{
+            assert_eq!(wav[..44],header((wav.len()-44) as u32));
+            output.extend_from_slice(&wav[44..]);packets+=1;Ok(())
+        }).unwrap();
+        assert!(packets>1);assert_eq!(output.len(),pcm.len());
+        let ramp=output.len()-TAIL_BYTES;
+        assert_eq!(&output[..ramp],&pcm[..ramp]);
+        let values:Vec<_>=output[ramp..].chunks_exact(2).map(|p|i16::from_le_bytes([p[0],p[1]])).collect();
+        assert_eq!(values.first(),Some(&12000));assert_eq!(values.last(),Some(&0));
+        assert!(values.windows(2).all(|pair|pair[0]>=pair[1]));
+        assert!(values.windows(2).all(|pair|pair[0]-pair[1]<100));
     }
     #[test] fn rejects_invalid_and_odd(){
         for n in [4,17] {assert!(decode(&header(n)[..],|_|Ok(())).is_err());}
