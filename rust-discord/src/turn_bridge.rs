@@ -39,6 +39,16 @@ pub trait VoiceTurnEvents: Send + Sync + 'static {
     /// Recheck `authorization.consent_now()` before committing a transcript.
     /// Live-only speech may be observed in memory but never archived.
     fn transcript(&self, _authorization: &VoiceFrame, _text: &str) {}
+    /// A fixed, content-free reason for a consented turn that could not reply.
+    fn failure(&self, _reason: VoiceTurnFailure) {}
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum VoiceTurnFailure{TooShort,Asr,NoSpeech,NotAddressed,ReplyOrVoice,Playback}
+impl VoiceTurnFailure{
+    pub fn as_str(self)->&'static str{match self{
+        Self::TooShort=>"tooShort",Self::Asr=>"asrFailed",Self::NoSpeech=>"noSpeech",
+        Self::NotAddressed=>"notAddressed",Self::ReplyOrVoice=>"replyOrVoiceFailed",Self::Playback=>"playbackFailed",
+    }}
 }
 
 pub struct VoiceTurnConfig {
@@ -108,11 +118,30 @@ impl Segment {
     }
 
     fn wave(self) -> Option<Vec<u8>> {
-        (self.voiced >= MIN_VOICED).then(|| encode_wav(&self.audio))
+        (self.voiced >= MIN_VOICED).then(|| speech_wav(&self.audio))
     }
 }
 
-fn encode_wav(samples: &[i16]) -> Vec<u8> {
+/// Discord's decoder supplies 48 kHz stereo; Segment has already mixed it
+/// to mono. ASR providers require 16 kHz mono. Use an anti-aliasing low-pass
+/// before 3:1 decimation, retaining duration and bounded 15-second limits.
+const ASR_RATE:u32=16_000;
+const ASR_FIR:[i32;31]=[51,17,-58,-146,-134,84,426,555,114,-838,-1592,-1105,1213,4834,8186,9554,8186,4834,1213,-1105,-1592,-838,114,555,426,84,-134,-146,-58,17,51];
+fn speech_wav(samples:&[i16])->Vec<u8>{
+    // Fixed symmetric Hamming-windowed, 7 kHz cutoff; integer Q15, unity DC.
+    let last=samples.len().saturating_sub(1);
+    let mono=samples.chunks_exact(3).enumerate().map(|(i,_)|{
+        let center=(i*3+1) as isize;
+        let sum=ASR_FIR.iter().enumerate().map(|(tap,coef)|{
+            let index=(center+tap as isize-15).clamp(0,last as isize) as usize;
+            i64::from(samples[index])*i64::from(*coef)
+        }).sum::<i64>();
+        ((sum+if sum>=0{16384}else{-16384})/32768).clamp(i16::MIN as i64,i16::MAX as i64) as i16
+    }).collect::<Vec<_>>();
+    encode_wav_rate(&mono,ASR_RATE)
+}
+fn encode_wav(samples:&[i16])->Vec<u8>{encode_wav_rate(samples,SAMPLE_RATE)}
+fn encode_wav_rate(samples: &[i16],rate:u32) -> Vec<u8> {
     let len = (samples.len() * 2) as u32;
     let mut wav = Vec::with_capacity(len as usize + 44);
     wav.extend_from_slice(b"RIFF");
@@ -121,8 +150,8 @@ fn encode_wav(samples: &[i16]) -> Vec<u8> {
     wav.extend_from_slice(&16_u32.to_le_bytes());
     wav.extend_from_slice(&1_u16.to_le_bytes());
     wav.extend_from_slice(&1_u16.to_le_bytes());
-    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
-    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
     wav.extend_from_slice(&2_u16.to_le_bytes());
     wav.extend_from_slice(&16_u16.to_le_bytes());
     wav.extend_from_slice(b"data");
@@ -428,16 +457,13 @@ fn evaluate(
         return None;
     }
     events.stage(speaker, TalkStage::Transcribing);
-    let transcript: String = runtime
-        .transcribe(&wave, cancel)
-        .ok()?
-        .trim()
-        .chars()
-        .take(8000)
-        .collect();
-    if transcript.is_empty() || !authorization.allowed() {
-        return None;
-    }
+    let raw=match runtime.transcribe(&wave,cancel){
+        Ok(text)=>text,
+        Err(_)=>{if authorization.allowed(){events.failure(VoiceTurnFailure::Asr);}return None;}
+    };
+    let transcript:String=raw.trim().chars().take(8000).collect();
+    if !authorization.allowed(){return None;}
+    if transcript.is_empty(){events.failure(VoiceTurnFailure::NoSpeech);return None;}
     events.transcript(&authorization.frame, &transcript);
     if !(addressed(&config.character_name,&transcript) || recent.is_some() && reciprocal(&transcript)) {
         if authorization.frame.solo_peer_now() {
@@ -445,6 +471,7 @@ fn evaluate(
         } else if !possible_group_invitation(&transcript) || !contextual.is_some_and(|candidate|
             group_decision(&*runtime,&config,&authorization,candidate,&transcript))
         {
+            if authorization.allowed(){events.failure(VoiceTurnFailure::NotAddressed);}
             return None;
         }
     }
@@ -473,17 +500,20 @@ fn evaluate(
         delivered.push_str(text);
         Ok(())
     };
-    runtime.reply_stream(&prompt,cancel,&mut |delta|{
+    let generated=runtime.reply_stream(&prompt,cancel,&mut |delta|{
         if !authorization.allowed(){return Err("Discord voice turn cancelled.".into());}
         pending.push_str(delta);
         while let Some(end)=phrase_boundary(&pending){
             let tail=pending.split_off(end);speak(&pending)?;pending=tail;
         }
         Ok(())
-    }).ok()?;
-    speak(&pending).ok()?;
-    buffer.flush().ok()?;
-    if buffer.sent==0||delivered.is_empty()||!authorization.allowed(){return None;}
+    });
+    if generated.is_err()||speak(&pending).is_err()||buffer.flush().is_err(){
+        if authorization.allowed(){events.failure(VoiceTurnFailure::ReplyOrVoice);}
+        return None;
+    }
+    if !authorization.allowed(){return None;}
+    if buffer.sent==0||delivered.is_empty(){events.failure(VoiceTurnFailure::ReplyOrVoice);return None;}
     Some(Turn{transcript,reply:delivered})
 
 }
@@ -529,8 +559,11 @@ pub async fn run(
                 finished.sort_unstable();
                 for (_, speaker) in finished {
                     if let Some(entry) = pending.remove(&speaker) {
+                        let heard=entry.segment.voiced>0;
                         if let Some(wave) = entry.segment.wave() {
                             waiting = Some((entry.voice, wave));
+                        }else if heard&&entry.voice.consent_now()!=VoiceConsent::None{
+                            events.failure(VoiceTurnFailure::TooShort);
                         }
                     }
                 }
@@ -609,7 +642,7 @@ pub async fn run(
                                         events.stage(speaker,TalkStage::Speaking);job.started=true;
                                     }
                                 }else{let _=track.stop();job.authorization.cancel();}
-                            }else{job.cancel_output();}
+                            }else{if job.authorization.allowed(){events.failure(VoiceTurnFailure::Playback);}job.cancel_output();}
                         }
                     }
                 }
@@ -800,10 +833,21 @@ mod tests {
         let format = validate_wave(&wav).unwrap();
         assert_eq!(
             (format.channels, format.sample_rate, format.frames),
-            (1, 48000, 9600)
+            (1, 16000, 3200)
         );
     }
 
+    #[test]
+    fn speech_resampler_preserves_voice_band_and_rejects_aliasing(){
+        fn tone(hz:f64)->Vec<i16>{(0..4800).map(|i|(12000.0*(2.0*std::f64::consts::PI*hz*i as f64/48000.0).sin()) as i16).collect()}
+        fn rms(wav:&[u8])->f64{
+            let samples=wav[44..].chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]]) as f64).collect::<Vec<_>>();
+            (samples[20..samples.len()-20].iter().map(|v|v*v).sum::<f64>()/(samples.len()-40) as f64).sqrt()
+        }
+        let low=speech_wav(&tone(1000.0));let high=speech_wav(&tone(12000.0));
+        assert_eq!(validate_wave(&low).unwrap().frames,1600);
+        assert!(rms(&low)>7000.0);assert!(rms(&high)<rms(&low)*0.08);
+    }
     #[test]
     fn addressing_matches_name_tokens_not_substrings() {
         assert!(addressed("Mario Rossi", "Ciao, MARIO Rossi. Come va?"));
@@ -848,7 +892,8 @@ mod tests {
     }
     impl TalkRuntime for Engines {
         fn transcribe(&self, wave: &[u8], cancel: &AtomicBool) -> Result<String, String> {
-            assert!(validate_wave(wave).is_ok());
+            let format=validate_wave(wave).unwrap();
+            assert_eq!((format.channels,format.sample_rate),(1,16_000));
             self.stage.store(1, Ordering::Release);
             if let Some(hook) = &self.stt {
                 hook(cancel);
@@ -883,7 +928,7 @@ mod tests {
             }),
             events,
             auth,
-            encode_wav(&[1000; 9600]),
+            speech_wav(&[1000; 9600]),
             None,
             None,
             &mut |_|Ok(()),
@@ -911,6 +956,26 @@ mod tests {
         assert_eq!(events.0.load(Ordering::Acquire), 1);
     }
 
+    #[test]
+    fn asr_error_surfaces_fixed_diagnostic_without_caption_or_reply(){
+        struct BrokenAsr;
+        impl TalkRuntime for BrokenAsr{
+            fn transcribe(&self,wave:&[u8],_:&AtomicBool)->Result<String,String>{
+                assert_eq!(validate_wave(wave).unwrap().sample_rate,16_000);
+                Err("private engine details must not leave the host".into())
+            }
+            fn reply(&self,_:&[ChatMessage],_:&AtomicBool)->Result<String,String>{panic!("failed ASR must not reach reply")}
+            fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{panic!("failed ASR must not speak")}
+        }
+        #[derive(Default)]struct Errors(Mutex<Vec<VoiceTurnFailure>>);
+        impl VoiceTurnEvents for Errors{
+            fn transcript(&self,_:&VoiceFrame,_:&str){panic!("failed ASR must not emit caption")}
+            fn failure(&self,reason:VoiceTurnFailure){self.0.lock().unwrap().push(reason);}
+        }
+        let (auth,_)=auth();let errors=Arc::new(Errors::default());
+        let outcome=evaluate(Arc::new(BrokenAsr),Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Friendly".into()}),errors.clone(),auth,speech_wav(&[1000;9600]),None,None,&mut |_|panic!("failed ASR must not output"));
+        assert!(outcome.is_none());assert_eq!(*errors.0.lock().unwrap(),vec![VoiceTurnFailure::Asr]);
+    }
     #[test]
     fn verified_solo_speaker_can_reply_without_a_wake_name() {
         let (frame, _, _) = crate::voice::test_frame_with_roster(true);
@@ -967,7 +1032,7 @@ mod tests {
         let ticket = frame.quiet_group_now().expect("synthetic two-person group is quiet and opted in");
         let authorization = Authorization{frame,cancelled:Default::default(),solo_only:Default::default(),context:Default::default()};
         evaluate(Arc::new(mock),Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"Private characterization text".into()}),
-            Arc::new(RecordingEvents::default()),authorization,encode_wav(&[1000;9600]),
+            Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),
             None,Some(ContextCandidate{ticket,recent:Vec::new()}),&mut |_| Ok(()))
     }
 
@@ -1085,7 +1150,7 @@ mod tests {
         let mut durations=Vec::new();
         let result=evaluate(Arc::new(StreamFixture{first_play:first}),
             Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"".into()}),
-            Arc::new(RecordingEvents::default()),authorization,encode_wav(&[1000;9600]),None,None,
+            Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),None,None,
             &mut |block|{seen.store(true,Ordering::Release);durations.push(block.duration);Ok(())}).unwrap();
         assert_eq!(durations,vec![Duration::from_millis(160),Duration::from_millis(160)]);
         assert_eq!(result.reply,"This is the first complete sentence. The second sentence arrives afterwards.");
@@ -1109,7 +1174,7 @@ mod tests {
         let mut count=0;
         let result=evaluate(Arc::new(RevokedStream{disconnect:Box::new(disconnect)}),
             Arc::new(VoiceTurnConfig{character_name:"Mario".into(),soul:"".into()}),
-            Arc::new(RecordingEvents::default()),authorization,encode_wav(&[1000;9600]),None,None,
+            Arc::new(RecordingEvents::default()),authorization,speech_wav(&[1000;9600]),None,None,
             &mut |_|{count+=1;Ok(())});
         assert!(result.is_none());assert_eq!(count,1);
     }

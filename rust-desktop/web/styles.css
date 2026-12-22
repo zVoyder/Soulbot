@@ -670,12 +670,21 @@ body { min-width:0; }
   display:flex;align-items:center;padding-right:14px;
 }
 .shell[data-nav-mode="collapsed"] .masthead {
-  display:grid;place-items:center;justify-self:stretch;width:100%;padding:0;
+  display:block;justify-self:stretch;width:100%;padding:0;
 }
+/* Anchor directly to the whole rail, not the intrinsic brand grid or hidden text. */
 .shell[data-nav-mode="collapsed"] .masthead .brand {
-  display:grid;place-items:center;width:100%;min-width:0;gap:0;
+  position:absolute;inset:0;display:block;width:auto;min-width:0;gap:0;
 }
-.shell[data-nav-mode="collapsed"] .masthead .mark{width:31px;height:31px;display:block;margin:0;}
+.shell[data-nav-mode="collapsed"] .masthead .mark {
+  position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  width:31px;height:31px;display:block;margin:0;
+}
+/* Scroll remains usable by wheel/keyboard; no scrollbar shifts the icon axis. */
+.shell[data-nav-mode="collapsed"] .workspace-nav,
+.shell[data-nav-mode="collapsed"] #sidebar-character-list {scrollbar-width:none;scrollbar-gutter:auto;}
+.shell[data-nav-mode="collapsed"] .workspace-nav::-webkit-scrollbar,
+.shell[data-nav-mode="collapsed"] #sidebar-character-list::-webkit-scrollbar {width:0;height:0;}
 .shell .nav-button{display:grid;grid-template-columns:22px minmax(0,1fr);column-gap:9px;align-items:center;}
 .shell .nav-text{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;opacity:1;transition:opacity 140ms ease;}
 .shell[data-nav-mode="collapsed"] .nav-button{grid-template-columns:22px 0;justify-content:center;column-gap:0;}

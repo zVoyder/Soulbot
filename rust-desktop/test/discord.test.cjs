@@ -103,3 +103,13 @@ test('online gateway without a current voice route shows a join prompt, not stal
  assert.match(shell.get('discord-transport-counters').textContent,/No active voice channel.*\/join/);
  assert.doesNotMatch(shell.get('discord-transport-counters').textContent,/decoded/);
 });
+
+test('safe Discord turn diagnostic appears without revealing raw engine text',async()=>{
+  const shell=await build(true,'gatewayTaskRunning');
+  shell.events.get('soulbot:discord-turn-state')({payload:'asrFailed'});
+  shell.tab.dispatchEvent(new Event('click'));await ticks();
+  assert.match(shell.get('discord-transport-counters').textContent,/Local speech recognition failed/);
+  shell.events.get('soulbot:discord-turn-state')({payload:'private backend text'});
+  shell.tab.dispatchEvent(new Event('click'));await ticks();
+  assert.doesNotMatch(shell.get('discord-transport-counters').textContent,/private backend text/);
+});

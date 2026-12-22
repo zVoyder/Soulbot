@@ -113,6 +113,7 @@
     discordConfigure() { return app.core.invoke('discord_configure'); },
     discordPortal() { return app.core.invoke('discord_open_portal'); },
     onDiscordCaption(callback) { return listen('soulbot:discord-caption', callback); },
+    onDiscordTurnState(callback) { return listen('soulbot:discord-turn-state', callback); },
     characters() { return app.core.invoke('characters'); },
     saveCharacter(draft) { return app.core.invoke('save_character',{draft}); },
     deleteCharacter({id}) { return app.core.invoke('delete_character',{id}); },

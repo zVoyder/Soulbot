@@ -42,3 +42,5 @@ pub mod call_intent;
 
 /// Lifetime management for application-owned local workers.
 pub mod owned_worker;
+
+mod call_continuity;

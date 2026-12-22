@@ -256,7 +256,9 @@ fn opening_greeting_is_once_direct_speech_and_only_confirmed_call_context(){
     assert!(again.reply.is_empty());
     c.talk(&runtime,"user-turn",&wave(),"Soul",|_,_|{}).unwrap();
     let prompt=runtime.0.lock().unwrap();
-    assert!(prompt[0].content.contains("Ehi, ciao! Come va?"));
+    // The actual opening was delivered once, but its literal wording is not
+    // inserted into each subsequent prompt (which encouraged imitation).
+    assert!(!prompt[0].content.contains("Ehi, ciao! Come va?"));
     assert_eq!(prompt.iter().filter(|x|x.role=="user").count(),1);
     assert_eq!(prompt.iter().filter(|x|x.role=="assistant").count(),0);
     drop(prompt);c.output_finished("user-turn");

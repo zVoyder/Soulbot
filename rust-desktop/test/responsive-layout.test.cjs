@@ -70,7 +70,8 @@ test('clone reference checkbox is sized separately from text-input controls',()=
 
 test('compact rail has no manual toggle and places the brand on the shared centered icon axis',()=>{
   assert.doesNotMatch(html,/id="sidebar-toggle"|class="sidebar-toolbar"/);
-  assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.masthead\s*\{\s*display:grid;place-items:center;justify-self:stretch;width:100%;padding:0;/);
-  assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.masthead \.brand\s*\{\s*display:grid;place-items:center;width:100%/);
+  assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.masthead\s*\{\s*display:block;justify-self:stretch;width:100%;padding:0;/);
+  assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.masthead \.brand\s*\{\s*position:absolute;inset:0;display:block;width:auto/);
+  assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.masthead \.mark\s*\{\s*position:absolute;left:50%;top:50%;transform:translate\(-50%,-50%\)/);
   assert.match(css,/\.shell\[data-nav-mode="collapsed"\] \.nav-button\{grid-template-columns:22px 0;justify-content:center;column-gap:0;/);
 });

@@ -924,6 +924,8 @@ fn with_call_intent(mut messages:Vec<ChatMessage>)->Vec<ChatMessage>{
 }
 
 impl TalkRuntime for CaptureRuntime<'_> {
+    fn ending_call(&self)->bool { self.call_end.load(Ordering::Acquire) }
+
     fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, String> {
         self.check()?;
         self.runtime.transcribe(wav, cancel)
@@ -2035,6 +2037,12 @@ struct DiscordEvents(AppHandle);
 struct DiscordCaption<'a>{guild:String,channel:String,speaker:String,text:&'a str}
 #[cfg(all(feature="discord",windows))]
 impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
+    fn stage(&self,_speaker:u64,stage:soulbot_core::TalkStage){
+        if stage!=soulbot_core::TalkStage::Idle{let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-turn-state",stage.as_str());}
+    }
+    fn failure(&self,reason:soulbot_discord::turn_bridge::VoiceTurnFailure){
+        let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-turn-state",reason.as_str());
+    }
     fn transcript(&self,frame:&soulbot_discord::voice::VoiceFrame,text:&str){
         if frame.consent_now()==soulbot_core::discord::VoiceConsent::None{return;}
         // This live-caption callback does not archive text or retain raw audio.

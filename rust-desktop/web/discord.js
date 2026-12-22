@@ -19,7 +19,10 @@
     stopping:'Disconnecting from Discord…',
     error:'Discord hosting stopped.',
   };
-  let busy=false,phase='off',available=false,localMessage='';
+  let busy=false,phase='off',available=false,localMessage='',turnState='';
+  const turnLabels={transcribing:'Recognizing speech',thinking:'Preparing reply',speaking:'Playing voice',
+    tooShort:'Voice was too short or quiet for recognition',asrFailed:'Local speech recognition failed',noSpeech:'No speech recognized',
+    notAddressed:'Recognized speech, but no direct request in this room',replyOrVoiceFailed:'Local reply or voice generation failed',playbackFailed:'Discord voice playback failed'};
   function render(){
     invite.disabled=!available||busy||phase==='stopping';
     invite.textContent=busy?'Please wait…':'Invite to Server';
@@ -35,14 +38,14 @@
       const current=await api.discordStatus();
       if(!current?.available)return;
       available=true;tab.hidden=false;
-      if(phase!==current.phase)localMessage='';
+      if(phase!==current.phase){localMessage='';turnState='';}
       phase=current.phase;
       if(live)live.hidden=phase!=='gatewayTaskRunning';
       if(transport)transport.hidden=phase!=='gatewayTaskRunning'||!current.diagnostics;
       if(counters&&current.diagnostics){
         const d=current.diagnostics,number=v=>Number.isSafeInteger(v)&&v>=0?v:'—';
         counters.textContent=d.routeActive===false?'No active voice channel. Use /join in Discord.':
-          `${number(d.speakingPackets)} incoming packets · ${number(d.unknownSpeakers)} unidentified packets · ${number(d.eligiblePackets)} consented packets · ${number(d.decodedPackets)} decoded packets · ${number(d.queuedFrames)} queued frames · ${number(d.droppedFrames)} dropped frames`;
+          `${number(d.speakingPackets)} incoming packets · ${number(d.unknownSpeakers)} unidentified packets · ${number(d.eligiblePackets)} consented packets · ${number(d.decodedPackets)} decoded packets · ${number(d.queuedFrames)} queued frames · ${number(d.droppedFrames)} dropped frames${turnState?' | '+turnState:''}`;
       }
       if(phase!=='gatewayTaskRunning')captions?.replaceChildren();
       status.textContent=current.error||localMessage||phrases[phase]||phrases.error;
@@ -79,6 +82,7 @@
     catch(error){localMessage=String(error?.message||error||'Could not open Discord.').slice(0,320);}
     finally{busy=false;await refresh();render();}
   });
+  api.onDiscordTurnState?.(state=>{if(phase==='gatewayTaskRunning'&&typeof state==='string'&&Object.hasOwn(turnLabels,state))turnState=turnLabels[state];});
   api.onDiscordCaption?.(caption=>{
     if(phase!=='gatewayTaskRunning'||!captions||typeof caption?.text!=='string')return;
     const item=document.createElement('li');

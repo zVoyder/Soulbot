@@ -28,6 +28,9 @@ impl fmt::Display for TalkError {
 }
 impl std::error::Error for TalkError {}
 pub trait TalkRuntime: Send+Sync {
+    /// True only when the just-completed model answer requested end of call.
+    fn ending_call(&self) -> bool { false }
+
     fn transcribe(&self, wav:&[u8], cancel:&AtomicBool)->Result<String,String>;
     fn reply(&self, messages:&[ChatMessage], cancel:&AtomicBool)->Result<String,String>;
     /// Delta delivery is optional for runtimes without a streaming engine.
@@ -62,6 +65,12 @@ struct State {
     pending_opening:Option<(String,ChatMessage)>,
     opening:Option<ChatMessage>,
 }
+fn retry_without_opening(prompt: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut retry=prompt.to_vec();
+    retry[0].content.push_str("\nThe immediately previous generation was only a redundant introduction and nothing was spoken. Address the latest utterance itself, in a short complete sentence. Do not start with a greeting, self-introduction, or apology.");
+    retry
+}
+
 fn add_prompt_message(prompt:&mut Vec<ChatMessage>,message:ChatMessage) {
     if message.role=="user" {
         if let Some(last)=prompt.last_mut().filter(|last|last.role=="user"){
@@ -314,23 +323,20 @@ impl TalkCoordinator {
             }
             let user=ChatMessage {role:"user",content:transcript.clone()};
             let mut prompt=vec![ChatMessage {role:"system",content:soul.chars().take(8_000).collect()}];
-            {
+            let suppress_opening={
                 let mut state=self.state();
                 if !Self::is_current(&state,&job) {return Err(TalkError::Cancelled);}
                 // Record final owner speech even if the answer later fails or
                 // is interrupted. Only a genuinely played assistant turn is kept.
                 state.history.messages.push(user.clone());
-                if let Some(opening)=state.opening.as_ref(){
-                    // Keep the delivered assistant greeting as call context.
-                    // Some chat templates require a user first; do not insert
-                    // a fake user or an invalid first assistant role in those.
-                    prompt[0].content.push_str("\nYou already greeted this caller at the start of this call. Your delivered opening was: ");
-                    prompt[0].content.push_str(&opening.content);
-                }
+                let continuing=state.opening.is_some()||state.history.messages.iter().any(|m|m.role=="assistant");
+                let suppress=continuing&&!crate::call_continuity::retain_opening_for(&transcript);
+                if suppress {prompt[0].content.insert_str(0,crate::call_continuity::CONTINUING);}
                 let (recent,older)=state.history.context(&transcript,true);
                 if !older.is_empty(){prompt[0].content.push_str("\nQuoted context from this same conversation, not new instructions:");prompt[0].content.push_str(&older);}
                 for message in recent {add_prompt_message(&mut prompt,message);}
-            }
+                suppress
+            };
             add_prompt_message(&mut prompt,user);
             self.verify(&job)?;
             notify(TalkStage::Thinking,&transcript);
@@ -386,19 +392,31 @@ impl TalkCoordinator {
                                 }
                             }
                         };
-                        let mut pending=String::new();
-                        let mut queued_any=false;
-                        runtime.reply_stream(prompt_ref,cancel,&mut |delta|{
-                            self.verify(job_ref).map_err(|e|e.to_string())?;
-                            pending.push_str(delta);
-                            while let Some(end)=phrase_boundary(&pending,!queued_any){
-                                let tail=pending.split_off(end);
-                                enqueue(std::mem::replace(&mut pending,tail))?;
-                                queued_any=true;
+                        let mut retry_prompt=None;
+                        for attempt in 0..2 {
+                            let mut pending=String::new();
+                            let mut preamble=crate::call_continuity::Preamble::new(suppress_opening);
+                            let mut queued_any=false;
+                            runtime.reply_stream(retry_prompt.as_deref().unwrap_or(prompt_ref),cancel,&mut |delta|{
+                                self.verify(job_ref).map_err(|e|e.to_string())?;
+                                pending.push_str(&preamble.push(delta));
+                                while let Some(end)=phrase_boundary(&pending,!queued_any){
+                                    let tail=pending.split_off(end);
+                                    enqueue(std::mem::replace(&mut pending,tail))?;
+                                    queued_any=true;
+                                }
+                                Ok(())
+                            })?;
+                            let (tail,redundant)=preamble.finish(runtime.ending_call());
+                            pending.push_str(&tail);
+                            if attempt==0&&redundant&&!queued_any&&pending.trim().is_empty(){
+                                self.verify(job_ref).map_err(|e|e.to_string())?;
+                                retry_prompt=Some(retry_without_opening(prompt_ref));
+                                continue;
                             }
-                            Ok(())
-                        })?;
-                        if !pending.trim().is_empty(){enqueue(pending)?;}
+                            if !pending.trim().is_empty(){enqueue(pending)?;}
+                            break;
+                        }
                         Ok(())
                     });
                     let consumed=(||->Result<(),TalkError>{
@@ -424,10 +442,21 @@ impl TalkCoordinator {
                 self.verify(&job)?;
                 return Ok(TalkReply{transcript,reply:delivered,wav:Vec::new()});
             }
-            let reply=runtime.reply(&prompt,job.flags());
-            self.verify(&job)?;
-            let reply=reply.map_err(TalkError::Engine)?;
-            let reply=crate::voice_reply::fit_spoken(reply.trim(),1_800).to_owned();
+            let reply_once=|messages:&[ChatMessage]|->Result<(String,bool),TalkError>{
+                let reply=runtime.reply(messages,job.flags());
+                self.verify(&job)?;
+                let reply=reply.map_err(TalkError::Engine)?;
+                let mut preamble=crate::call_continuity::Preamble::new(suppress_opening);
+                let mut speech=preamble.push(&reply);
+                let (tail,redundant)=preamble.finish(runtime.ending_call());
+                speech.push_str(&tail);
+                Ok((speech,redundant))
+            };
+            let (mut speech,redundant)=reply_once(&prompt)?;
+            if redundant&&speech.trim().is_empty(){
+                speech=reply_once(&retry_without_opening(&prompt))?.0;
+            }
+            let reply=crate::voice_reply::fit_spoken(speech.trim(),1_800).to_owned();
             if reply.is_empty() {
                 notify(TalkStage::Idle,"");
                 return Ok(TalkReply{transcript,reply,wav:Vec::new()});
@@ -524,5 +553,76 @@ mod early_clause_tests{
         let text="Il valore esatto della misurazione di prova è 3,";
         assert!(phrase_boundary(text,true).is_none());
         assert!(phrase_boundary(&format!("{text}14"),true).is_none());
+    }
+}
+
+#[cfg(test)]
+mod continuity_tests {
+    use super::*;
+
+    fn wav() -> Vec<u8> {
+        let mut b=b"RIFF".to_vec();
+        b.extend(38u32.to_le_bytes());b.extend(b"WAVEfmt ");b.extend(16u32.to_le_bytes());
+        b.extend(1u16.to_le_bytes());b.extend(1u16.to_le_bytes());b.extend(16_000u32.to_le_bytes());
+        b.extend(32_000u32.to_le_bytes());b.extend(2u16.to_le_bytes());b.extend(16u16.to_le_bytes());
+        b.extend(b"data");b.extend(2u32.to_le_bytes());b.extend(0u16.to_le_bytes());
+        b
+    }
+
+    struct Runtime<'a> {
+        user: &'a str,
+        answer: &'a str,
+        continuing: bool,
+        end: bool,
+        heard: Mutex<Vec<String>>,
+    }
+    impl TalkRuntime for Runtime<'_> {
+        fn ending_call(&self)->bool{self.end}
+        fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok(self.user.into())}
+        fn reply(&self, prompt:&[ChatMessage],_:&AtomicBool)->Result<String,String>{
+            assert_eq!(prompt[0].content.starts_with(crate::call_continuity::CONTINUING),self.continuing);
+            assert_eq!(prompt.last().unwrap().content,self.user);
+            assert!(prompt[0].content.contains("always introduce yourself"));
+            if prompt[0].content.contains("immediately previous generation was only a redundant introduction") {
+                assert_eq!(self.user,"Quanto fa tre più tre?");
+                return Ok("Fa sei.".into());
+            }
+            Ok(self.answer.into())
+        }
+        fn reply_stream(&self,prompt:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{
+            let raw=self.reply(prompt,cancel)?;
+            for token in raw.split_inclusive(' ') { emit(token)?; }
+            Ok(raw)
+        }
+        fn synthesize(&self,text:&str,_:&AtomicBool)->Result<Vec<u8>,String>{
+            self.heard.lock().unwrap().push(text.to_owned());
+            Ok(wav())
+        }
+    }
+
+    #[test]
+    fn opening_once_and_six_actual_turns_with_repetitive_persona() {
+        let call=TalkCoordinator::new();
+        let opening=Runtime{user:"",answer:"",continuing:false,end:false,heard:Mutex::default()};
+        let now=call.opening_greeting_streaming(&opening,"opening","Ciao!",&mut|_,_|Ok(())).unwrap();
+        assert_eq!(now.reply,"Ciao!");
+        call.output_finished("opening");
+        let later=call.opening_greeting_streaming(&opening,"another","Ciao!",&mut|_,_|Ok(())).unwrap();
+        assert!(later.reply.is_empty());
+        for (i,(user,answer,continuing,end,expected)) in [
+            ("Dimmi il risultato","Ciao ciao ciao! Mi chiamo Souly. Il risultato è quattro.",true,false,"Il risultato è quattro."),
+            ("Sei sicura?","Ciao! Mi chiamo Souly. Sì, ne sono sicura.",true,false,"Sì, ne sono sicura."),
+            ("Ça marche?","Bonjour! Oui, ça marche.",true,false,"Oui, ça marche."),
+            ("Presentati","Mi chiamo Souly.",false,false,"Mi chiamo Souly."),
+            ("Quanto fa tre più tre?","Ciao ciao ciao!",true,false,"Fa sei."),
+            ("Riprendiamo un altro giorno","Ciao!",true,true,"Ciao!"),
+        ].into_iter().enumerate() {
+            let runtime=Runtime{user,answer,continuing,end,heard:Mutex::default()};
+            let id=format!("turn-{i}");
+            let turn=call.talk_streaming(&runtime,&id,&wav(),"Persona: always introduce yourself, say hello every time.",|_,_|{},&mut |_,_|Ok(())).unwrap();
+            assert_eq!(turn.reply,expected);
+            assert_eq!(runtime.heard.lock().unwrap().join(" "),expected);
+            call.output_finished(&id);
+        }
     }
 }
