@@ -10,9 +10,12 @@ use std::{
 const RATE: u32 = 24_000;
 const LIMIT: usize = RATE as usize * 30 * 2;
 const BLOCK: usize = RATE as usize * 2 * 80 / 1000;
-// Hold only the last 10 ms of samples until EOF. Fade that one utterance
-// boundary, not the arbitrary chunks (which must stay sample-contiguous).
+// Official Windows v4.0.1 stdout appends a final 44-byte WAV header
+// containing the real PCM length after streaming the samples. Retain the
+// trailer plus 10 ms of samples until EOF; never interpret metadata as sound.
 const TAIL_BYTES: usize = RATE as usize * 2 * 10 / 1000;
+const WAV_HEADER_BYTES: usize = 44;
+const HOLD_BYTES: usize = TAIL_BYTES + WAV_HEADER_BYTES;
 const TIMEOUT: Duration = Duration::from_secs(90);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 const MODEL: &str = "model.safetensors";
@@ -98,7 +101,7 @@ fn decode(mut input: impl Read, mut emit: impl FnMut(Vec<u8>) -> io::Result<()>)
     // Official v4.0.1 binary writes zero; tagged source instead writes 1 billion frames.
     if h != header(0) && h != header(2_000_000_000) { return Err(bad()); }
     let mut b = [0; BLOCK]; let mut carry = 0usize; let mut total = 0usize;
-    let mut tail=Vec::with_capacity(BLOCK+TAIL_BYTES);
+    let mut tail=Vec::with_capacity(BLOCK+HOLD_BYTES);
     let wave=|pcm:&[u8]|{
         let mut wav=Vec::with_capacity(pcm.len()+44);
         wav.extend_from_slice(&header(pcm.len() as u32));wav.extend_from_slice(pcm);wav
@@ -111,10 +114,10 @@ fn decode(mut input: impl Read, mut emit: impl FnMut(Vec<u8>) -> io::Result<()>)
         let len = n + carry; let even = len & !1;
         if even != 0 {
             total += even;
-            if total > LIMIT { return Err(bad()); }
+            if total > LIMIT + WAV_HEADER_BYTES { return Err(bad()); }
             tail.extend_from_slice(&b[..even]);
-            if tail.len()>TAIL_BYTES{
-                let end=tail.len()-TAIL_BYTES;
+            if tail.len()>HOLD_BYTES{
+                let end=tail.len()-HOLD_BYTES;
                 emit(wave(&tail[..end]))?;
                 tail.drain(..end);
             }
@@ -123,11 +126,26 @@ fn decode(mut input: impl Read, mut emit: impl FnMut(Vec<u8>) -> io::Result<()>)
         if carry != 0 { b[0] = b[even]; }
     }
     if carry != 0 || total == 0 { return Err(bad()); }
+    if tail.len()>=WAV_HEADER_BYTES{
+        let at=tail.len()-WAV_HEADER_BYTES;
+        let footer=&tail[at..];
+        if footer==header((total-WAV_HEADER_BYTES) as u32){
+            // Exact canonical PCM format, exact real length; a footer is
+            // metadata, not another audio packet. Remove before fade/output.
+            tail.truncate(at);total-=WAV_HEADER_BYTES;
+        }else if footer.starts_with(b"RIFF") && footer.get(8..16)==Some(b"WAVEfmt "){
+            // Recognizable but malformed final header: fail closed rather
+            // than send its bytes to the DAC.
+            return Err(bad());
+        }
+    }
+    if total==0||total>LIMIT||tail.is_empty(){return Err(bad());}
     // A non-zero last PCM sample followed by silence creates an impulse
     // (audible click). Ramp to zero in the retained tail without extending
     // the waveform or modifying the interior of a packet/utterance.
-    let frames=tail.len()/2;
-    for (i,sample) in tail.chunks_exact_mut(2).enumerate(){
+    let ramp_start=tail.len().saturating_sub(TAIL_BYTES);
+    let frames=(tail.len()-ramp_start)/2;
+    for (i,sample) in tail[ramp_start..].chunks_exact_mut(2).enumerate(){
         let value=i16::from_le_bytes([sample[0],sample[1]]) as i32;
         let numerator=(frames-1-i) as i32;
         let denominator=(frames.saturating_sub(1)).max(1) as i32;
@@ -272,6 +290,25 @@ mod tests {
         assert_eq!(values.first(),Some(&12000));assert_eq!(values.last(),Some(&0));
         assert!(values.windows(2).all(|pair|pair[0]>=pair[1]));
         assert!(values.windows(2).all(|pair|pair[0]-pair[1]<100));
+    }
+    #[test] fn strips_exact_official_final_wav_metadata_from_silent_tail(){
+        // Reproduces an actual official Windows stdout fixture: speech,
+        // hundreds of milliseconds of silence, then the corrected RIFF
+        // header on stdout. Playing those ASCII bytes produced a loud click.
+        let mut pcm=vec![0u8;128640];
+        pcm[..2000].chunks_exact_mut(2).for_each(|p|p.copy_from_slice(&1234i16.to_le_bytes()));
+        let data=[header(0).as_slice(),pcm.as_slice(),header(pcm.len() as u32).as_slice()].concat();
+        let mut output=Vec::new();
+        decode(&data[..],|wav|{output.extend_from_slice(&wav[44..]);Ok(())}).unwrap();
+        assert_eq!(output,pcm);
+        assert!(output[output.len()-TAIL_BYTES..].iter().all(|&b|b==0));
+    }
+    #[test] fn malformed_final_header_is_not_played(){
+        let pcm=vec![0u8;1920];
+        let data=[header(0).as_slice(),pcm.as_slice(),header(1918).as_slice()].concat();
+        let mut output=Vec::new();
+        assert!(decode(&data[..],|wav|{output.extend_from_slice(&wav[44..]);Ok(())}).is_err());
+        assert!(output.iter().all(|&b|b==0));
     }
     #[test] fn rejects_invalid_and_odd(){
         for n in [4,17] {assert!(decode(&header(n)[..],|_|Ok(())).is_err());}
