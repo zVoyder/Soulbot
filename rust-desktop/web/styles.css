@@ -812,3 +812,22 @@ body { min-width:0; }
   }
 }
 @media(prefers-reduced-motion:reduce){#screen-talk .voice-orb{transition:none;}}
+
+
+.mic-signal {display:inline-flex!important;align-items:center;margin-left:4px;}
+.mic-signal[hidden]{display:none!important;}
+#mic-input-level {width:44px;height:7px;accent-color:#a9f4c8;}
+#mic-input-level::-webkit-meter-bar {background:#28382e;border:0;border-radius:4px;}
+#mic-input-level::-webkit-meter-optimum-value {background:#a9f4c8;border-radius:4px;}
+.sensitivity-setting {margin-top:14px;max-width:320px;}
+
+
+.call-sounds-setting {display:flex;flex-direction:row;align-items:center;margin-top:18px;gap:8px;}
+.call-sounds-setting input {accent-color:#a9f4c8;}
+.talk-stage[data-call-transition="start"] .voice-glow{animation:call-wake .36s ease-out both;}
+.talk-stage[data-call-transition="end"] .voice-glow{animation:call-rest .36s ease-out both;}
+.talk-stage[data-call-transition="start"] .talk-call,.talk-stage[data-call-transition="end"] .talk-call{animation:call-button .26s ease-out both;}
+@keyframes call-wake {0%{opacity:.15;transform:scale(.88)}55%{opacity:.88;transform:scale(1.12)}100%{opacity:.7;transform:scale(1)}}
+@keyframes call-rest {0%{opacity:.82;transform:scale(1.12)}100%{opacity:.4;transform:scale(.97)}}
+@keyframes call-button {0%{transform:scale(.91)}60%{transform:scale(1.06)}100%{transform:scale(1)}}
+@media(prefers-reduced-motion:reduce){.talk-stage[data-call-transition] .voice-glow,.talk-stage[data-call-transition] .talk-call{animation:none;}}

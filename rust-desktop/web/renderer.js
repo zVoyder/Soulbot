@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
-  'microphone','output','device-note','talk','clear','status-pill','status-label',
+  'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','call-sounds','status-pill','status-label',
   'status-message','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
@@ -11,7 +11,73 @@ const ui = Object.fromEntries([
 const api = window.soulbot;
 const media = navigator.mediaDevices;
 const rate = 16000, maxSeconds = 30;
-const preRollSeconds = 0.24, minSpeechSeconds = 0.16, tailSeconds = 0.18;
+const preRollSeconds = 0.32, minSpeechSeconds = 0.115, tailSeconds = 0.18;
+const detectionProfiles={
+  balanced:{minimum:.0025,ratio:2.35,onset:.065},
+  high:{minimum:.0014,ratio:1.8,onset:.055},
+  low:{minimum:.0060,ratio:3.0,onset:.080},
+};
+let detectionProfile=detectionProfiles[getSelection('mic-sensitivity')]||detectionProfiles.balanced;
+let callSoundsEnabled=getSelection('call-sounds')!=='disabled';
+ui['call-sounds'].checked=callSoundsEnabled;
+ui['call-sounds'].addEventListener('change',()=>{
+  callSoundsEnabled=ui['call-sounds'].checked;
+  saveSelection('call-sounds',callSoundsEnabled?'enabled':'disabled');
+});
+let transitionTimer;
+function animateCallTransition(kind) {
+  const stage=ui['talk-stage'];
+  if(transitionTimer)clearTimeout(transitionTimer);
+  stage.dataset.callTransition=kind;
+  transitionTimer=setTimeout(()=>{stage.dataset.callTransition='';transitionTimer=undefined;},360);
+}
+// Original, quiet two-note UI cues. No network, asset or microphone input.
+// Play from an already active AudioContext when joining; a short independent
+// context for leaving survives teardown of the capture graph.
+function playCallCue(kind,existing) {
+  animateCallTransition(kind);
+  if(!callSoundsEnabled)return;
+  const Context=window.AudioContext||window.webkitAudioContext;
+  if(!Context)return;
+  let context;const own=!existing;
+  try {
+    context=existing||new Context();
+    if(typeof context.createOscillator!=='function'||typeof context.currentTime!=='number'){
+      if(own)void context.close?.().catch(()=>undefined);return;
+    }
+    const selected=ui.output.value!=='default'?ui.output.value:getSelection('output');
+    const play=()=>{
+      if(context.state==='closed')return;
+      const base=context.currentTime+.012;
+      const notes=kind==='start'?[440,659.25]:[659.25,440];
+      for(let i=0;i<notes.length;i++){
+        const at=base+i*.085,osc=context.createOscillator(),gain=context.createGain();
+        osc.type='sine';osc.frequency.setValueAtTime(notes[i],at);
+        gain.gain.setValueAtTime(.0001,at);
+        gain.gain.exponentialRampToValueAtTime(.055,at+.010);
+        gain.gain.exponentialRampToValueAtTime(.0001,at+.052);
+        osc.connect(gain);gain.connect(context.destination);
+        osc.onended=()=>{try{osc.disconnect();gain.disconnect();}catch{}if(own&&i===notes.length-1)void context.close().catch(()=>undefined);};
+        osc.start(at);osc.stop(at+.057);
+      }
+    };
+    void Promise.resolve(context.resume()).then(async()=>{
+      if(own&&selected!=='default'&&typeof context.setSinkId==='function'){
+        try{await context.setSinkId(selected);}catch{/* Keep system output. */}
+      }
+      play();
+    }).catch(()=>{if(own)void context.close?.().catch(()=>undefined);});
+  }catch{if(own&&context)void context.close?.().catch(()=>undefined);}
+}
+ui['mic-sensitivity'].value=Object.hasOwn(detectionProfiles,getSelection('mic-sensitivity'))?getSelection('mic-sensitivity'):'balanced';
+ui['mic-sensitivity'].addEventListener('change',()=>{
+  const selected=ui['mic-sensitivity'].value;
+  detectionProfile=detectionProfiles[selected]||detectionProfiles.balanced;
+  saveSelection('mic-sensitivity',Object.hasOwn(detectionProfiles,selected)?selected:'balanced');
+});
+function inputLevel(rms) {
+  return Math.max(0,Math.min(1,(20*Math.log10(Math.max(rms,1e-6))+60)/45));
+}
 // Short, confidently voiced turns finish quickly; a longer or hesitating
 // speaker gets extra silence. A pause is not itself an interruption.
 function endSilenceSeconds(segment) {
@@ -61,6 +127,8 @@ function show(stage, message) {
   ui.talk.setAttribute('aria-label',callActive?'End call':'Start call');
   ui.talk.title=callActive?'End call':'Start call';
   ui['talk-control-label'].textContent=callActive?'End call':'Start call';
+  ui['mic-signal'].hidden=!capture;
+  if(!capture||capture.muted)ui['mic-input-level'].value=0;
   ui['mute-mic'].disabled=!capture;
   ui['mute-mic'].setAttribute('aria-pressed',String(!!capture?.muted));
   ui['mute-mic'].setAttribute('aria-label',capture?.muted?'Unmute microphone':'Mute microphone');
@@ -71,7 +139,7 @@ function toggleMute() {
   const session=capture;
   if(!session)return;
   session.muted=!session.muted;
-  if(session.muted)void cancelPreview(session);
+  if(session.muted){ui['mic-input-level'].value=0;void cancelPreview(session);}
   for(const track of session.stream.getAudioTracks())track.enabled=!session.muted;
   // Do not keep recording frames that preceded a mute; do not interrupt
   // a reply that is already processing or playing.
@@ -274,12 +342,14 @@ function stopAll() {
   generation += 1;
   starting = false;
   const prior = capture;
+  const hadCall=!!(prior||active||playback);
   capture = undefined;
   stopTurn(true, prior);
   dispose(prior);
   void api?.disarmCapture?.().catch(() => undefined);
   clearTranscript();
   show('idle', 'Microphone off.');
+  if(hadCall)playCallCue('end');
 }
 
 function wavFromChunks(chunks, fromRate) {
@@ -627,13 +697,23 @@ function captureFrame(session, input) {
   let square = 0;
   for (const value of input) square += value * value;
   const rms = Math.sqrt(square / input.length);
-  if(!playback&&!active)setVoiceLevel(Math.min(1,rms*5.5));
-  // Hysteresis keeps quieter syllables within an existing turn. Echo
-  // cancellation is handled by the input stream; raise only the onset
-  // threshold while the bot is audibly speaking.
-  const threshold = Math.max(.0075, Math.min(.06, session.floor * (session.segment ? 2.0 : 3.1))) * (!session.segment && playback ? 1.7 : 1);
-  const voiced = rms >= threshold;
-  if (!voiced && !session.segment && !playback) session.floor = session.floor * Math.exp(-dt * 2) + rms * (1 - Math.exp(-dt * 2));
+  const level=inputLevel(rms);
+  // Raw input feedback remains independent of the bot's playback animation.
+  // This meter never acquires the microphone by itself.
+  ui['mic-input-level'].value=level;
+  if(!playback&&!active)setVoiceLevel(level);
+  // Adaptive hysteresis: quiet syllables stay inside a turn. A separate
+  // stricter onset while playback is active guards against echo/barge-in.
+  const profile=detectionProfile;
+  const multiplier=session.segment?Math.max(1.35,profile.ratio*.70):profile.ratio;
+  const threshold=Math.max(profile.minimum*(session.segment ? .72 : 1),
+    Math.min(.035,session.floor*multiplier))*(!session.segment&&playback?1.7:1);
+  const voiced=rms>=threshold;
+  if(!voiced&&!session.segment&&!playback){
+    const speed=rms<session.floor?4:.85;
+    const blend=Math.exp(-dt*speed);
+    session.floor=Math.max(.00025,Math.min(.012,session.floor*blend+rms*(1-blend)));
+  }
   const part = new Float32Array(input);
   if (!session.segment) {
     session.preroll.push({ part, dt });
@@ -643,7 +723,7 @@ function captureFrame(session, input) {
     }
     session.onset = voiced ? session.onset + dt : Math.max(0, session.onset - dt*2);
     if (voiced) session.lastVoicedAt = monotonicNow();
-    if (session.onset < (playback ? .135 : .070)) return;
+    if (session.onset < (playback ? .135 : profile.onset)) return;
     // If the speaker resumes just after endpoint detection but before ASR
     // completes, this was likely a hesitation rather than a new request.
     // Cancel the provisional turn and re-submit both speech parts together.
@@ -693,7 +773,7 @@ async function start() {
     context = new contextType();
     const resumed = context.resume();
     void resumed.catch(() => undefined);
-    const audio = { echoCancellation:true, noiseSuppression:true, autoGainControl:false, channelCount:1 };
+    const audio = { echoCancellation:true, noiseSuppression:true, autoGainControl:true, channelCount:1 };
     const mic = ui.microphone.value !== 'default' ? ui.microphone.value : getSelection('microphone');
     if (mic !== 'default') audio.deviceId = { exact:mic };
     await api.armCapture?.();
@@ -706,7 +786,7 @@ async function start() {
     const source = context.createMediaStreamSource(stream), processor = context.createScriptProcessor(512,1,1);
     const mute = context.createGain();
     mute.gain.value = 0;
-    session = { context, stream, source, processor, mute, floor:.003, preroll:[], prerollTime:0, onset:0, muted:false };
+    session = { context, stream, source, processor, mute, floor:.0015, preroll:[], prerollTime:0, onset:0, muted:false };
     capture = session;
     processor.onaudioprocess = event => captureFrame(session,event.inputBuffer.getChannelData(0));
     source.connect(processor);
@@ -717,6 +797,7 @@ async function start() {
     }, {once:true});
     starting = false;
     show('listening','Microphone active. Speak when ready.');
+    playCallCue('start',context);
     void refreshDevices().catch(() => undefined);
   } catch (error) {
     if (stream && context) dispose(session || {context,stream});

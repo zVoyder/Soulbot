@@ -15,7 +15,7 @@ class Element extends EventTarget {
   append(...n){this.children.push(...n)}
 }
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
-function preview(invoke, sidebarStored=null) {
+function preview(invoke, sidebarStored=null, cueSupport=false) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
   let processor, elapsed=0, animationFrame=0, width=1000, timerSeq=0;
   const timers=new Map();
@@ -39,6 +39,17 @@ function preview(invoke, sidebarStored=null) {
     createScriptProcessor(){return processor={connect(){},disconnect(){}}}
     createGain(){return {gain:{},connect(){},disconnect(){}}}
     createAnalyser(){return {fftSize:1024,connect(){},disconnect(){},getFloatTimeDomainData(data){data.fill(.12)}}}
+  }
+  if(cueSupport){
+    Context.prototype.currentTime=0;
+    Context.prototype.createGain=function(){
+      return {gain:{value:0,setValueAtTime(){},exponentialRampToValueAtTime(){}},connect(){},disconnect(){}};
+    };
+    Context.prototype.createOscillator=function(){
+      const note={frequency:0,at:0,stopAt:0};
+      (calls.cueNotes||=[]).push(note);
+      return {frequency:{setValueAtTime(freq){note.frequency=freq;}},connect(){},disconnect(){},start(at){note.at=at;},stop(at){note.stopAt=at;}};
+    };
   }
   const track=Object.assign(new EventTarget(),{enabled:true,stop(){calls.tracksStopped=true;}});
   calls.track=track;
@@ -501,4 +512,52 @@ test('caption stream allows scrolling old lines without snapping down, and Lates
   assert.equal(view.dataset.follow,'true');
   assert.equal(el.get('caption-follow').hidden,true);
   assert.equal(shell.calls.mic,0);
+});
+
+
+test('adaptive voice detection registers a quiet real-length turn and ignores lower ambient noise',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?{transcript:'Quiet phrase',reply:'Okay',wav:[]}:undefined);
+  await shell.start();await ticks();
+  const low=new Float32Array(512).fill(.0010),quiet=new Float32Array(512).fill(.0036),silence=new Float32Array(512);
+  shell.frames(low,100);shell.frames(silence,80);await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,0);
+  shell.frames(quiet,25);
+  assert.ok(Number(shell.elements.get('mic-input-level').value)>.1);
+  assert.equal(shell.elements.get('talk-stage').dataset.stage,'recording');
+  shell.frames(silence,80);await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,1);
+});
+test('short meaningful speech passes the endpoint while isolated one-frame noise does not',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:name==='talk'?{transcript:'Yes',reply:'Okay',wav:[]}:undefined);
+  await shell.start();await ticks();
+  const voiced=new Float32Array(512).fill(.022),silence=new Float32Array(512);
+  shell.frames(voiced,1);shell.frames(silence,80);await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,0);
+  shell.frames(voiced,12);shell.frames(silence,80);await ticks();
+  assert.equal(shell.commands.filter(([name])=>name==='talk').length,1);
+});
+
+
+test('successful call start and end trigger distinct cue animation states without extra microphone acquisition',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:undefined),el=shell.elements;
+  await shell.start();await ticks();
+  assert.equal(el.get('talk-stage').dataset.callTransition,'start');
+  el.get('talk').dispatchEvent(new Event('click'));await ticks();
+  assert.equal(el.get('talk-stage').dataset.callTransition,'end');
+  assert.equal(shell.calls.mic,1);
+});
+
+
+test('call start and end synthesize short opposing two-note cues; disabling sound leaves only animations',async()=>{
+  const shell=preview(async name=>name==='capture_begin'?17:undefined,null,true),el=shell.elements;
+  await shell.start();await ticks();
+  assert.deepEqual(shell.calls.cueNotes.map(n=>n.frequency),[440,659.25]);
+  assert.ok(shell.calls.cueNotes.every(n=>n.stopAt-n.at<.065));
+  el.get('talk').dispatchEvent(new Event('click'));await ticks();
+  assert.deepEqual(shell.calls.cueNotes.map(n=>n.frequency),[440,659.25,659.25,440]);
+  el.get('call-sounds').checked=false;
+  el.get('call-sounds').dispatchEvent(new Event('change'));
+  await shell.start();await ticks();
+  assert.equal(shell.calls.cueNotes.length,4);
+  assert.equal(el.get('talk-stage').dataset.callTransition,'start');
 });

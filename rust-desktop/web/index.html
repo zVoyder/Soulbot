@@ -75,6 +75,11 @@
       <div class="card settings-card">
         <h3>Audio</h3>
         <p class="detail">Choose your microphone and playback device. Audio starts only when you choose Talk.</p>
+        <label class="sensitivity-setting" for="mic-sensitivity">Voice detection sensitivity
+          <select id="mic-sensitivity"><option value="balanced">Automatic (balanced)</option><option value="high">High (quiet voice)</option><option value="low">Low (noisy room)</option></select>
+        </label>
+        <p class="device-note">Choose High if the microphone meter moves but Soulbot misses your words.</p>
+        <label class="call-sounds-setting"><input id="call-sounds" type="checkbox" checked> Play start and end call sounds</label>
         <div class="devices">
           <label for="microphone">Microphone
             <select id="microphone"><option value="default">System default</option></select>
@@ -91,7 +96,7 @@
 
     <section class="console talk-stage" id="talk-stage" data-stage="idle" data-muted="false" aria-labelledby="voice-title">
       <div class="talk-stage-top">
-        <span class="talk-local-label"><span aria-hidden="true">●</span> Local voice</span>
+        <span class="talk-local-label"><span aria-hidden="true">●</span> Local voice <span class="mic-signal" id="mic-signal" hidden><meter id="mic-input-level" min="0" max="1" value="0" aria-label="Microphone input level"></meter></span></span>
         <span class="status" id="status-pill" data-stage="idle"><span class="status-dot" aria-hidden="true"></span><span id="status-label">Idle</span></span>
       </div>
       <div class="talk-presence">
