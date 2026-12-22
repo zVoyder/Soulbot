@@ -55,7 +55,9 @@
       return app.core.invoke('pick_avatar',{id,bytes:Array.from(data)});
     },
     removeAvatar({id}) { return app.core.invoke('remove_avatar',{id}); },
-    memorySnapshot() { return app.core.invoke('memory_snapshot'); },
+    memorySnapshot(input={}) { return app.core.invoke('memory_snapshot',input); },
+    exportCharacter(input) { return app.core.invoke('export_character',input); },
+    importCharacter(input) { return app.core.invoke('import_character',input); },
     memoryConsent({personaId,enabled}) { return app.core.invoke('memory_set_consent',{personaId,enabled}); },
     memorySave({personaId,label,summary}) { return app.core.invoke('memory_save_note',{personaId,label,summary}); },
     memoryClear({personaId}) { return app.core.invoke('memory_clear',{personaId}); },

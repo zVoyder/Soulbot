@@ -3,7 +3,7 @@ use crate::qwen_speech::{Choice, ManagedSpeech};
 use serde::Serialize;
 use soulbot_core::{
     catalogue::{InstallStatus, InstalledModel, ModelCatalogue, ModelKind, ModelPackage},
-    profiles::{Profile, ProfileDraft, ProfileSnapshot, ProfileStore},
+    profiles::{Profile, ProfileDraft, ProfileSnapshot, ProfileStore, PortableCharacter, PortableNote},
     qwen_provider::{Kind as SpeechKind, QwenSpeechWorker},
 };
 use std::{
@@ -68,6 +68,26 @@ impl Library {
     }
     pub fn characters(&self) -> ProfileSnapshot {
         locked(&self.profiles).snapshot()
+    }
+    pub fn profile(&self,id:&str)->Result<Profile,String>{
+        locked(&self.profiles).snapshot().items.into_iter().find(|p|p.id==id).ok_or_else(||"Character not found.".into())
+    }
+    pub fn import_character(&self,data:PortableCharacter,
+        prepare_memory:impl FnOnce(&Profile,Option<&[PortableNote]>)->Result<(),String>)->Result<ProfileSnapshot,String>{
+        // Known portable choices can be restored before their packages are installed.
+        for (requested,kind) in [(&data.model_id,ModelKind::Llm),(&data.stt_id,ModelKind::Stt),(&data.voice_id,ModelKind::Tts)]{
+            if let Some(id)=requested.as_ref().filter(|v|!v.is_empty()){
+                let qwen=match kind{
+                    ModelKind::Stt=>Choice::lookup(id,SpeechKind::Asr).is_some(),
+                    ModelKind::Tts=>Choice::lookup(id,SpeechKind::Tts).is_some(),
+                    ModelKind::Llm=>false,
+                };
+                if !qwen&&!self.catalogue.package(id).is_some_and(|p|p.kind==kind){
+                    return Err("The character references an unknown package. Update Soulbot before importing.".into())
+                }
+            }
+        }
+        locked(&self.profiles).import_portable(data,prepare_memory)
     }
     pub fn active(&self) -> Option<Profile> {
         locked(&self.profiles).active().cloned()

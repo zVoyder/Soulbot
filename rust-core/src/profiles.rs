@@ -2,6 +2,7 @@ use base64::{Engine as _, engine::general_purpose};
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::collections::HashSet;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,50 @@ impl Profile {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all="camelCase", default)]
 pub struct ProfileSnapshot { pub active_id:Option<String>, pub items:Vec<Profile> }
+/// Portable data only. The file never includes internal IDs, credentials,
+/// platform account identities, transcripts, model weights or third-party notes.
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct PortableNote {pub label:String,pub summary:String}
+#[derive(Clone,Debug,Deserialize,Serialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct PortableCharacter {
+    pub schema_version:u32,
+    pub name:String,
+    pub family_name:Option<String>,
+    pub display_name:Option<String>,
+    pub soul:String,
+    pub model_id:Option<String>,
+    pub stt_id:Option<String>,
+    pub voice_id:Option<String>,
+    pub avatar_data_url:Option<String>,
+    pub memory:Option<Vec<PortableNote>>,
+}
+impl PortableCharacter {
+    pub fn from_profile(p:&Profile,memory:Option<Vec<PortableNote>>)->Self{
+        Self{schema_version:1,name:p.name.clone(),family_name:p.family_name.clone(),
+            display_name:p.display_name.clone(),soul:p.soul.clone(),
+            model_id:p.model_id.clone(),stt_id:p.stt_id.clone(),voice_id:p.voice_id.clone(),
+            avatar_data_url:p.avatar_data_url.clone(),memory}
+    }
+    pub fn encode(&self)->Result<String,String>{
+        serde_json::to_string_pretty(self).map_err(|_|"Could not encode the character file.".into())
+    }
+    pub fn decode(json:&str)->Result<Self,String>{
+        if json.len()>4*1024*1024{return Err("Character files must be under 4 MB.".into())}
+        let data:Self=serde_json::from_str(json).map_err(|_|"Invalid Soulbot character file.")?;
+        if data.schema_version!=1{return Err("Unsupported character file version.".into())}
+        let mut seen=HashSet::new();
+        if data.memory.as_ref().is_some_and(|notes|notes.len()>32||notes.iter().any(|n|{
+            let l=n.label.as_bytes();
+            l.is_empty()||l.len()>80||!l[0].is_ascii_alphanumeric()||
+            !l.iter().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'))||
+            n.summary.trim().is_empty()||n.summary.trim().len()>480||
+            n.summary.chars().any(char::is_control)||!seen.insert(n.label.clone())
+        })){return Err("The character file contains invalid or duplicate memory notes.".into())}
+        Ok(data)
+    }
+}
 pub struct ProfileStore { path:PathBuf, snapshot:ProfileSnapshot }
 
 fn field(value:&str, maximum:usize, allow_lines:bool)->Result<String,String>{
@@ -150,6 +195,31 @@ impl ProfileStore {
         }
         self.persist(next)
     }
+    /// Always creates an independent local ID, validates and re-encodes the
+    /// avatar, and preserves the current active character. The callback saves
+    /// optional owner Memory under the fresh ID before exposing the profile.
+    pub fn import_portable(&mut self,data:PortableCharacter,
+        prepare_memory:impl FnOnce(&Profile,Option<&[PortableNote]>)->Result<(),String>)->Result<ProfileSnapshot,String>{
+        let mut next=self.snapshot();
+        if next.items.len()>=MAX_PROFILES{return Err("The character library is full.".into())}
+        let name=field(&data.name,100,false)?;
+        if name.is_empty(){return Err("Enter a character name.".into())}
+        let avatar=data.avatar_data_url.as_deref().map(|uri|{
+            let encoded=uri.strip_prefix("data:image/png;base64,").or_else(||uri.strip_prefix("data:image/jpeg;base64,"))
+                .ok_or("Invalid portable avatar.")?;
+            if encoded.len()>4*1024*1024{return Err("Portable avatar is too large.".into())}
+            let raw=general_purpose::STANDARD.decode(encoded).map_err(|_|"Invalid portable avatar.")?;
+            avatar_data_url(&raw)
+        }).transpose()?;
+        let profile=Profile{id:stable_id()?,name,
+            family_name:optional(data.family_name,100)?,display_name:optional(data.display_name,100)?,
+            soul:field(&data.soul,8_000,true)?,model_id:optional(data.model_id,120)?,
+            stt_id:optional(data.stt_id,120)?,voice_id:optional(data.voice_id,120)?,avatar_data_url:avatar};
+        prepare_memory(&profile,data.memory.as_deref())?;
+        if next.items.is_empty(){next.active_id=Some(profile.id.clone());}
+        next.items.push(profile);
+        self.persist(next)
+    }
     pub fn activate(&mut self,id:&str)->Result<ProfileSnapshot,String>{
         let mut next=self.snapshot();
         if !next.items.iter().any(|p|p.id==id){return Err("Character not found.".into());}
@@ -168,6 +238,31 @@ impl ProfileStore {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn portable_profile_copies_identity_without_overwriting_or_activating(){
+        let folder=tempfile::tempdir().unwrap();
+        let mut store=ProfileStore::open(folder.path().join("characters.json")).unwrap();
+        let old=store.save(ProfileDraft{name:"Souly".into(),soul:"Stay friendly".into(),..Default::default()}).unwrap();
+        let original=old.items[0].clone();
+        let file=PortableCharacter::from_profile(&original,Some(vec![PortableNote{label:"language".into(),summary:"Italian".into()}])).encode().unwrap();
+        assert!(!file.contains(&original.id));
+        let parsed=PortableCharacter::decode(&file).unwrap();
+        let next=store.import_portable(parsed,|profile,notes|{
+            assert_ne!(profile.id,original.id);
+            assert_eq!(notes.unwrap()[0].summary,"Italian");
+            Ok(())
+        }).unwrap();
+        assert_eq!(next.active_id,old.active_id);
+        assert_eq!(next.items.len(),2);
+        assert_eq!(next.items[1].soul,original.soul);
+        let bad=file.replace("\"schemaVersion\": 1","\"schemaVersion\": 2");
+        assert!(PortableCharacter::decode(&bad).is_err());
+        let duplicate=file.replace("\"memory\": [","\"memory\": [{\"label\":\"language\",\"summary\":\"duplicate\"},");
+        assert!(PortableCharacter::decode(&duplicate).is_err());
+        let parsed=PortableCharacter::decode(&file).unwrap();
+        assert!(store.import_portable(parsed,|_,_|Err("disk error".into())).is_err());
+        assert_eq!(store.snapshot().items.len(),2);
+    }
     #[test]
     fn keeps_character_identity_and_selection_after_reopen(){
         let folder=tempfile::tempdir().unwrap();

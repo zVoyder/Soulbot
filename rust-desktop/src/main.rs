@@ -19,7 +19,7 @@ use serde::Serialize;
 use soulbot_core::{
     ChatMessage, TalkCoordinator, TalkRuntime,
     catalogue::ModelKind,
-    profiles::{Profile, ProfileDraft, ProfileSnapshot},
+    profiles::{Profile, ProfileDraft, ProfileSnapshot, PortableCharacter},
     qwen_provider::{Kind as SpeechKind, QwenSpeechWorker},
     engines::{LlamaConfig, LlamaRouter, PiperConfig, RoutingCandidate, WhisperConfig},
 };
@@ -777,20 +777,55 @@ fn cancel_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Resul
 }
 
 #[tauri::command]
-fn memory_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<DesktopMemorySnapshot,String>{
+fn export_character(window:WebviewWindow,desktop:State<'_,Desktop>,id:String,include_memory:bool)->Result<String,String>{
+    require_main(&window)?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Character state is unavailable.".to_owned())?;
+    let profile=desktop.library.profile(&id)?;
+    let notes=if include_memory {Some(desktop.memory.export_notes(&DesktopMemoryIdentity::from_profile(Some(&profile)))?)}else{None};
+    PortableCharacter::from_profile(&profile,notes).encode()
+}
+#[tauri::command]
+fn import_character(window:WebviewWindow,desktop:State<'_,Desktop>,json:String)->Result<ProfileSnapshot,String>{
+    require_main(&window)?;
+    let _activity=desktop.protect_activity()?;
+    let _epoch=desktop.character_epoch.lock().map_err(|_|"Character state is unavailable.".to_owned())?;
+    let data=PortableCharacter::decode(&json)?;
+    let mut imported_identity=None;
+    let result=desktop.library.import_character(data,|profile,notes|{
+        if let Some(notes)=notes.filter(|n|!n.is_empty()){
+            let identity=DesktopMemoryIdentity::from_profile(Some(profile));
+            desktop.memory.import_notes(&identity,notes)?;
+            imported_identity=Some(identity);
+        }
+        Ok(())
+    });
+    if result.is_err(){
+        if let Some(identity)=imported_identity{let _=desktop.memory.clear(&identity);}
+    }
+    result
+}
+fn selected_memory_identity(desktop:&Desktop,persona_id:&str)->Result<DesktopMemoryIdentity,String>{
+    let profile=desktop.library.profile(persona_id)?;
+    Ok(DesktopMemoryIdentity::from_profile(Some(&profile)))
+}
+#[tauri::command]
+fn memory_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:Option<String>)->Result<DesktopMemorySnapshot,String>{
     require_main(&window)?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-    desktop.memory.snapshot(&DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref()))
+    let identity=match persona_id{
+        Some(id)=>selected_memory_identity(&desktop,&id)?,
+        None=>DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref()),
+    };
+    desktop.memory.snapshot(&identity)
 }
 #[tauri::command]
 fn memory_set_consent(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:String,enabled:bool)->Result<DesktopMemorySnapshot,String>{
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-    let identity=DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref());
-    identity.check(&persona_id)?;
+    let identity=selected_memory_identity(&desktop,&persona_id)?;
     desktop.memory.set_consent(&identity,enabled)?;
-    stop_capture(window.app_handle());
+    if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     desktop.memory.snapshot(&identity)
 }
 #[tauri::command]
@@ -798,10 +833,9 @@ fn memory_save_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:St
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-    let identity=DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref());
-    identity.check(&persona_id)?;
+    let identity=selected_memory_identity(&desktop,&persona_id)?;
     desktop.memory.save(&identity,&label,&summary)?;
-    stop_capture(window.app_handle());
+    if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     desktop.memory.snapshot(&identity)
 }
 #[tauri::command]
@@ -809,9 +843,8 @@ fn memory_forget_note(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-    let identity=DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref());
-    identity.check(&persona_id)?;
-    if desktop.memory.forget(&identity,&label)? {stop_capture(window.app_handle());}
+    let identity=selected_memory_identity(&desktop,&persona_id)?;
+    if desktop.memory.forget(&identity,&label)? && desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     desktop.memory.snapshot(&identity)
 }
 
@@ -820,10 +853,9 @@ fn memory_clear(window: WebviewWindow, desktop: State<'_,Desktop>, persona_id: S
     require_main(&window)?;
     let _activity=desktop.protect_activity()?;
     let _epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-    let identity=DesktopMemoryIdentity::from_profile(desktop.library.active().as_ref());
-    identity.check(&persona_id)?;
+    let identity=selected_memory_identity(&desktop,&persona_id)?;
     desktop.memory.clear(&identity)?;
-    stop_capture(window.app_handle());
+    if desktop.library.active().is_some_and(|p|p.id==persona_id){stop_capture(window.app_handle());}
     desktop.memory.snapshot(&identity)
 }
 
@@ -1009,7 +1041,7 @@ fn main() {
             capture_cancel_pending,
             capture_end,
             talk_interrupt, talk_output_finished,
-            talk, characters, save_character, activate_character, pick_avatar, remove_avatar, models, download_model, cancel_model,
+            talk, characters, save_character, activate_character, pick_avatar, remove_avatar, export_character, import_character, models, download_model, cancel_model,
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
             discord_status, discord_invite

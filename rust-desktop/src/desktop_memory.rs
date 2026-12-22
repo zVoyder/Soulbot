@@ -4,7 +4,7 @@
 use serde::Serialize;
 use soulbot_core::ChatMessage;
 use soulbot_core::character_memory::{ApprovedSummary, CharacterMemory, Delivery, MemoryError, Recall, Scope};
-use soulbot_core::profiles::Profile;
+use soulbot_core::profiles::{Profile,PortableNote};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -83,6 +83,16 @@ impl DesktopMemory {
             label:note.label.clone(),summary:note.summary.clone(),
         }).collect()).unwrap_or_default();
         Ok(DesktopMemorySnapshot {persona_id:identity.id.clone(),persona_name:identity.name.clone(),enabled,notes})
+    }
+
+    pub fn export_notes(&self,identity:&DesktopMemoryIdentity)->Result<Vec<PortableNote>,String>{
+        Ok(self.snapshot(identity)?.notes.into_iter().map(|n|PortableNote{label:n.label,summary:n.summary}).collect())
+    }
+    pub fn import_notes(&self,identity:&DesktopMemoryIdentity,notes:&[PortableNote])->Result<(),String>{
+        if notes.is_empty(){return Ok(())}
+        let approved=notes.iter().map(|n|ApprovedSummary{label:&n.label,summary:&n.summary}).collect::<Vec<_>>();
+        self.with(true,|db|db.import_desktop(&identity.id,&approved)).map_err(|e|e.to_string())?;
+        Ok(())
     }
 
     pub fn set_consent(&self,identity:&DesktopMemoryIdentity,enabled:bool)->Result<(),String> {

@@ -225,6 +225,27 @@ impl CharacterMemory {
         Ok(())
     }
 
+    /// Import approved owner notes as a single transaction under a brand-new
+    /// persona identity. Imported data never changes another persona or scope.
+    pub fn import_desktop(&mut self,persona:&str,notes:&[ApprovedSummary<'_>])->Result<(),MemoryError>{
+        let key=access(persona,Delivery::DesktopPrivate,Scope::DesktopOnly)?;
+        let mut seen=std::collections::HashSet::new();
+        if notes.len()>MAX_NOTES||notes.iter().any(|n|{
+            let summary=n.summary.trim();
+            !safe_id(n.label)||summary.is_empty()||summary.len()>MAX_SUMMARY_BYTES||
+                n.summary.chars().any(char::is_control)||!seen.insert(n.label)
+        }){return Err(MemoryError::InvalidInput)}
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.execute("INSERT INTO consent(persona,principal,bucket,enabled,revision) VALUES(?1,?2,?3,1,1) ON CONFLICT DO NOTHING",
+            params![key.persona,key.principal,key.bucket])?!=1{return Err(MemoryError::InvalidInput)}
+        for note in notes {
+            tx.execute("INSERT INTO notes(persona,principal,bucket,label,summary) VALUES(?1,?2,?3,?4,?5)",
+                params![key.persona,key.principal,key.bucket,note.label,note.summary.trim()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn forget(&mut self,persona:&str,delivery:Delivery,scope:Scope,label:&str)->Result<bool,MemoryError>{
         let key=access(persona,delivery,scope)?;
         if !safe_id(label){return Err(MemoryError::InvalidInput);}
@@ -299,6 +320,24 @@ mod tests{
         store.default_desktop_on("mario").unwrap();
         assert_eq!(store.desktop_preference("mario").unwrap(),Some(false));
         assert!(store.save("mario",Delivery::DesktopPrivate,Scope::DesktopOnly,note("not saved")).is_err());
+    }
+
+    #[test] fn imported_owner_memory_is_transactional_and_never_replaces_an_existing_character() {
+        let mut store=db();
+        let local=Delivery::DesktopPrivate;
+        let scope=Scope::DesktopOnly;
+        let discord=private(4,8,15);
+        store.default_desktop_on("original").unwrap();
+        store.save("original",local,scope,note("original memory")).unwrap();
+        let good=ApprovedSummary{label:"language",summary:"Italian"};
+        let repeated=ApprovedSummary{label:"language",summary:"Duplicate"};
+        assert!(store.import_desktop("new",&[good,repeated]).is_err());
+        assert!(store.desktop_preference("new").unwrap().is_none());
+        assert!(store.import_desktop("original",&[note("overwrite")]).is_err());
+        store.import_desktop("new",&[ApprovedSummary{label:"language",summary:"Italian"}]).unwrap();
+        assert_eq!(store.review("original",local,scope).unwrap().notes()[0].summary,"original memory");
+        assert_eq!(store.review("new",local,scope).unwrap().notes()[0].summary,"Italian");
+        assert!(store.review("new",discord,Scope::PortablePersonal).is_err());
     }
 
     #[test] fn clearing_local_memory_preserves_other_scopes_and_fences_old_result() {
