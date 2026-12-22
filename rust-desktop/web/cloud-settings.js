@@ -51,11 +51,13 @@
       const model=field('Model ID','text',config.model),priority=field('Priority (lower first)','number',String(config.priority));priority.min='0';priority.max='100';
       const endpoint=(id==='cloudflare'||id==='custom')?field(id==='cloudflare'?'Account ID':'HTTPS chat completions URL','text',config.accountOrEndpoint):null;
       const key=field(view?.hasKey?'API key (leave empty to keep saved key)':'API key','password','');key.autocomplete='off';key.spellcheck=false;key.maxLength=1024;
+      const showKey=elem('button','Show key','button button-secondary');showKey.type='button';
+      showKey.addEventListener('click',()=>{const reveal=key.type==='password';key.type=reveal?'text':'password';showKey.textContent=reveal?'Hide key':'Show key';key.focus?.();});editor.append(showKey);
       const freeLabel=elem('label',null,'call-sounds-setting');const free=elem('input');free.type='checkbox';free.checked=Boolean(config.freeAccountConfirmed);freeLabel.append(free,elem('span','I confirm this provider account is free or zero-spend, with auto-recharge disabled.'));editor.append(freeLabel);
       const save=elem('button','Save provider','button button-primary');save.type='button';const cancel=elem('button','Cancel','button button-secondary');cancel.type='button';
       const editorActions=elem('div',null,'button-group');editorActions.append(save,cancel);editor.append(editorActions);
-      configure.addEventListener('click',()=>{editor.hidden=!editor.hidden;if(editor.hidden)key.value='';else key.focus?.();});
-      cancel.addEventListener('click',()=>{key.value='';editor.hidden=true;});
+      configure.addEventListener('click',()=>{editor.hidden=!editor.hidden;if(editor.hidden){key.value='';key.type='password';showKey.textContent='Show key';}else key.focus?.();});
+      cancel.addEventListener('click',()=>{key.value='';key.type='password';showKey.textContent='Show key';editor.hidden=true;});
       save.addEventListener('click',async()=>{
         if(!invoke){status.textContent='Provider setup unavailable.';return;}
         if(!key.value&&!view?.hasKey){status.textContent='Enter the API key first.';return;}

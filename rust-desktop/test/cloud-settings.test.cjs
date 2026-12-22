@@ -30,7 +30,9 @@ test('cloud panel uses masked inline input and narrowly scoped native save',asyn
   assert.ok(items.some(e=>e.textContent==='Configure provider'));
   const key=items.find(e=>e.type==='password');assert.ok(key);assert.equal(key.value,'');
   items.find(e=>e.textContent==='Configure provider').dispatchEvent(new Event('click'));
-  key.value='synthetic-key';items.find(e=>e.type==='checkbox').checked=true;
+  items.find(e=>e.textContent==='Show key').dispatchEvent(new Event('click'));assert.equal(key.type,'text');
+  key.value='synthetic-key';items.find(e=>e.textContent==='Hide key').dispatchEvent(new Event('click'));assert.equal(key.type,'password');
+  items.find(e=>e.type==='checkbox').checked=true;
   items.find(e=>e.textContent==='Save provider').dispatchEvent(new Event('click'));
   await Promise.resolve();assert.equal(shell.invocations[0].command,'cloud_save_provider');assert.equal(shell.invocations[0].args.apiKey,'synthetic-key');assert.equal(key.value,'');assert.equal(shell.navigation.length,1);
 });

@@ -98,7 +98,13 @@ impl CloudService{
                 }
                 self.save(settings,owner)?;Ok("AI mode selected; local fallback remains available.".into())},
             DialogAction::FreeOnly=>{settings.free_only=true;self.persist(settings)?;Ok("Free models only.".into())},
-            DialogAction::PotentiallyPaid=>{settings.free_only=false;self.save(settings,owner)?;Ok("Potentially billed models require separate provider approval.".into())},
+            DialogAction::PotentiallyPaid=>{
+                settings.free_only=false;
+                let paid_route=settings.cloud_automatic&&settings.ordered().iter().any(|p|p.allow_paid&&!p.free_model()&&p.key_slot().ok().is_some_and(|slot|native::read(&slot).is_ok()));
+                // No possible paid request is introduced by this preference
+                // alone. A real paid route still needs owner confirmation.
+                if paid_route{self.save(settings,owner)?;}else{self.persist(settings)?;}
+                Ok("Potentially billed models require separate provider approval.".into())},
             DialogAction::Disable(provider)=>{settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?.enabled=false;self.save(settings,owner)?;Ok("Provider disabled.".into())},
             DialogAction::Forget(provider)=>{self.forget_key(provider,owner)?;settings.providers.iter_mut().find(|p|p.provider==provider).ok_or("Unknown provider.")?.enabled=false;self.save(settings,owner)?;Ok("Provider key removed.".into())},
             DialogAction::Verify(provider)=>{
@@ -243,6 +249,7 @@ mod tests{
         assert!(store.run_dialog(DialogAction::Local,0).is_ok());assert!(store.run_dialog(DialogAction::FreeOnly,0).is_ok());
         let restored=CloudService::new(path.clone()).current().unwrap();assert!(!restored.cloud_automatic&&restored.free_only&&restored.preferred_provider.is_none());
         let store=CloudService::new(path);assert!(store.run_dialog(DialogAction::Automatic,0).is_ok());assert!(store.current().unwrap().cloud_automatic);
+        assert!(store.run_dialog(DialogAction::PotentiallyPaid,0).is_ok());assert!(!store.current().unwrap().free_only);
     }
     #[test]fn malformed_metadata_fails_closed_to_local(){
         let dir=tempfile::tempdir().unwrap();

@@ -913,6 +913,8 @@ body { min-width:0; }
 .cloud-provider-editor[hidden]{display:none}
 .cloud-provider-editor input[type="password"],.cloud-provider-editor input[type="text"],.cloud-provider-editor input[type="number"]{width:100%;min-width:0}
 
-.cloud-mode-row{display:flex;align-items:flex-end;gap:24px;flex-wrap:wrap;margin:12px 0}
-.cloud-mode-row>label:first-child{display:grid;gap:6px;min-width:190px;flex:1}
-.cloud-mode-row .cloud-free-toggle{display:flex;align-items:center;gap:10px;white-space:nowrap;min-height:40px;padding:8px 12px}
+.cloud-mode-row{display:grid;grid-template-columns:minmax(0,1fr) max-content;align-items:end;gap:20px;margin:12px 0;max-width:680px}
+.cloud-mode-row>label:first-child{display:grid;gap:6px;min-width:0}
+.cloud-mode-row .cloud-free-toggle{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:9px;white-space:nowrap;min-height:40px;padding:8px 0;margin:0}
+.cloud-free-toggle input[type="checkbox"]{width:16px;height:16px;flex:0 0 16px;min-width:16px;max-width:16px;margin:0;padding:0;accent-color:var(--accent)}
+@media (max-width:440px){.cloud-mode-row{grid-template-columns:1fr;gap:8px}.cloud-mode-row .cloud-free-toggle{min-height:32px}}
