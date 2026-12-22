@@ -114,8 +114,8 @@ pub struct Familiarity { pub enabled:bool,pub known:bool,pub revision:i64 }
 #[derive(Clone)]
 pub struct ConversationTicket {key:Key,revision:i64,session:String}
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub struct ConversationMemory {pub session:String,pub summary:String,pub covered:usize,pub updated_at:i64,pub semantic:bool}
-const MAX_CONVERSATIONS:usize=4096;
+pub struct ConversationMemory {pub session:String,pub summary:String,pub covered:usize,pub updated_at:i64,pub semantic:bool,pub archive_level:u8,pub sessions:usize,pub first_at:i64,pub last_at:i64}
+#[path="conversation_hierarchy.rs"] mod hierarchy;
 const MAX_CONVERSATION_SUMMARY:usize=1800;
 
 pub struct CharacterMemory {db:Connection}
@@ -172,6 +172,7 @@ impl CharacterMemory {
                FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
              ) WITHOUT ROWID;"
         )?;
+        db.execute_batch(hierarchy::SCHEMA)?;
         Ok(Self{db})
     }
 
@@ -190,6 +191,7 @@ impl CharacterMemory {
             tx.execute("DELETE FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3",
                 params![key.persona,key.principal,key.bucket])?;
             tx.execute("DELETE FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3",params![key.persona,key.principal,key.bucket])?;
+            hierarchy::clear_archive(&tx,&key)?;
             // Revoking portable private consent also erases its separate
             // optional public first-contact marker. Retain a revision
             // tombstone so an old in-flight conversation cannot recreate it.
@@ -276,6 +278,7 @@ impl CharacterMemory {
             params![key.persona,key.principal,key.bucket],
         )?;
         count+=tx.execute("DELETE FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3",params![key.persona,key.principal,key.bucket])?;
+        count+=hierarchy::clear_archive(&tx,&key)?;
         bump(&tx,&key)?;
         tx.commit()?;
         Ok(count)
@@ -284,10 +287,14 @@ impl CharacterMemory {
     /// A local Talk session may save only after the exact desktop-owner Memory
     /// consent revision has been captured. Session IDs are generated natively.
     pub fn conversation_ticket(&mut self,persona:&str,session:&str)->Result<Option<ConversationTicket>,MemoryError>{
-        if !safe_id(session){return Err(MemoryError::InvalidInput)}
+        if !safe_id(session)||session.starts_with("archive-"){return Err(MemoryError::InvalidInput)}
         self.default_desktop_on(persona)?;
         let key=access(persona,Delivery::DesktopPrivate,Scope::DesktopOnly)?;
-        Ok(revision(&self.db,&key)?.map(|revision|ConversationTicket{key,revision,session:session.into()}))
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let ticket=if let Some(revision)=revision(&tx,&key)?{
+            hierarchy::set_cursor(&tx,&key,session)?;
+            Some(ConversationTicket{key,revision,session:session.into()})
+        }else{None};tx.commit()?;Ok(ticket)
     }
     pub fn conversation_authorized(&self,ticket:&ConversationTicket)->Result<bool,MemoryError>{
         Ok(revision(&self.db,&ticket.key)?==Some(ticket.revision))
@@ -299,11 +306,11 @@ impl CharacterMemory {
         if covered==0||covered>i64::MAX as usize||summary.is_empty()||summary.len()>MAX_CONVERSATION_SUMMARY||summary.chars().any(|c|c.is_control()) {return Err(MemoryError::InvalidInput)}
         let k=&ticket.key; let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if revision(&tx,k)?!=Some(ticket.revision){return Ok(false)}
-        let count:usize=tx.query_row("SELECT count(*) FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3 AND session<>?4",params![k.persona,k.principal,k.bucket,ticket.session],|r|r.get(0))?;
-        if count>=MAX_CONVERSATIONS{return Err(MemoryError::Capacity)}
+        if !hierarchy::can_write(&tx,k,&ticket.session)?{return Ok(false)}
         let changed=tx.execute("INSERT INTO local_conversation_summaries(persona,principal,bucket,session,summary,covered,semantic,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch())
             ON CONFLICT(persona,principal,bucket,session) DO UPDATE SET summary=excluded.summary,covered=excluded.covered,semantic=excluded.semantic,updated_at=excluded.updated_at
             WHERE excluded.covered>local_conversation_summaries.covered OR (excluded.covered=local_conversation_summaries.covered AND excluded.semantic>local_conversation_summaries.semantic)",params![k.persona,k.principal,k.bucket,ticket.session,summary,covered,semantic])?!=0;
+        if changed {let now:i64=tx.query_row("SELECT unixepoch()",[],|r|r.get(0))?;hierarchy::compact(&tx,k,&ticket.session,now)?;}
         tx.commit()?;Ok(changed)
     }
     /// This read is only for local-owner review; portable/Discord memory never
@@ -311,25 +318,18 @@ impl CharacterMemory {
     pub fn conversations(&self,persona:&str)->Result<Vec<ConversationMemory>,MemoryError>{
         let k=access(persona,Delivery::DesktopPrivate,Scope::DesktopOnly)?;
         if revision(&self.db,&k)?.is_none(){return Ok(Vec::new())}
-        let mut query=self.db.prepare("SELECT session,summary,covered,updated_at,semantic FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3 ORDER BY updated_at DESC,session DESC")?;
-        let rows=query.query_map(params![k.persona,k.principal,k.bucket],|r|Ok(ConversationMemory{session:r.get(0)?,summary:r.get(1)?,covered:r.get(2)?,updated_at:r.get(3)?,semantic:r.get(4)?}))?;
-        Ok(rows.collect::<Result<Vec<_>,_>>()?)
+        hierarchy::all(&self.db,&k)
     }
     pub fn recall_conversations(&self,ticket:&ConversationTicket,request:&str)->Result<Vec<ConversationMemory>,MemoryError>{
         if !self.conversation_authorized(ticket)? {return Err(MemoryError::Unavailable)}
-        let terms=request.split(|c:char|!c.is_alphanumeric()).filter(|w|w.chars().count()>2).map(str::to_lowercase).take(16).collect::<std::collections::BTreeSet<_>>();
-        let mut candidates=self.conversations(&ticket.key.persona)?.into_iter().filter(|row|row.session!=ticket.session).map(|row|{
-            let lower=row.summary.to_lowercase();let score=terms.iter().filter(|word|lower.contains(word.as_str())).count();(score,row)
-        }).collect::<Vec<_>>();
-        candidates.sort_by_key(|(score,row)|(std::cmp::Reverse(*score),std::cmp::Reverse(row.updated_at)));
-        Ok(candidates.into_iter().take(3).map(|(_,row)|row).collect())
+        Ok(hierarchy::recall(self.conversations(&ticket.key.persona)?,&ticket.session,request))
     }
     pub fn forget_conversation(&mut self,persona:&str,session:&str)->Result<bool,MemoryError>{
         if !safe_id(session){return Err(MemoryError::InvalidInput)}
         let k=access(persona,Delivery::DesktopPrivate,Scope::DesktopOnly)?;
         let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if revision(&tx,&k)?.is_none(){return Err(MemoryError::Unavailable)}
-        let removed=tx.execute("DELETE FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3 AND session=?4",params![k.persona,k.principal,k.bucket,session])?!=0;
+        let removed=hierarchy::forget(&tx,&k,session)?;
         if removed{bump(&tx,&k)?;}tx.commit()?;Ok(removed)
     }
     /// Explicit confirmed user write only. Never saves a raw input or audio by
@@ -440,6 +440,63 @@ mod tests{
     fn private(account:u64,guild:u64,channel:u64)->Delivery{Delivery::DiscordEphemeral{account,guild,channel}}
     fn note(text:&str)->ApprovedSummary<'_>{ApprovedSummary{label:"style",summary:text}}
 
+    #[test]fn adaptive_hierarchy_compacts_same_day_and_preserves_every_call_count(){
+        let mut store=db();let local=Delivery::DesktopPrivate;let scope=Scope::DesktopOnly;
+        store.default_desktop_on("mario").unwrap();store.save("mario",local,scope,note("Keep manual note")).unwrap();
+        let mut first=None;
+        for i in 0..400 {
+            let t=store.conversation_ticket("mario",&format!("call-{i:04}")).unwrap().unwrap();
+            if i==0{first=Some(t.clone());}
+            assert!(store.save_conversation(&t,2,&format!("Starforge project topic {i}. {}","Useful synthetic context ".repeat(50)),false).unwrap());
+        }
+        let rows=store.conversations("mario").unwrap();let primary=rows.iter().filter(|r|r.archive_level==0).collect::<Vec<_>>();let archived=rows.iter().filter(|r|r.archive_level>0).collect::<Vec<_>>();
+        assert!(primary.len()<=hierarchy::PRIMARY_ROWS&&primary.len()>=12);
+        assert!(primary.iter().map(|r|r.summary.len()).sum::<usize>()<=hierarchy::PRIMARY_BYTES);
+        assert!(archived.len()<=hierarchy::ARCHIVE_ROWS&&archived.iter().map(|r|r.summary.len()).sum::<usize>()<=hierarchy::ARCHIVE_BYTES);
+        assert!(archived.iter().any(|r|r.archive_level>1));
+        assert_eq!(rows.iter().map(|r|r.sessions).sum::<usize>(),400);assert_eq!(rows.iter().map(|r|r.covered).sum::<usize>(),800);
+        assert!(primary.iter().any(|r|r.session=="call-0399"));assert!(archived.iter().all(|r|r.first_at<=r.last_at&&!r.semantic));
+        assert_eq!(store.review("mario",local,scope).unwrap().notes()[0].summary,"Keep manual note");
+        assert!(!store.save_conversation(&first.unwrap(),3,"Late semantic result must not resurrect old primary",true).unwrap());
+        let next=store.conversation_ticket("mario","call-next").unwrap().unwrap();
+        assert!(store.recall_conversations(&next,"How are you today?").unwrap().iter().all(|r|r.archive_level==0));
+        assert!(store.recall_conversations(&next,"Remind me about Starforge").unwrap().iter().any(|r|r.archive_level>0));
+        assert!(store.recall_conversations(&next,"Ricordami cosa avevo detto").unwrap().iter().any(|r|r.archive_level>0));
+        let archive=archived[0].session.clone();assert!(store.forget_conversation("mario",&archive).unwrap());
+        assert!(!store.conversations("mario").unwrap().iter().any(|r|r.session==archive));
+        assert!(store.conversations("rosa").unwrap().is_empty());
+        store.set_consent("mario",local,scope,false).unwrap();assert!(store.conversations("mario").unwrap().is_empty());
+        assert!(!store.save_conversation(&next,2,"Revoked",false).unwrap());
+    }
+    #[test]fn byte_pressure_compacts_before_primary_count_limit(){
+        let mut store=db();let summary="x".repeat(1799);
+        for i in 0..40 {let t=store.conversation_ticket("mario",&format!("large-{i:02}")).unwrap().unwrap();store.save_conversation(&t,1,&summary,false).unwrap();}
+        let rows=store.conversations("mario").unwrap();assert_eq!(rows.iter().map(|r|r.sessions).sum::<usize>(),40);
+        assert!(rows.iter().any(|r|r.archive_level>0));assert!(rows.iter().filter(|r|r.archive_level==0).map(|r|r.summary.len()).sum::<usize>()<=hierarchy::PRIMARY_BYTES);
+    }
+    #[test]fn age_promotes_older_groups_without_rigid_calendar_boundaries(){
+        let mut store=db();let local=Delivery::DesktopPrivate;let scope=Scope::DesktopOnly;
+        for i in 0..100 {let t=store.conversation_ticket("mario",&format!("aged-{i:03}")).unwrap().unwrap();store.save_conversation(&t,1,"Synthetic aged memory",false).unwrap();}
+        store.db.execute("UPDATE local_conversation_summaries SET updated_at=unixepoch()-86400*40",[]).unwrap();
+        store.db.execute("UPDATE local_conversation_archive SET first_at=unixepoch()-86400*90,last_at=unixepoch()-86400*80",[]).unwrap();
+        let t=store.conversation_ticket("mario","latest").unwrap().unwrap();store.save_conversation(&t,1,"Newest session",false).unwrap();
+        let rows=store.conversations("mario").unwrap();assert_eq!(rows.iter().map(|r|r.sessions).sum::<usize>(),101);
+        assert!(rows.iter().any(|r|r.archive_level>=2));assert!(rows.iter().any(|r|r.session=="latest"&&r.archive_level==0));
+        store.clear_desktop("mario").unwrap();assert!(store.conversations("mario").unwrap().is_empty());
+        assert!(store.review("mario",local,scope).unwrap().notes().is_empty());
+        assert!(!store.save_conversation(&t,2,"Stale after clear",true).unwrap());
+    }
+    #[test]fn failed_compaction_rolls_back_without_evicting_originals(){
+        let mut store=db();for i in 0..hierarchy::PRIMARY_ROWS{
+            let t=store.conversation_ticket("mario",&format!("fixture-{i}")).unwrap().unwrap();store.save_conversation(&t,1,"short synthetic memory",false).unwrap();
+        }
+        let before=store.conversations("mario").unwrap();assert_eq!(before.len(),hierarchy::PRIMARY_ROWS);
+        store.db.execute_batch("CREATE TRIGGER reject_archive BEFORE INSERT ON local_conversation_archive BEGIN SELECT RAISE(ABORT,'synthetic failure'); END;").unwrap();
+        let t=store.conversation_ticket("mario","new-call").unwrap().unwrap();assert!(store.save_conversation(&t,1,"Should fail without deletion",false).is_err());
+        assert_eq!(store.conversations("mario").unwrap(),before);
+        store.db.execute_batch("DROP TRIGGER reject_archive;").unwrap();assert!(store.save_conversation(&t,1,"Now safe",false).unwrap());
+        assert_eq!(store.conversations("mario").unwrap().iter().map(|r|r.sessions).sum::<usize>(),hierarchy::PRIMARY_ROWS+1);
+    }
     #[test]fn conversation_summary_is_separate_revision_fenced_and_monotonic(){
         let mut store=db();let local=Delivery::DesktopPrivate;let scope=Scope::DesktopOnly;
         let t=store.conversation_ticket("mario","call-1").unwrap().unwrap();

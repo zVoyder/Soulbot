@@ -79,11 +79,22 @@ test('conversation summaries appear separately and delete without touching manua
   const shell=await build(),el=shell.byId;
   shell.update({personaId:'mario',personaName:'Mario',enabled:true,notes:[{label:'manual',summary:'Keep this'}],conversations:[{session:'call-1',summary:'We discussed Starforge',covered:12,semantic:false}]});
   await ticks();const list=el('memory-notes').children;
-  assert.equal(list.length,3);assert.equal(list[1].children[0].textContent,'Conversation summaries');
+  assert.equal(list.length,3);assert.equal(list[1].children[0].textContent,'Primary conversation summaries');
   assert.equal(list[2].children[1].textContent,'We discussed Starforge');
   assert.equal(list[2].children[3].children.length,1);
   shell.window.confirm=()=>false;clicked(list[2].children[3].children[0]);await ticks();assert.equal(shell.calls.filter(c=>c[0]==='memory_forget_conversation').length,0);
   shell.window.confirm=()=>true;clicked(list[2].children[3].children[0]);await ticks();
   assert.deepEqual(JSON.parse(JSON.stringify(shell.calls.find(c=>c[0]==='memory_forget_conversation')[1])),{personaId:'mario',session:'call-1'});
   assert.equal(el('memory-notes').children.length,1);assert.equal(el('memory-notes').children[0].children[1].textContent,'Keep this');
+});
+test('secondary archive is separately labeled with range, call count and grouped deletion',async()=>{
+  const shell=await build(),el=shell.byId;
+  shell.update({personaId:'mario',personaName:'Mario',enabled:true,notes:[{label:'manual',summary:'Retain manual'}],conversations:[{session:'call-2',summary:'Detailed recent call',covered:8,semantic:true,archiveLevel:0,sessions:1},{session:'archive-1',summary:'Compressed older topics',covered:44,archiveLevel:2,sessions:7,firstAt:1500000000,lastAt:1500008000}]});
+  await ticks();const list=el('memory-notes').children;
+  assert.equal(list[1].children[0].textContent,'Primary conversation summaries');
+  assert.equal(list[3].children[0].textContent,'Secondary archive');
+  assert.match(list[4].children[0].textContent,/Grouped conversations/);assert.match(list[4].children[2].textContent,/level 2.*7 calls.*44 messages/);
+  shell.window.confirm=()=>true;clicked(list[4].children[3].children[0]);await ticks();
+  assert.equal(shell.calls.find(c=>c[0]==='memory_forget_conversation')[1].session,'archive-1');
+  assert.equal(el('memory-notes').children.length,3);assert.equal(el('memory-notes').children[0].children[1].textContent,'Retain manual');
 });

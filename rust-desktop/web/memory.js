@@ -69,21 +69,25 @@
       });
       actions.append(edit,remove);row.append(heading,caption,actions);list.append(row);
     }
-    if(conversations.length){
-      const section=document.createElement('li');const title=document.createElement('strong');title.textContent='Conversation summaries';section.append(title);list.append(section);
-    }
-    for(const entry of conversations){
-      if(typeof entry?.session!=='string'||typeof entry?.summary!=='string')continue;
-      const row=document.createElement('li');const heading=document.createElement('strong');
-      const when=Number.isFinite(entry.updatedAt)?new Date(entry.updatedAt*1000).toLocaleString():'';
-      heading.textContent=when?`Conversation • ${when}`:'Conversation';
-      const caption=document.createElement('p');caption.textContent=entry.summary;
-      const detail=document.createElement('small');detail.textContent=`${entry.semantic?'Local summary':'Local extractive summary'} • ${entry.covered} messages`;
-      const actions=document.createElement('div');actions.className='button-group';
-      const remove=document.createElement('button');remove.type='button';remove.textContent='Delete';remove.className='button button-secondary button-small';
-      remove.disabled=working||!enabled||typeof api.memoryForgetConversation!=='function';
-      remove.addEventListener('click',()=>{if(window.confirm?.('Delete this conversation summary?')!==true)return;void action(id=>api.memoryForgetConversation({personaId:id,session:entry.session}),'Conversation summary deleted.');});
-      actions.append(remove);row.append(heading,caption,detail,actions);list.append(row);
+    const primary=conversations.filter(entry=>!entry.archiveLevel), secondary=conversations.filter(entry=>entry.archiveLevel>0);
+    for(const [tier,entries] of [['Primary conversation summaries',primary],['Secondary archive',secondary]]){
+      if(!entries.length)continue;
+      const section=document.createElement('li');const title=document.createElement('strong');title.textContent=tier;section.append(title);list.append(section);
+      for(const entry of entries){
+        if(typeof entry?.session!=='string'||typeof entry?.summary!=='string')continue;
+        const row=document.createElement('li');const heading=document.createElement('strong');
+        const date=value=>Number.isFinite(value)?new Date(value*1000).toLocaleString():'';
+        const when=date(entry.updatedAt),first=date(entry.firstAt),last=date(entry.lastAt);
+        heading.textContent=entry.archiveLevel?`Grouped conversations${first&&last?` \u00b7 ${first} to ${last}`:''}`:(when?`Conversation \u00b7 ${when}`:'Conversation');
+        const caption=document.createElement('p');caption.textContent=entry.summary;
+        const detail=document.createElement('small');
+        detail.textContent=entry.archiveLevel?`Extractive archive \u00b7 level ${entry.archiveLevel} \u00b7 ${entry.sessions} calls \u00b7 ${entry.covered} messages`:`${entry.semantic?'Local summary':'Local extractive summary'} \u00b7 ${entry.covered} messages`;
+        const actions=document.createElement('div');actions.className='button-group';
+        const remove=document.createElement('button');remove.type='button';remove.textContent='Delete';remove.className='button button-secondary button-small';
+        remove.disabled=working||!enabled||typeof api.memoryForgetConversation!=='function';
+        remove.addEventListener('click',()=>{if(window.confirm?.(entry.archiveLevel?'Delete this entire grouped archive summary?':'Delete this conversation summary?')!==true)return;void action(id=>api.memoryForgetConversation({personaId:id,session:entry.session}),'Conversation summary deleted.');});
+        actions.append(remove);row.append(heading,caption,detail,actions);list.append(row);
+      }
     }
   }
   async function refresh(){
