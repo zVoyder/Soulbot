@@ -75,3 +75,30 @@ real offline hardware smoke, and end-user installer download step remain
 unfinished.** Therefore the real app still does not offer Qwen as a working
 download. The locked build and synthetic tooling tests prove their respective
 code boundaries, not voice quality or shipping readiness.
+
+## December 22 candidate checkpoint
+
+The official Windows CPython 3.13 CPU wheel candidates are recorded in
+`tools/locks/windows-cp313-{asr,tts}-wheel-candidates.json`. Every wheel has
+an exact length and SHA-256; the local Sox wrapper wheel is separately pinned.
+The release-builder-only `build_qwen_runtime_bundle.py` validates those
+inputs, downloads only approved publisher HTTPS assets, creates an offline
+hash-required lock and stages a deterministic runtime candidate plus notice
+inventory. Stage tests include inert wheel fixtures; none run model inference.
+
+The actual TTS set (89 wheels) was staged on the cloud, including the updated
+multilingual protocol worker. Its candidate runtime manifest hash is
+`ca9a6b2610b019988b6377d3ff69e3597be88c13015b82b7389ea4b7e59d2736`.
+The actual full ASR set (96 wheels) also staged, but must **not** be published:
+PyAV carries FFmpeg binaries linked to x264/x265 with separate redistribution
+conditions. A slim ASR candidate without the unused multimedia utility and
+PyAV requires fresh offline native inference proof. TTS is not affected by
+that PyAV dependency, but all third-party notices and source obligations
+still require review. Neither candidate is approved for release or activated.
+
+Native package action now copies the trusted shipped runtime files under app
+data on explicit package selection and obtains pinned upstream model assets
+via the existing cancellable HTTPS downloader. It never uses system Python or
+installs packages globally. Only reviewed and native-tested runtime manifest
+pins may be supplied in a release build. Model downloads are optional and
+remain outside the installer; preset voices share the same model data.

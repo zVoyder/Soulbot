@@ -27,7 +27,19 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+EXACT_RUNTIME_PATHS = {
+    "packages/sklearn/.libs",
+    "packages/sklearn/.libs/msvcp140.dll",
+    "packages/sklearn/.libs/vcomp140.dll",
+    "packages/setuptools/script (dev).tmpl",
+    "packages/setuptools/_vendor/.lock",
+    "packages/setuptools/_vendor/jaraco/text/Lorem ipsum.txt",
+    "packages/setuptools/command/launcher manifest.xml",
+}
+
 def safe_relative(name):
+    if name in EXACT_RUNTIME_PATHS:
+        return True
     parts = name.split("/")
     return (
         1 <= len(parts) <= 16 and len(name) <= 512 and not name.startswith("/")
@@ -106,6 +118,41 @@ def install_wheels(wheelhouse, lock, target):
     ], env=help_env, check=True, timeout=900)
 
 
+def remove_documented_tooling_only(root):
+    files = [
+        "packages/scipy/io/tests/data/Transparent Busy.ani",
+        "packages/numpy/f2py/tests/src/assumed_shape/.f2py_f2cmap",
+        "packages/numpy/f2py/tests/src/f2cmap/.f2py_f2cmap",
+        "packages/gradio/.dockerignore",
+        "packages/gradio/templates/node/build/node_modules/.package-lock.json",
+        "packages/gradio/templates/node/build/node_modules/http-proxy/.auto-changelog",
+        "packages/gradio/templates/node/build/node_modules/http-proxy/.gitattributes",
+        "packages/gradio/templates/node/build/node_modules/requires-port/.npmignore",
+        "packages/gradio/templates/node/build/node_modules/requires-port/.travis.yml",
+    ]
+    removed = []
+    for rel in files:
+        f = root / rel
+        if f.is_symlink():
+            raise ValueError("Unexpected symlink at audited discard path.")
+        if f.is_file():
+            f.unlink()
+            removed.append(rel)
+    for package in ("fastapi", "typer"):
+        tools = root / "packages" / package / ".agents"
+        if tools.exists() or tools.is_symlink():
+            if tools.is_symlink() or not tools.is_dir():
+                raise ValueError("Unexpected package tooling directory.")
+            for f in sorted(tools.rglob("*")):
+                if f.is_symlink() or (f.is_file() and f.suffix not in {".json", ".md"}):
+                    raise ValueError("Unexpected dependency content under tooling directory.")
+                if f.is_file():
+                    removed.append(f.relative_to(root).as_posix())
+            shutil.rmtree(tools)
+    if removed:
+        (root / "audited-omissions.json").write_text(json.dumps(sorted(removed), indent=2) + "\n", encoding="ascii")
+
+
 def write_manifest(root, provider, device):
     file_list = []
     seen = set()
@@ -153,6 +200,7 @@ def main():
         # pass the clean Windows dependency check before trusting this manifest.
         (root / "python313._pth").write_text("python313.zip\n.\npackages\n", encoding="ascii")
         shutil.copyfile(factory / "qwen_speech_worker.py", root / "qwen_speech_worker.py")
+        remove_documented_tooling_only(root)
         lock_sha = write_manifest(root, args.provider, args.device)
         if dest.exists() or dest.is_symlink():
             raise ValueError("Destination became occupied.")

@@ -131,7 +131,7 @@ impl Library {
             bytes:choice.bytes(),status:if received.is_some(){"downloading"}else if installed{"installed"}
                 else if message.is_some(){"error"}else{"available"},
             received_bytes:received,message,routing_preset:None,
-            languages:if choice.kind==SpeechKind::Tts{vec!["it-IT".into()]}else{Vec::new()}}
+            languages:if choice.kind==SpeechKind::Tts{["zh","en","ja","ko","de","fr","ru","pt","es","it"].into_iter().map(str::to_owned).collect()}else{Vec::new()}}
     }
     fn publish_qwen(&self,window:&WebviewWindow,choice:Choice){
         for item in self.speech.catalogue().into_iter().filter(|item|item.download_key()==choice.download_key()){
