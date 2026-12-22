@@ -148,6 +148,59 @@ impl PortableCharacter {
 }
 pub struct ProfileStore { path:PathBuf, snapshot:ProfileSnapshot }
 
+pub const SOUL_DESCRIPTION_MAX_BYTES:usize=4000;
+pub const SOUL_PILLARS_MAX_BYTES:usize=1400;
+const SOUL_HEADER:&str="Description:\n";
+const SOUL_PILLARS_HEADER:&str="\n\nCore pillars:\n";
+fn soul_parts(value:&str)->(&str,&str){
+    if let Some(rest)=value.strip_prefix(SOUL_HEADER){
+        return rest.split_once(SOUL_PILLARS_HEADER).unwrap_or((rest,""));
+    }
+    (value,"")
+}
+fn enforce_soul_limits(value:&str)->Result<(),String>{
+    let (description,pillars)=soul_parts(value);
+    if description.trim().len()>SOUL_DESCRIPTION_MAX_BYTES{return Err("Description exceeds 4,000 UTF-8 bytes.".into());}
+    if pillars.trim().len()>SOUL_PILLARS_MAX_BYTES{return Err("Core pillars exceed 1,400 UTF-8 bytes.".into());}
+    Ok(())
+}
+fn utf8_prefix(s:&str,limit:usize)->&str{
+    let mut end=s.len().min(limit);while !s.is_char_boundary(end){end-=1;} &s[..end]
+}
+fn excerpt_component(text:&str,budget:usize)->String{
+    let text=text.trim();if text.len()<=budget{return text.to_owned();}
+    // Long legacy characters are preserved on disk; spread the bounded
+    // prompt across their sections rather than simply losing the last pillars.
+    let lines=text.lines().map(str::trim).filter(|s|!s.is_empty()).collect::<Vec<_>>();
+    if lines.len()<=1{
+        let cut=budget.saturating_sub(7)/2;
+        let head=utf8_prefix(text,cut);
+        let mut tail=text.len().saturating_sub(budget.saturating_sub(head.len()+7));
+        while !text.is_char_boundary(tail){tail+=1;}
+        return format!("{head} [...] {}",&text[tail..]);
+    }
+    let count=lines.len().min((budget/32).max(1));
+    let mut result=String::new();
+    for i in 0..count{
+        let index=if count==1{0}else{i*(lines.len()-1)/(count-1)};
+        let line=lines[index];
+        let available=budget.saturating_sub(result.len()+1);
+        let per=available/(count-i);
+        if per==0{break;}
+        if !result.is_empty(){result.push('\n');}
+        if line.len()<=per{result.push_str(line);}
+        else if per>3{result.push_str(utf8_prefix(line,per-3));result.push_str("...");}
+    }
+    result
+}
+/// Bound the hot system prompt without altering old user-authored files.
+pub fn soul_for_runtime(value:&str)->String{
+    let (description,pillars)=soul_parts(value);
+    if enforce_soul_limits(value).is_ok(){return value.to_owned();}
+    let description=excerpt_component(description,SOUL_DESCRIPTION_MAX_BYTES);
+    let pillars=excerpt_component(pillars,SOUL_PILLARS_MAX_BYTES);
+    if pillars.is_empty(){description}else{format!("{SOUL_HEADER}{description}{SOUL_PILLARS_HEADER}{pillars}")}
+}
 pub fn character_language(value:Option<String>)->Result<Option<String>,String>{
     match value.as_deref(){
         None=>Ok(None),
@@ -263,11 +316,14 @@ Core pillars:
             None=>None,
         };
         if old_index.is_none()&&next.items.len()>=MAX_PROFILES{return Err("The character library is full.".into());}
+        let soul=field(&draft.soul,8_000,true)?;
+        let unchanged=old_index.is_some_and(|i|next.items[i].soul==soul);
+        if !unchanged{enforce_soul_limits(&soul)?;}
         let profile=Profile{
             prefer_reference_detail:draft.prefer_reference_detail,
             id:if let Some(i)=old_index{next.items[i].id.clone()}else{stable_id()?},
             name,family_name:optional(draft.family_name,100)?,display_name:optional(draft.display_name,100)?,
-            soul:field(&draft.soul,8_000,true)?,model_id:optional(draft.model_id,120)?,
+            soul,model_id:optional(draft.model_id,120)?,
             stt_id:optional(draft.stt_id,120)?,language:character_language(draft.language)?,voice_id:optional(draft.voice_id,120)?,
             avatar_data_url:old_index.and_then(|i|next.items[i].avatar_data_url.clone()),
         };
@@ -283,6 +339,9 @@ Core pillars:
     pub fn import_portable(&mut self,data:PortableCharacter,
         prepare_memory:impl FnOnce(&Profile,Option<&[PortableNote]>,Option<&PortableOwnerMemory>)->Result<(),String>)->Result<ProfileSnapshot,String>{
         data.validate()?;
+        // Portable files made by old builds remain importable, but no
+        // new imported Soul may exceed the previous 8,000 byte envelope.
+        if data.soul.len()>8000{return Err("The imported Soul exceeds the legacy 8,000 UTF-8 byte limit.".into());}
         let mut next=self.snapshot();
         if next.items.len()>=MAX_PROFILES{return Err("The character library is full.".into())}
         let name=field(&data.name,100,false)?;
@@ -334,6 +393,27 @@ Core pillars:
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn new_soul_has_byte_budgets_and_legacy_prompt_is_bounded_without_data_loss(){
+        let dir=tempfile::tempdir().unwrap();
+        let mut store=ProfileStore::open(dir.path().join("profiles.json")).unwrap();
+        let long_description="à".repeat(2001);
+        assert!(store.save(ProfileDraft{name:"Long".into(),soul:long_description.clone(),..Default::default()}).is_err());
+        let long_pillars="P".repeat(1401);
+        let text=format!("{SOUL_HEADER}Short{SOUL_PILLARS_HEADER}{long_pillars}");
+        assert!(store.save(ProfileDraft{name:"Long".into(),soul:text.clone(),..Default::default()}).is_err());
+        let compact=soul_for_runtime(&text);
+        assert!(soul_parts(&compact).1.len()<=SOUL_PILLARS_MAX_BYTES);
+        assert!(soul_for_runtime(&long_description).len()<=SOUL_DESCRIPTION_MAX_BYTES);
+        // Existing legacy profile may change its model/voice without
+        // destroying the original personality, which is bounded at runtime.
+        let legacy=PortableCharacter{schema_version:1,name:"Legacy".into(),family_name:None,display_name:None,
+            soul:long_description.clone(),model_id:None,stt_id:None,language:None,voice_id:None,avatar_data_url:None,memory:None,owner_memory:None};
+        let p=store.import_portable(legacy,|_,_,_|Ok(())).unwrap().items[0].clone();
+        assert_eq!(p.soul,long_description);
+        let updated=store.save(ProfileDraft{id:Some(p.id),name:p.name,soul:p.soul.clone(),language:Some("it".into()),..Default::default()}).unwrap();
+        assert_eq!(updated.items[0].soul,long_description);
+    }
     #[test]
     fn deleting_characters_persists_selection_and_does_not_restore_starter(){
         let dir=tempfile::tempdir().unwrap();

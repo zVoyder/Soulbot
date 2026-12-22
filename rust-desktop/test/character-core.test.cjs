@@ -210,3 +210,25 @@ test('Clone reference detail preference is only offered on a cloned voice and sa
   await ticks();await ticks();
   assert.equal(shell.calls.find(([cmd])=>cmd==='saveCharacter')[1].preferReferenceDetail,true);
 });
+
+test('Soul limits count UTF-8 bytes separately and reject excessive new text without changing existing data',async()=>{
+  const shell=await build(),el=shell.byId;
+  el('open-soul').click();
+  el('character-soul').value='à'.repeat(2001);
+  el('character-soul').dispatchEvent(new Event('input'));
+  assert.equal(el('soul-description-count').textContent,'4002 / 4,000 UTF-8 bytes');
+  assert.equal(el('soul-description-count').dataset.error,'true');
+  el('character-form').dispatchEvent(new Event('submit',{cancelable:true}));
+  await ticks();
+  assert.equal(shell.calls.some(([cmd])=>cmd==='saveCharacter'),false);
+  el('character-soul').value='Companion description.';
+  el('character-pillars').value='A'.repeat(1401);
+  el('character-pillars').dispatchEvent(new Event('input'));
+  assert.equal(el('soul-pillars-count').dataset.error,'true');
+  el('character-form').dispatchEvent(new Event('submit',{cancelable:true}));await ticks();
+  assert.equal(shell.calls.some(([cmd])=>cmd==='saveCharacter'),false);
+  el('character-pillars').value='Be honest.';
+  el('character-pillars').dispatchEvent(new Event('input'));
+  el('character-form').dispatchEvent(new Event('submit',{cancelable:true}));await ticks();
+  assert.equal(shell.calls.filter(([cmd])=>cmd==='saveCharacter').length,1);
+});

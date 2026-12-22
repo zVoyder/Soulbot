@@ -278,12 +278,15 @@
                 <p class="detail">The essence of this character: what drives them, what they believe and how they relate to others.</p>
               </div>
               <label for="character-soul">Description
-                <textarea id="character-soul" name="soul" rows="5" maxlength="7900" aria-describedby="soul-help" placeholder="Who are they, deep down?"></textarea>
+                <small id="soul-description-count" class="device-note">0 / 4,000 UTF-8 bytes</small>
+                <textarea id="character-soul" name="soul" rows="5" maxlength="4000" aria-describedby="soul-description-count soul-help" placeholder="Who are they, deep down?"></textarea>
               </label>
               <label for="character-pillars">Core pillars
-                <textarea id="character-pillars" rows="6" maxlength="7900" placeholder="One principle per line. What will they always stand for?"></textarea>
+                <small id="soul-pillars-count" class="device-note">0 / 1,400 UTF-8 bytes</small>
+                <textarea id="character-pillars" rows="6" maxlength="1400" aria-describedby="soul-pillars-count soul-help" placeholder="One principle per line. What will they always stand for?"></textarea>
               </label>
-              <p id="soul-help" class="device-note">These are their personality, values and boundaries. Soul is distinct from stored memories and technical settings.</p>
+              <p id="soul-help" class="device-note">These are their personality, values and boundaries. Concise guidance makes responses faster. Soul is distinct from stored memories and technical settings.</p>
+              <p id="soul-limit-note" class="device-note" hidden>Legacy Soul exceeds the new limits. The original is preserved; Talk uses bounded excerpts. Shorten it before saving edits to the Soul.</p>
             </section>
             <div class="button-group editor-actions">
               <button type="submit" class="button button-primary" id="save-character">Save character</button>

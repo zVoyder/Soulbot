@@ -791,7 +791,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         Some(character) => {
             let language_instruction=preferred_language.map(|lang|format!("Your default conversation language is {}. Answer in that language unless explicitly asked otherwise.",lang.qwen))
                 .unwrap_or_else(||"Answer in the speaker’s language.".into());
-            format!("You are {}. {} Character guidance: {}", character.name_for_talk(),language_instruction,character.soul)
+            format!("You are {}. {} Character guidance: {}", character.name_for_talk(),language_instruction,soulbot_core::profiles::soul_for_runtime(&character.soul))
         },
         None => development_text("SOULBOT_SOUL")
             .unwrap_or_else(|| "You are Soulbot, a local voice assistant.".into()),

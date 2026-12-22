@@ -886,3 +886,5 @@ body { min-width:0; }
 /* Destructive character action stays visibly distinct from ordinary edits. */
 .button.button-danger{color:#f3a5a9;border-color:#824c51;}
 .button.button-danger:not(:disabled):hover{background:#41262a;border-color:#f3a5a9;}
+
+#soul-description-count[data-error=true],#soul-pillars-count[data-error=true],#soul-limit-note{color:#f3a5a9;}
