@@ -220,3 +220,25 @@ fn formatted_multiline_model_reply_is_speakable_without_losing_human_visible_tex
     coordinator.talk_streaming(&runtime,"stream",&wave(),"",|_,_|{},&mut |_,_|Ok(())).unwrap();
     assert!(runtime.0.lock().unwrap().iter().all(|text|!text.chars().any(char::is_control)));
 }
+
+#[test]
+fn full_call_keeps_older_relevant_exchanges_and_checkpoints_confirmed_output(){
+    struct Conversation { next:Mutex<String>, prompt:Mutex<Vec<ChatMessage>> }
+    impl TalkRuntime for Conversation {
+        fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok(self.next.lock().unwrap().clone())}
+        fn reply(&self,p:&[ChatMessage],_:&AtomicBool)->Result<String,String>{*self.prompt.lock().unwrap()=p.to_vec();Ok("A reply".into())}
+        fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{Ok(wave())}
+    }
+    let c=TalkCoordinator::new();let runtime=Conversation{next:Mutex::new("The secret project is Starforge.".into()),prompt:Mutex::new(vec![])};
+    c.talk(&runtime,"first",&wave(),"",|_,_|{}).unwrap();c.output_finished("first");
+    for i in 0..15{
+        *runtime.next.lock().unwrap()="A later unrelated exchange. ".repeat(20);
+        let id=format!("turn-{i}");c.talk(&runtime,&id,&wave(),"",|_,_|{}).unwrap();c.output_finished(&id);
+    }
+    let checkpoint=c.conversation_checkpoint().unwrap();assert_eq!(checkpoint.covered,32);
+    *runtime.next.lock().unwrap()="Remind me about Starforge.".into();
+    c.talk(&runtime,"last",&wave(),"",|_,_|{}).unwrap();
+    assert!(runtime.prompt.lock().unwrap().iter().any(|m|m.content.contains("secret project is Starforge")));
+    c.interrupt("last");let closed=c.finish_conversation().unwrap();assert_eq!(closed.covered,33);assert!(closed.semantic_input.contains("Remind me about Starforge"));
+    assert!(c.finish_conversation().is_none());
+}

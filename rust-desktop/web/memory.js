@@ -41,11 +41,12 @@
     if(inactive) inactive.hidden=!visible||selected!=='';
     const enabled=available && !!current?.enabled;
     const notes=available&&Array.isArray(current?.notes)?current.notes:[];
-    consent.textContent=enabled?'Disable Memory and delete notes':'Enable Memory';
+    const conversations=available&&Array.isArray(current?.conversations)?current.conversations:[];
+    consent.textContent=enabled?'Disable Memory and delete saved memories':'Enable Memory';
     consent.disabled=!available||working;
     for(const field of [label,summary,save,cancel])field.disabled=!enabled||working;
     cancel.hidden=!editing;
-    clear.disabled=!available||working||(!notes.length&&!personCount)||typeof api.memoryClear!=='function';
+    clear.disabled=!available||working||(!notes.length&&!personCount&&!conversations.length)||typeof api.memoryClear!=='function';
     list.replaceChildren();
     for(const note of notes){
       if(typeof note?.label!=='string'||typeof note?.summary!=='string')continue;
@@ -67,6 +68,22 @@
         void action(id=>api.memoryForget({personaId:id,label:note.label}),'Memory note deleted.');
       });
       actions.append(edit,remove);row.append(heading,caption,actions);list.append(row);
+    }
+    if(conversations.length){
+      const section=document.createElement('li');const title=document.createElement('strong');title.textContent='Conversation summaries';section.append(title);list.append(section);
+    }
+    for(const entry of conversations){
+      if(typeof entry?.session!=='string'||typeof entry?.summary!=='string')continue;
+      const row=document.createElement('li');const heading=document.createElement('strong');
+      const when=Number.isFinite(entry.updatedAt)?new Date(entry.updatedAt*1000).toLocaleString():'';
+      heading.textContent=when?`Conversation • ${when}`:'Conversation';
+      const caption=document.createElement('p');caption.textContent=entry.summary;
+      const detail=document.createElement('small');detail.textContent=`${entry.semantic?'Local summary':'Local extractive summary'} • ${entry.covered} messages`;
+      const actions=document.createElement('div');actions.className='button-group';
+      const remove=document.createElement('button');remove.type='button';remove.textContent='Delete';remove.className='button button-secondary button-small';
+      remove.disabled=working||!enabled||typeof api.memoryForgetConversation!=='function';
+      remove.addEventListener('click',()=>{if(window.confirm?.('Delete this conversation summary?')!==true)return;void action(id=>api.memoryForgetConversation({personaId:id,session:entry.session}),'Conversation summary deleted.');});
+      actions.append(remove);row.append(heading,caption,detail,actions);list.append(row);
     }
   }
   async function refresh(){
@@ -92,10 +109,10 @@
   consent.addEventListener('click',()=>{
     if(!current)return;
     const enable=!current.enabled;
-    if(!enable&&window.confirm?.('Turn off Memory and permanently delete this character’s local Memory notes?')!==true)return;
+    if(!enable&&window.confirm?.('Turn off Memory and permanently delete this character’s local notes and conversation summaries?')!==true)return;
     void action(id=>api.memoryConsent({personaId:id,enabled:enable}),enable
       ?'Memory is enabled. Add notes you want this character to remember.'
-      :'Memory is off and this character’s local notes were deleted.');
+      :'Memory is off and this character’s local notes and summaries were deleted.');
   });
   form.addEventListener('submit',event=>{
     event.preventDefault();
@@ -108,7 +125,7 @@
   cancel.addEventListener('click',()=>{cleanDraft();render();notice('');});
   clear.addEventListener('click',()=>{
     if(!current||clear.disabled)return;
-    if(window.confirm?.('Delete all Memory for this character, including manual notes, aliases and learned facts? History and other characters will not change.')!==true)return;
+    if(window.confirm?.('Delete all Memory for this character, including conversation summaries, manual notes, aliases and learned facts? History and other characters will not change.')!==true)return;
     void action(id=>api.memoryClear({personaId:id}),'Memory cleared for this character.');
   });
   window.addEventListener('soulbot:character-editor-changed',()=>{
@@ -116,7 +133,7 @@
   });
   window.addEventListener('soulbot:character-core-view',()=>{
     render();
-    if(selectedView()==='memory'&&current?.personaId!==selectedId())void refresh();
+    if(selectedView()==='memory')void refresh();
   });
   document.querySelector('[data-screen="characters"]')?.addEventListener('click',()=>{void refresh();});
   window.addEventListener('soulbot:characters-updated',()=>{

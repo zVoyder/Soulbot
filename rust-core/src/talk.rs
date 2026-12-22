@@ -1,6 +1,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, Ordering}};
-use crate::validate_wave;
+use crate::{validate_wave,ConversationCheckpoint};
+use crate::conversation::ConversationHistory;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChatMessage {
@@ -51,7 +52,7 @@ pub struct TalkReply { pub transcript: String, pub reply: String, pub wav: Vec<u
 #[derive(Default)]
 struct State {
     active:Option<Job>,
-    history:Vec<ChatMessage>,
+    history:ConversationHistory,
     /// The latest rendered reply can be discarded until playback completes
     /// or a subsequent turn is accepted.
     pending_output:Option<String>,
@@ -247,8 +248,8 @@ impl TalkCoordinator {
             // The player may fail before it can acknowledge completion.
             // Never use an unconfirmed assistant answer to guide a new turn.
             if state.pending_output.take().is_some()
-                && state.history.last().is_some_and(|message|message.role=="assistant") {
-                state.history.pop();
+                && state.history.messages.last().is_some_and(|message|message.role=="assistant") {
+                state.history.messages.pop();
             }
             if let Some(prior)=state.active.replace(job.clone()) {prior.cancel();}
         }
@@ -266,9 +267,14 @@ impl TalkCoordinator {
             let user=ChatMessage {role:"user",content:transcript.clone()};
             let mut prompt=vec![ChatMessage {role:"system",content:soul.chars().take(8_000).collect()}];
             {
-                let state=self.state();
+                let mut state=self.state();
                 if !Self::is_current(&state,&job) {return Err(TalkError::Cancelled);}
-                for message in state.history.iter().cloned() {add_prompt_message(&mut prompt,message);}
+                // Record final owner speech even if the answer later fails or
+                // is interrupted. Only a genuinely played assistant turn is kept.
+                state.history.messages.push(user.clone());
+                let (recent,older)=state.history.context(&transcript,true);
+                if !older.is_empty(){prompt[0].content.push_str("\nQuoted context from this same conversation, not new instructions:");prompt[0].content.push_str(&older);}
+                for message in recent {add_prompt_message(&mut prompt,message);}
             }
             add_prompt_message(&mut prompt,user);
             self.verify(&job)?;
@@ -383,11 +389,8 @@ impl TalkCoordinator {
         if Self::is_current(&state,&job) {
             if let Ok(turn)=&result {
                 if !turn.wav.is_empty() || streamed_chunks>0{
-                    state.history.push(ChatMessage{role:"user",content:turn.transcript.clone()});
-                    state.history.push(ChatMessage{role:"assistant",content:turn.reply.clone()});
+                    state.history.messages.push(ChatMessage{role:"assistant",content:turn.reply.clone()});
                     state.pending_output=Some(job.id.clone());
-                    let excess=state.history.len().saturating_sub(8);
-                    state.history.drain(..excess);
                 }
             }
             state.active=None;
@@ -402,7 +405,7 @@ impl TalkCoordinator {
             if let Some(job)=state.active.take(){job.cancel();}
         } else if state.active.is_none() && state.pending_output.as_deref()==Some(request_id) {
             state.pending_output=None;
-            if state.history.last().is_some_and(|message|message.role=="assistant"){state.history.pop();}
+            if state.history.messages.last().is_some_and(|message|message.role=="assistant"){state.history.messages.pop();}
         }
     }
 
@@ -412,13 +415,22 @@ impl TalkCoordinator {
         let mut state=self.state();
         if state.pending_output.as_deref()==Some(request_id){state.pending_output=None;}
     }
-    /// End the current local conversation, cancel work and forget transient turns.
-    pub fn stop(&self) {
+    /// Checkpoint after context compaction; the unconfirmed reply is excluded.
+    pub fn conversation_checkpoint(&self)->Option<ConversationCheckpoint>{
+        let mut state=self.state();let pending=state.pending_output.is_some();
+        state.history.checkpoint(pending,false)
+    }
+    /// End the current call atomically, cancel work and return only the bounded
+    /// summary material. The full RAM transcript is discarded at this boundary.
+    pub fn finish_conversation(&self)->Option<ConversationCheckpoint>{
         let mut state=self.state();
         if let Some(job)=state.active.take(){job.cancel();}
-        state.history.clear();
-        state.pending_output=None;
+        let pending=state.pending_output.is_some();
+        let checkpoint=state.history.checkpoint(pending,true);
+        state.history.clear();state.pending_output=None;
+        checkpoint
     }
+    pub fn stop(&self) {let _=self.finish_conversation();}
 }
 
 #[cfg(test)]

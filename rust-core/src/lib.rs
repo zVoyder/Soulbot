@@ -6,6 +6,8 @@ pub mod qwen_install;
 #[cfg(all(feature = "catalogue", feature = "profiles"))]
 pub mod voice_clone;
 pub mod routing;
+mod conversation;
+pub use conversation::ConversationCheckpoint;
 mod talk;
 mod wave;
 

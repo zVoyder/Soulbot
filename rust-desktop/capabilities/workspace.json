@@ -45,6 +45,7 @@
     "allow-memory-set-consent",
     "allow-memory-save-note",
     "allow-memory-forget-note",
+    "allow-memory-forget-conversation",
     "allow-memory-clear",
     "allow-person-memory-snapshot",
     "allow-person-alias-save",

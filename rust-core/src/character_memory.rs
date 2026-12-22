@@ -110,6 +110,14 @@ impl Recall {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Familiarity { pub enabled:bool,pub known:bool,pub revision:i64 }
 
+/// Owner-local session summary authorization. Never valid for Discord.
+#[derive(Clone)]
+pub struct ConversationTicket {key:Key,revision:i64,session:String}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct ConversationMemory {pub session:String,pub summary:String,pub covered:usize,pub updated_at:i64,pub semantic:bool}
+const MAX_CONVERSATIONS:usize=4096;
+const MAX_CONVERSATION_SUMMARY:usize=1800;
+
 pub struct CharacterMemory {db:Connection}
 impl CharacterMemory {
     /// Caller supplies a trusted OS-user app-data path, not a remote link or an
@@ -148,6 +156,13 @@ impl CharacterMemory {
                PRIMARY KEY(persona,principal,bucket,label),
                FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
              ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS local_conversation_summaries(
+               persona TEXT NOT NULL,principal TEXT NOT NULL CHECK(principal='desktop-owner'),bucket TEXT NOT NULL CHECK(bucket='desktop'),
+               session TEXT NOT NULL,summary TEXT NOT NULL,covered INTEGER NOT NULL CHECK(covered>0),
+               semantic INTEGER NOT NULL CHECK(semantic IN(0,1)),updated_at INTEGER NOT NULL,
+               PRIMARY KEY(persona,principal,bucket,session),
+               FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS discord_voice_familiarity(
                persona TEXT NOT NULL,principal TEXT NOT NULL,bucket TEXT NOT NULL CHECK(bucket='personal'),
                enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),
@@ -174,6 +189,7 @@ impl CharacterMemory {
         if !enabled {
             tx.execute("DELETE FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3",
                 params![key.persona,key.principal,key.bucket])?;
+            tx.execute("DELETE FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3",params![key.persona,key.principal,key.bucket])?;
             // Revoking portable private consent also erases its separate
             // optional public first-contact marker. Retain a revision
             // tombstone so an old in-flight conversation cannot recreate it.
@@ -255,15 +271,67 @@ impl CharacterMemory {
     pub fn clear_desktop(&mut self, persona: &str) -> Result<usize, MemoryError> {
         let key = access(persona, Delivery::DesktopPrivate, Scope::DesktopOnly)?;
         let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let count = tx.execute(
+        let mut count = tx.execute(
             "DELETE FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3",
             params![key.persona,key.principal,key.bucket],
         )?;
+        count+=tx.execute("DELETE FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3",params![key.persona,key.principal,key.bucket])?;
         bump(&tx,&key)?;
         tx.commit()?;
         Ok(count)
     }
 
+    /// A local Talk session may save only after the exact desktop-owner Memory
+    /// consent revision has been captured. Session IDs are generated natively.
+    pub fn conversation_ticket(&mut self,persona:&str,session:&str)->Result<Option<ConversationTicket>,MemoryError>{
+        if !safe_id(session){return Err(MemoryError::InvalidInput)}
+        self.default_desktop_on(persona)?;
+        let key=access(persona,Delivery::DesktopPrivate,Scope::DesktopOnly)?;
+        Ok(revision(&self.db,&key)?.map(|revision|ConversationTicket{key,revision,session:session.into()}))
+    }
+    pub fn conversation_authorized(&self,ticket:&ConversationTicket)->Result<bool,MemoryError>{
+        Ok(revision(&self.db,&ticket.key)?==Some(ticket.revision))
+    }
+    /// Automatic call summaries have their own capacity and never overwrite
+    /// user-edited notes. Reject stale, revoked, or out-of-order work atomically.
+    pub fn save_conversation(&mut self,ticket:&ConversationTicket,covered:usize,summary:&str,semantic:bool)->Result<bool,MemoryError>{
+        let summary=summary.trim();
+        if covered==0||covered>i64::MAX as usize||summary.is_empty()||summary.len()>MAX_CONVERSATION_SUMMARY||summary.chars().any(|c|c.is_control()) {return Err(MemoryError::InvalidInput)}
+        let k=&ticket.key; let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if revision(&tx,k)?!=Some(ticket.revision){return Ok(false)}
+        let count:usize=tx.query_row("SELECT count(*) FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3 AND session<>?4",params![k.persona,k.principal,k.bucket,ticket.session],|r|r.get(0))?;
+        if count>=MAX_CONVERSATIONS{return Err(MemoryError::Capacity)}
+        let changed=tx.execute("INSERT INTO local_conversation_summaries(persona,principal,bucket,session,summary,covered,semantic,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch())
+            ON CONFLICT(persona,principal,bucket,session) DO UPDATE SET summary=excluded.summary,covered=excluded.covered,semantic=excluded.semantic,updated_at=excluded.updated_at
+            WHERE excluded.covered>local_conversation_summaries.covered OR (excluded.covered=local_conversation_summaries.covered AND excluded.semantic>local_conversation_summaries.semantic)",params![k.persona,k.principal,k.bucket,ticket.session,summary,covered,semantic])?!=0;
+        tx.commit()?;Ok(changed)
+    }
+    /// This read is only for local-owner review; portable/Discord memory never
+    /// enumerates these summaries. Explicit capacity is visible, not eviction.
+    pub fn conversations(&self,persona:&str)->Result<Vec<ConversationMemory>,MemoryError>{
+        let k=access(persona,Delivery::DesktopPrivate,Scope::DesktopOnly)?;
+        if revision(&self.db,&k)?.is_none(){return Ok(Vec::new())}
+        let mut query=self.db.prepare("SELECT session,summary,covered,updated_at,semantic FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3 ORDER BY updated_at DESC,session DESC")?;
+        let rows=query.query_map(params![k.persona,k.principal,k.bucket],|r|Ok(ConversationMemory{session:r.get(0)?,summary:r.get(1)?,covered:r.get(2)?,updated_at:r.get(3)?,semantic:r.get(4)?}))?;
+        Ok(rows.collect::<Result<Vec<_>,_>>()?)
+    }
+    pub fn recall_conversations(&self,ticket:&ConversationTicket,request:&str)->Result<Vec<ConversationMemory>,MemoryError>{
+        if !self.conversation_authorized(ticket)? {return Err(MemoryError::Unavailable)}
+        let terms=request.split(|c:char|!c.is_alphanumeric()).filter(|w|w.chars().count()>2).map(str::to_lowercase).take(16).collect::<std::collections::BTreeSet<_>>();
+        let mut candidates=self.conversations(&ticket.key.persona)?.into_iter().filter(|row|row.session!=ticket.session).map(|row|{
+            let lower=row.summary.to_lowercase();let score=terms.iter().filter(|word|lower.contains(word.as_str())).count();(score,row)
+        }).collect::<Vec<_>>();
+        candidates.sort_by_key(|(score,row)|(std::cmp::Reverse(*score),std::cmp::Reverse(row.updated_at)));
+        Ok(candidates.into_iter().take(3).map(|(_,row)|row).collect())
+    }
+    pub fn forget_conversation(&mut self,persona:&str,session:&str)->Result<bool,MemoryError>{
+        if !safe_id(session){return Err(MemoryError::InvalidInput)}
+        let k=access(persona,Delivery::DesktopPrivate,Scope::DesktopOnly)?;
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if revision(&tx,&k)?.is_none(){return Err(MemoryError::Unavailable)}
+        let removed=tx.execute("DELETE FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3 AND session=?4",params![k.persona,k.principal,k.bucket,session])?!=0;
+        if removed{bump(&tx,&k)?;}tx.commit()?;Ok(removed)
+    }
     /// Explicit confirmed user write only. Never saves a raw input or audio by
     /// default. A short typed note does not confer any action permission.
     pub fn save(&mut self,persona:&str,delivery:Delivery,scope:Scope,approved:ApprovedSummary<'_>)->Result<(),MemoryError>{
@@ -372,6 +440,28 @@ mod tests{
     fn private(account:u64,guild:u64,channel:u64)->Delivery{Delivery::DiscordEphemeral{account,guild,channel}}
     fn note(text:&str)->ApprovedSummary<'_>{ApprovedSummary{label:"style",summary:text}}
 
+    #[test]fn conversation_summary_is_separate_revision_fenced_and_monotonic(){
+        let mut store=db();let local=Delivery::DesktopPrivate;let scope=Scope::DesktopOnly;
+        let t=store.conversation_ticket("mario","call-1").unwrap().unwrap();
+        assert!(store.save_conversation(&t,2,"First summary",false).unwrap());
+        assert!(store.save_conversation(&t,3,"Later summary",false).unwrap());
+        assert!(!store.save_conversation(&t,2,"Stale",true).unwrap());
+        assert!(store.save_conversation(&t,3,"Semantic summary",true).unwrap());
+        assert!(!store.save_conversation(&t,3,"Fallback",false).unwrap());
+        assert_eq!(store.conversations("mario").unwrap()[0].summary,"Semantic summary");
+        assert!(store.review("mario",local,scope).unwrap().notes().is_empty());
+        assert!(store.conversations("other").unwrap().is_empty());
+        assert!(store.recall_conversations(&t,"summary").unwrap().is_empty());
+        let t2=store.conversation_ticket("mario","call-2").unwrap().unwrap();
+        assert_eq!(store.recall_conversations(&t2,"semantic").unwrap()[0].session,"call-1");
+        assert!(store.forget_conversation("mario","call-1").unwrap());
+        assert!(!store.save_conversation(&t,4,"Should not resurrect",true).unwrap());
+        assert!(!store.save_conversation(&t2,2,"Stale after forget",false).unwrap());
+        let t3=store.conversation_ticket("mario","call-3").unwrap().unwrap();
+        store.save_conversation(&t3,1,"Current",false).unwrap();store.clear_desktop("mario").unwrap();
+        assert!(store.conversations("mario").unwrap().is_empty());assert!(!store.save_conversation(&t3,2,"Stale after clear",true).unwrap());
+        store.set_consent("mario",local,scope,false).unwrap();assert!(store.conversation_ticket("mario","call-4").unwrap().is_none());
+    }
     #[test] fn default_local_memory_does_not_override_explicit_disabling_or_discord() {
         let mut store=db();
         let private=private(1,10,20);

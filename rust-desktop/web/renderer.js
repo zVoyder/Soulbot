@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const ui = Object.fromEntries([
   'microphone','output','device-note','talk','clear','mic-input-level','mic-signal','mic-sensitivity','mic-auto-sensitivity','mic-sensitivity-db','mic-test-meter','mic-test-level','mic-test-status','mic-test-toggle','noise-suppression','noise-suppression-status','call-sounds','status-pill','status-label',
-  'status-message','latency-breakdown','speech-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
+  'status-message','latency-breakdown','speech-engine-label','voice-engine-label','transcript-empty','transcript-list','talk-stage','voice-orb','talk-control-label',
   'mute-mic','mute-control-label','talk-captions-panel','talk-advanced','talk-status-summary',
   'workspace-shell','sidebar-toggle','talk-live-caption','live-caption-speaker','live-caption-text','caption-scroll','caption-follow',
   'local-profile','local-profile-avatar','local-profile-name',
@@ -989,7 +989,7 @@ async function start() {
   const contextType = window.AudioContext || window.webkitAudioContext;
   if (!contextType) { show('error','Audio capture is not available in this browser.'); return; }
   const token = ++generation;
-  starting = true;speechEngineNative=false;
+  starting = true;speechEngineNative=false;ui['voice-engine-label'].textContent='Voice synthesis: waiting for audio';
   show('warming','Requesting microphone access.');
   let context, stream, session;
   try {
@@ -1108,6 +1108,7 @@ const unsubChunks=api?.onAudioChunk?.(event=>{
   pumpStream(turn);
 });
 const unsubSpeechEngine=api?.onSpeechEngine?.(label=>{if((starting||capture)&&typeof label==='string'){speechEngineNative=label.startsWith('Qwen3-ASR Native');ui['speech-engine-label'].textContent='Speech recognition: '+label.slice(0,160);}});
+const unsubVoiceEngine=api?.onVoiceEngine?.(label=>{if((starting||capture)&&typeof label==='string')ui['voice-engine-label'].textContent='Voice synthesis: '+label.slice(0,160);});
 const unsubTrayStop = api?.onStopListening?.(() => {stopMicTest();stopAll();});
 window.addEventListener('soulbot:pause-talk', () => {
   if (capture || starting || active || playback) stopAll();

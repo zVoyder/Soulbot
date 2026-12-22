@@ -22,6 +22,7 @@ async function build(){
     ]},
     memory_clear:body=>current={...current,notes:[]},
     memory_forget_note:body=>current={...current,notes:current.notes.filter(note=>note.label!==body.label)},
+    memory_forget_conversation:body=>current={...current,conversations:current.conversations.filter(row=>row.session!==body.session)},
     capture_begin:()=>12,
   };
   const window=Object.assign(new EventTarget(),{confirm:()=>true,__TAURI__:{
@@ -72,4 +73,17 @@ test('capture has no per-session Memory payload; character changes load only tha
   await ticks();
   assert.match(el('memory-persona').textContent,/Rosa/);
   assert.equal(el('memory-notes').children.length,1);
+});
+
+test('conversation summaries appear separately and delete without touching manual notes',async()=>{
+  const shell=await build(),el=shell.byId;
+  shell.update({personaId:'mario',personaName:'Mario',enabled:true,notes:[{label:'manual',summary:'Keep this'}],conversations:[{session:'call-1',summary:'We discussed Starforge',covered:12,semantic:false}]});
+  await ticks();const list=el('memory-notes').children;
+  assert.equal(list.length,3);assert.equal(list[1].children[0].textContent,'Conversation summaries');
+  assert.equal(list[2].children[1].textContent,'We discussed Starforge');
+  assert.equal(list[2].children[3].children.length,1);
+  shell.window.confirm=()=>false;clicked(list[2].children[3].children[0]);await ticks();assert.equal(shell.calls.filter(c=>c[0]==='memory_forget_conversation').length,0);
+  shell.window.confirm=()=>true;clicked(list[2].children[3].children[0]);await ticks();
+  assert.deepEqual(JSON.parse(JSON.stringify(shell.calls.find(c=>c[0]==='memory_forget_conversation')[1])),{personaId:'mario',session:'call-1'});
+  assert.equal(el('memory-notes').children.length,1);assert.equal(el('memory-notes').children[0].children[1].textContent,'Keep this');
 });
