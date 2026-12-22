@@ -194,12 +194,13 @@ impl DiscordService {
         state.memory_live=Some(Arc::clone(&live));
         let store=Arc::clone(&self.state);
         executor.spawn(async move {
+            let voice_consent_path = memory.path.parent().map(|directory| directory.join("discord-voice-consent"));
             let adapter=Arc::new(DiscordMemory::new(
                 memory.path,memory.persona,Arc::clone(&runtime),Arc::from(character.soul.as_str()),
                 Arc::clone(&activity), Arc::clone(&live),
             ));
             let _activity=activity;
-            let result=run(approved,runtime,character,events,listen,&store,adapter).await;
+            let result=run(approved,runtime,character,events,listen,&store,adapter,voice_consent_path).await;
             live.store(false,Ordering::Release);
             if let Ok(mut state)=store.lock(){
                 let stopping=state.status.phase==DiscordPhase::Stopping;
@@ -247,7 +248,7 @@ impl ReplyEngine for LocalText {
 }
 async fn run(approved:HostScope,runtime:Arc<dyn TalkRuntime>,character:VoiceTurnConfig,
     events:Arc<dyn VoiceTurnEvents>,mut stop:watch::Receiver<bool>,status:&Mutex<State>,
-    adapter:Arc<DiscordMemory>) -> Result<(),DiscordFailure>
+    adapter:Arc<DiscordMemory>,voice_consent_path:Option<PathBuf>) -> Result<(),DiscordFailure>
 {
     let token=tokio::select!{
         biased;
@@ -275,6 +276,7 @@ async fn run(approved:HostScope,runtime:Arc<dyn TalkRuntime>,character:VoiceTurn
         }
     };
     drop(token); // Serenity owns a separate in-memory secret for the connection.
+    if let Some(path) = voice_consent_path { endpoint.set_voice_consent_store(path); }
     {
         let mut state=status.lock().map_err(|_|DiscordFailure::Internal)?;
         if state.status.phase==DiscordPhase::Stopping { return Ok(()); }

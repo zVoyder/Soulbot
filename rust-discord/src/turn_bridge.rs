@@ -470,7 +470,7 @@ pub async fn run(
                     if let Ok(Some(audio))=greeting.worker.take().unwrap().await{
                         if !greeting.cancelled.load(Ordering::Acquire)&&current.is_none()&&waiting.is_none()&&pending.is_empty()&&
                             playing.is_none()&&endpoint.greeting_allowed(&greeting.authorization,Instant::now()){
-                            if let Some(track)=endpoint.play(greeting.authorization.ticket.route,audio).await{
+                            if let Some(track)=endpoint.play_greeting(&greeting.authorization,audio).await{
                                 if endpoint.greeting_allowed(&greeting.authorization,Instant::now()){
                                     greeting_playing=Some(GreetingPlayback{authorization:greeting.authorization.clone(),track});
                                     events.stage(speaker,TalkStage::Speaking);

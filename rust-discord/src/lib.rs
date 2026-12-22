@@ -16,3 +16,6 @@ pub mod invite;
 
 #[cfg(feature = "voice")]
 mod social;
+
+#[cfg(feature = "voice")]
+mod voice_consent;
