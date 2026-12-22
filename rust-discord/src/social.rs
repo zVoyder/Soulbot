@@ -83,6 +83,17 @@ impl SocialState {
             room.epoch=room.epoch.saturating_add(1);
         }
     }
+    pub fn invalidate_scope(&mut self, route: VoiceRoute) {
+        if let Some(room) = self.room.as_mut().filter(|room| room.route == route) {
+            room.epoch = room.epoch.saturating_add(1);
+        }
+    }
+
+    pub fn solo_epoch(&self, route: VoiceRoute, account: Snowflake) -> Option<u64> {
+        self.room.as_ref().filter(|room| room.route == route &&
+            room.members.as_ref().is_some_and(|members| members.len() == 1 && members.contains(&account)))
+            .map(|room| room.epoch)
+    }
     pub fn single_member(&self,route:VoiceRoute,account:Snowflake)->bool{
         self.room.as_ref().is_some_and(|r|r.route==route&&r.members.as_ref().is_some_and(|m|m.len()==1&&m.contains(&account)))
     }

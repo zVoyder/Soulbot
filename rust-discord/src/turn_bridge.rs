@@ -209,11 +209,16 @@ impl BlockBuffer<'_>{
 struct Authorization {
     frame: Arc<VoiceFrame>,
     cancelled: Arc<AtomicBool>,
+    solo_only: Arc<AtomicBool>,
 }
 
 impl Authorization {
     fn allowed(&self) -> bool {
-        !self.cancelled.load(Ordering::Acquire) && self.frame.consent_now() != VoiceConsent::None
+        !self.cancelled.load(Ordering::Acquire) && if self.solo_only.load(Ordering::Acquire) {
+            self.frame.solo_peer_now()
+        } else {
+            self.frame.consent_now() != VoiceConsent::None
+        }
     }
 
     fn cancel(&self) {
@@ -366,9 +371,8 @@ fn evaluate(
         return None;
     }
     events.transcript(&authorization.frame, &transcript);
-    if !addressed(&config.character_name,&transcript) &&
-        !(recent.is_some()&&reciprocal(&transcript)) {
-        return None;
+    if !(addressed(&config.character_name,&transcript) || recent.is_some() && reciprocal(&transcript)) {
+        authorization.solo_only.store(true,Ordering::Release);
     }
     if !authorization.allowed() {
         return None;
@@ -524,7 +528,8 @@ pub async fn run(
                             let speaker=job.authorization.frame.speaker;
                             let (track,ended,duration)=prepared_track(block);
                             let started=tokio::time::timeout(Duration::from_millis(20),
-                                endpoint.play_authorized(&job.authorization.frame,&job.authorization.cancelled,job.uses_recent,track)).await;
+                                endpoint.play_authorized(&job.authorization.frame,&job.authorization.cancelled,job.uses_recent,
+                                     job.authorization.solo_only.load(Ordering::Acquire),track)).await;
                             if let Ok(Some(track))=started{
                                 if job.authorization.allowed()&&(!job.uses_recent||endpoint.reciprocal_allowed(job.authorization.frame.route(),speaker)){
                                     playing=Some(Playback{authorization:job.authorization.clone(),track,uses_recent:job.uses_recent,ended,deadline:Instant::now()+duration+Duration::from_secs(3)});
@@ -560,7 +565,7 @@ pub async fn run(
                         stop_greeting(&mut greeting_playing,&*events);
                         let active_route = voice.route();
                         let speaker = voice.speaker;
-                        let authorization = Authorization { frame: voice, cancelled: Arc::new(AtomicBool::new(false)) };
+                        let authorization = Authorization { frame: voice, cancelled: Arc::new(AtomicBool::new(false)), solo_only:Arc::new(AtomicBool::new(false)) };
                         let recent = recent.as_ref().filter(|history| history.route == active_route && history.user == speaker
                             && endpoint.reciprocal_allowed(active_route,speaker)
                             && history.consent.consent_now()!=VoiceConsent::None
@@ -673,6 +678,7 @@ mod tests {
             Authorization {
                 frame,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                solo_only: Arc::new(AtomicBool::new(false)),
             },
             disconnect,
         )
@@ -814,6 +820,35 @@ mod tests {
         assert_eq!(turn.reply, "Benissimo");
         assert_eq!(step.load(Ordering::Acquire), 3);
         assert_eq!(events.0.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn verified_solo_speaker_can_reply_without_a_wake_name() {
+        let (frame, _, _) = crate::voice::test_frame_with_roster(true);
+        let auth = Authorization { frame, cancelled:Default::default(), solo_only:Default::default() };
+        let step = Arc::new(AtomicUsize::new(0));
+        let turn = run_mock(Engines { said:"Come va?",stage:step.clone(),stt:None,model:None },
+            auth.clone(), Arc::new(RecordingEvents::default())).unwrap();
+        assert_eq!(turn.reply,"Benissimo");
+        assert!(auth.solo_only.load(Ordering::Acquire));
+        assert_eq!(step.load(Ordering::Acquire),3);
+    }
+
+    #[test]
+    fn a_new_room_member_before_or_during_solo_reply_closes_the_gate() {
+        for during_model in [false,true] {
+            let (frame, _, join) = crate::voice::test_frame_with_roster(true);
+            let auth = Authorization { frame, cancelled:Default::default(), solo_only:Default::default() };
+            let step = Arc::new(AtomicUsize::new(0));
+            let (stt,model):(Option<Hook>,Option<Hook>) = if during_model {
+                (None,Some(Box::new(move |_| join())))
+            } else {
+                (Some(Box::new(move |_| join())),None)
+            };
+            assert!(run_mock(Engines { said:"Come va?",stage:step.clone(),stt,model },
+                auth,Arc::new(RecordingEvents::default())).is_none());
+            assert_eq!(step.load(Ordering::Acquire),if during_model {2} else {1});
+        }
     }
 
     #[test]
