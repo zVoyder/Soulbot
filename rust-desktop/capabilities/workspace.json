@@ -11,6 +11,8 @@
     "allow-local-identity",
     "allow-capture-begin",
     "allow-capture-cancel-pending",
+    "allow-companion-prepare",
+    "allow-companion-cancel",
     "allow-capture-end",
     "allow-talk-interrupt",
     "allow-talk-output-finished",

@@ -202,17 +202,46 @@ function feedbackLatency(turn, session) {
   ui['status-message'].textContent = `Speaking · First audio ${(elapsed / 1000).toFixed(2)} s after speech.`;
 }
 const stages = {
-  idle: 'Idle', warming: 'Starting', listening: 'Listening', recording: 'Recording', muted:'Muted',
+  idle: 'Idle', preparing:'Loading companion', ready:'Companion ready', 'prepare-error':'Companion unavailable', warming: 'Starting', listening: 'Listening', recording: 'Recording', muted:'Muted',
   transcribing: 'Transcribing', thinking: 'Thinking', synthesizing: 'Synthesizing',
   speaking: 'Speaking', error: 'Error',
 };
 
 let capture, active, playback, generation = 0, starting = false, outputRevision = 0;
 let speechEngineNative=false;
+const supportsCompanion=typeof api?.companionPrepare==='function'&&typeof api?.companionCancel==='function';
+let companionPhase=supportsCompanion?'cold':'ready',companionNonce=null,workspaceTalk=true,prewarmTimer=null;
+let prewarmSequence=0;
+function cancelCompanion(){
+  if(prewarmTimer!==null){clearTimeout(prewarmTimer);prewarmTimer=null;}
+  const nonce=companionNonce;companionNonce=null;companionPhase=supportsCompanion?'cold':'ready';
+  if(nonce)void api.companionCancel({nonce}).catch(()=>undefined);
+}
+async function prepareCompanion(){
+  if(!supportsCompanion||!workspaceTalk||starting||capture||active||playback||companionPhase==='loading'||companionPhase==='ready')return;
+  cancelCompanion();
+  const nonce='prewarm-'+(typeof crypto?.randomUUID==='function'?crypto.randomUUID():Date.now().toString(36)+'-'+(++prewarmSequence));
+  companionNonce=nonce;companionPhase='loading';
+  show('preparing','Loading companion… Microphone off.');
+  try{
+    const message=await api.companionPrepare({nonce,speechLanguage:speechLanguage==='auto'?null:speechLanguage});
+    if(companionNonce!==nonce||!workspaceTalk||starting||capture)return;
+    companionPhase='ready';
+    show('ready',typeof message==='string'?message:'Companion ready. Microphone off.');
+  }catch(error){
+    if(companionNonce!==nonce||!workspaceTalk)return;
+    companionPhase='error';show('prepare-error',errorMessage(error));
+  }
+}
+function refreshCompanion(){
+  cancelCompanion();
+  if(workspaceTalk&&!starting&&!capture&&!active&&!playback)void prepareCompanion();
+}
+
 
 const stageSummary={
-  idle:'Ready when you are.',warming:'Getting ready…',listening:'Listening to you.',recording:'Go ahead, I’m listening.',
-  transcribing:'Understanding your words…',thinking:'Thinking about it…',synthesizing:'Finding my voice…',
+  idle:'Microphone off.',preparing:'Loading companion...',ready:'Companion ready.',warming:'Getting ready…',listening:'Listening to you.',recording:'Go ahead, I’m listening.',
+  transcribing:'Understanding your words…',thinking:'Thinking about it…',synthesizing:'Generating speech...',
   speaking:'Speaking',muted:'Microphone muted.',
 };
 const captionsVisible=true;
@@ -231,15 +260,16 @@ function show(stage, message) {
   ui['status-message'].textContent = message;
   ui['talk-stage'].dataset.stage=stage;
   ui['talk-stage'].dataset.muted=String(!!capture?.muted);
-  ui['talk-status-summary'].textContent=stage==='error'?message:stageSummary[stage]||message;
-  if(['idle','error','muted','warming','thinking','transcribing','synthesizing'].includes(stage)) setVoiceLevel(0);
+  ui['talk-status-summary'].textContent=['error','prepare-error'].includes(stage)?message:stageSummary[stage]||message;
+  if(['idle','error','prepare-error','preparing','ready','muted','warming','thinking','transcribing','synthesizing'].includes(stage)) setVoiceLevel(0);
   if(stage==='error')ui['talk-advanced'].open=true;
   const callActive=!!(starting||capture||active||playback);
-  ui.talk.disabled=!callActive&&(!api?.talk||!media?.getUserMedia);
+  ui.talk.disabled=!callActive&&(!api?.talk||!media?.getUserMedia||companionPhase==='loading');
   ui.talk.dataset.callActive=String(callActive);
-  ui.talk.setAttribute('aria-label',callActive?'End call':'Start call');
-  ui.talk.title=callActive?'End call':'Start call';
-  ui['talk-control-label'].textContent=callActive?'End call':'Start call';
+  const control=callActive?'End call':companionPhase==='loading'?'Loading…':companionPhase==='error'?'Retry companion':companionPhase==='cold'?'Prepare companion':'Start call';
+  ui.talk.setAttribute('aria-label',control);
+  ui.talk.title=control;
+  ui['talk-control-label'].textContent=control;
   ui['mic-signal'].hidden=!capture;
   if(!capture||capture.muted)ui['mic-input-level'].value=0;
   ui['mute-mic'].disabled=!capture;
@@ -344,7 +374,11 @@ function renderOwner(identity){
 }
 window.addEventListener('soulbot:workspace-page',event=>{
   if(event.detail?.screen!=='settings')stopMicTest();
+  workspaceTalk=event.detail?.screen==='talk';
+  if(workspaceTalk){if(!capture&&!starting)void prepareCompanion();}
+  else cancelCompanion();
 });
+window.addEventListener('soulbot:characters-updated',()=>{if(workspaceTalk&&!capture&&!starting)refreshCompanion();});
 renderOwner(null);
 if(typeof api?.localIdentity==='function')void Promise.resolve(api.localIdentity()).then(renderOwner).catch(()=>undefined);
 
@@ -450,7 +484,8 @@ function dispose(session) {
   if (session.context.state !== 'closed') void session.context.close().catch(() => undefined);
 }
 
-function stopAll() {
+function stopAll(rewarm=false) {
+  cancelCompanion();
   generation += 1;
   starting = false;
   const prior = capture;
@@ -458,10 +493,19 @@ function stopAll() {
   capture = undefined;
   stopTurn(true, prior);
   dispose(prior);
-  void api?.disarmCapture?.().catch(() => undefined);
+  const disarmed=api?.disarmCapture?.().catch(() => undefined);
   clearTranscript();
   show('idle', 'Microphone off.');
   if(hadCall)playCallCue('end');
+  // Give the bounded local memory summarizer its existing 8-second budget.
+  // A user may explicitly prepare sooner; then the native worker is cancelled.
+  if(rewarm&&supportsCompanion&&workspaceTalk){
+    void Promise.resolve(disarmed).then(()=>{
+      if(workspaceTalk&&!capture&&!starting&&companionPhase==='cold'){
+        prewarmTimer=setTimeout(()=>{prewarmTimer=null;void prepareCompanion();},8250);
+      }
+    });
+  }
 }
 
 function wavFromChunks(chunks, fromRate) {
@@ -986,11 +1030,12 @@ function captureFrame(session, input) {
 
 async function start() {
   if (!api?.talk || !media?.getUserMedia || starting || capture) return;
+  if(supportsCompanion&&companionPhase!=='ready'){void prepareCompanion();return;}
   const contextType = window.AudioContext || window.webkitAudioContext;
   if (!contextType) { show('error','Audio capture is not available in this browser.'); return; }
   const token = ++generation;
   starting = true;speechEngineNative=false;ui['voice-engine-label'].textContent='Voice synthesis: waiting for audio';
-  show('warming','Requesting microphone access.');
+  show('warming','Preparing companion for call. Microphone still off.');
   let context, stream, session;
   try {
     context = new contextType();
@@ -999,6 +1044,8 @@ async function start() {
     const audio=selectedAudioConstraints();
     await api.armCapture?.(speechLanguage==='auto'?null:speechLanguage);
     if (token !== generation) { void context.close().catch(() => undefined); return; }
+    if(supportsCompanion){companionNonce=null;companionPhase='cold';}
+    show('warming','Requesting microphone access.');
     stream = await media.getUserMedia({ audio, video:false });
     if (token !== generation) { dispose({context,stream}); return; }
     await resumed;
@@ -1036,6 +1083,7 @@ async function start() {
     void api?.disarmCapture?.().catch(() => undefined);
     capture = undefined;
     starting = false;
+    if(supportsCompanion){cancelCompanion();companionPhase='error';}
     if (error?.name === 'OverconstrainedError' || error?.name === 'NotFoundError') {
       ui.microphone.value = 'default';
       saveSelection('microphone','default');
@@ -1044,7 +1092,7 @@ async function start() {
   }
 }
 
-ui.talk.addEventListener('click',()=>{if(starting||capture||active||playback)stopAll();else void start();});
+ui.talk.addEventListener('click',()=>{if(starting||capture||active||playback)stopAll(true);else void start();});
 ui['mute-mic'].addEventListener('click',toggleMute);
 ui['caption-scroll'].addEventListener('scroll',updateCaptionScroll,{passive:true});
 for(const type of ['wheel','touchstart','pointerdown','keydown'])ui['caption-scroll'].addEventListener(type,()=>{captionAutoUntil=0;},{passive:true});
@@ -1111,15 +1159,26 @@ const unsubSpeechEngine=api?.onSpeechEngine?.(label=>{if((starting||capture)&&ty
 const unsubVoiceEngine=api?.onVoiceEngine?.(label=>{if((starting||capture)&&typeof label==='string')ui['voice-engine-label'].textContent='Voice synthesis: '+label.slice(0,160);});
 const unsubTrayStop = api?.onStopListening?.(() => {stopMicTest();stopAll();});
 window.addEventListener('soulbot:pause-talk', () => {
+  cancelCompanion();
   if (capture || starting || active || playback) stopAll();
 });
+const unsubModelWarm=api?.onModelUpdate?.(item=>{
+  if(!supportsCompanion||!workspaceTalk||capture||starting||active||playback)return;
+  if(item?.status==='installed'){cancelCompanion();prewarmTimer=setTimeout(()=>{prewarmTimer=null;void prepareCompanion();},150);}
+  else if(item?.status==='downloading'&&companionPhase!=='cold'){
+    cancelCompanion();show('idle','Preparing is paused while Packages download.');
+  }
+});
+document.addEventListener?.('visibilitychange',()=>{if(document.hidden)cancelCompanion();else if(workspaceTalk&&!capture&&!starting)void prepareCompanion();});
 window.addEventListener('pagehide', () => {
   stopMicTest();stopAll();
   if (typeof unsub === 'function') unsub();
   if (typeof unsubTrayStop === 'function') unsubTrayStop();
   if (typeof unsubChunks === 'function') unsubChunks();
   if (typeof unsubSpeechEngine === 'function') unsubSpeechEngine();
+  if (typeof unsubModelWarm === 'function') unsubModelWarm();
 }, {once:true});
 show(!api?.talk ? 'error' : 'idle', !api?.talk ? 'Desktop bridge unavailable. Open this panel through the Soulbot desktop host.' : 'Microphone off.');
 void refreshDevices().catch(() => undefined);
+if(supportsCompanion)void prepareCompanion();
 

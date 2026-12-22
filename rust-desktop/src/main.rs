@@ -8,6 +8,8 @@ use bundled_engines::EnginePaths;
 mod library;
 mod qwen_speech;
 mod desktop_memory;
+mod companion_cache;
+use companion_cache::{CompanionCache,WarmKey};
 mod memory_views;
 mod windows_identity;
 #[cfg(feature = "discord")]
@@ -56,6 +58,9 @@ struct Desktop {
     studio_capture:Mutex<Option<StudioCapture>>,
     studio_preview_audio:AtomicBool,
     runtime: Mutex<Option<ActiveRuntime>>,
+    companion:Mutex<CompanionCache<ActiveRuntime>>,
+    companion_serial:Arc<Mutex<()>>,
+    host_initializing:AtomicBool,
     library: Arc<Library>,
     archive: Arc<DesktopArchive>,
     memory: Arc<DesktopMemory>,
@@ -92,6 +97,9 @@ impl Desktop {
             studio_capture:Mutex::new(None),
             studio_preview_audio:AtomicBool::new(false),
             runtime: Mutex::new(None),
+            companion:Mutex::new(CompanionCache::default()),
+            companion_serial:Arc::new(Mutex::new(())),
+            host_initializing:AtomicBool::new(false),
             library: Arc::new(library),
             archive: Arc::new(archive),
             memory: Arc::new(memory),
@@ -111,6 +119,25 @@ impl Desktop {
             .unwrap_or_else(|error| error.into_inner())
     }
 
+    fn cancel_companion(&self,nonce:Option<&str>){
+        self.companion.lock().unwrap_or_else(|e|e.into_inner()).cancel(nonce);
+    }
+    fn companion_host_conflict(&self)->bool{
+        if self.host_initializing.load(Ordering::Acquire){return true;}
+        #[cfg(feature="discord")]
+        if self.discord.is_hosting(){return true;}
+        false
+    }
+    fn companion_plan(&self,fallback:Option<SpeechLanguage>)->Result<(WarmKey,Option<Profile>,Option<SpeechLanguage>),String>{
+        let epoch=self.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
+        let profile=self.library.active();
+        let language=match profile.as_ref().and_then(|p|p.language.as_deref()){
+            Some(value)=>local_speech_language(Some(value))?,
+            None=>fallback,
+        };
+        let key=WarmKey{epoch:*epoch,language:language.map(|l|l.native),packages:self.library.companion_package_signature()};
+        Ok((key,profile,language))
+    }
     fn cancel_caption(&self,capture_id:Option<u64>){
         let mut job=self.preview.lock().unwrap_or_else(|e|e.into_inner());
         if job.as_ref().is_some_and(|j|capture_id.is_none_or(|id|id==j.capture_id)){
@@ -122,6 +149,7 @@ impl Desktop {
         if lease.is_some_and(|id| id == 0 || id != self.active_capture.load(Ordering::SeqCst)) {
             return Ok(());
         }
+        self.cancel_companion(None);
         if let Some(pending)=self.pending_capture.lock().unwrap_or_else(|e|e.into_inner()).take(){
             pending.cancel.store(true,Ordering::Release);
         }
@@ -150,7 +178,10 @@ impl Desktop {
                         if let Ok(mut slot)=self.summary_cancel.lock(){
                             if let Some(old)=slot.replace(Arc::clone(&cancel)){old.store(true,Ordering::Release);}
                         }
+                        let serial=Arc::clone(&self.companion_serial);
                         tauri::async_runtime::spawn_blocking(move||{
+                            if cancel.load(Ordering::Acquire){return;}
+                            let Ok(_serial)=serial.lock() else{return;};
                             if cancel.load(Ordering::Acquire)||active.load(Ordering::Acquire)!=0||!memory.conversation_authorized(&ticket){return;}
                             let signal=Arc::clone(&cancel);let watcher_active=Arc::clone(&active);
                             let finished=Arc::new(AtomicBool::new(false));let done=Arc::clone(&finished);
@@ -596,6 +627,18 @@ impl DesktopVoiceRuntime {
         } else { self.library.resolve(id,ModelKind::Llm,cancel)?.primary_model };
         Ok(LlamaConfig{executable:self.llama_path.clone(),accelerated_executable:self.llama_accelerated.clone(),model,model_id:id.into(),context_size:Some(8192),thinking:false})
     }
+    fn companion_ready_note(&self)->String{
+        let mut note=String::from("Companion ready. Microphone off.");
+        if matches!(&self.voice,VoiceSynthesis::Pocket(_)|VoiceSynthesis::Piper(_)){
+            note.push_str(" This voice initializes for each reply.");
+        }else if matches!(&self.voice,VoiceSynthesis::LlamaClone(_)|VoiceSynthesis::Clone{..}){
+            note.push_str(" Voice clone conditioning is still performed per reply.");
+        }
+        if matches!(&self.transcriber,Transcriber::Whisper(_)){
+            note.push_str(" Whisper CLI initializes per utterance.");
+        }
+        note
+    }
     fn warm(&self,cancel:&AtomicBool)->Result<(),String>{
         let warm_asr=||->Result<(),String>{
             match &self.transcriber{
@@ -901,10 +944,81 @@ async fn local_identity(window:WebviewWindow)->Result<windows_identity::WindowsI
         .await.map_err(|_|"Windows account information is unavailable.".to_owned())
 }
 #[tauri::command]
+async fn companion_prepare(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String,speech_language:Option<String>)->Result<String,String>{
+    require_main(&window)?;
+    if !valid_request_id(&nonce)||!nonce.starts_with("prewarm-"){return Err("Invalid companion preparation request.".into());}
+    if desktop.companion_host_conflict(){return Err("Stop Discord hosting before preparing local Talk.".into());}
+    let fallback=local_speech_language(speech_language.as_deref())?;
+    let (key,character,speech_language)=desktop.companion_plan(fallback)?;
+    let ticket={
+        // Same lock order as capture_begin: no idle preparation can start when a
+        // real capture or auxiliary microphone lease has claimed the runtime.
+        let runtime=desktop.runtime_slot();
+        let pending=desktop.pending_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+        let studio=desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?;
+        if runtime.is_some()||pending.is_some()||studio.is_some()||desktop.companion_host_conflict(){
+            return Err("Stop Talk, recording or Discord hosting first.".into());
+        }
+        let mut cache=desktop.companion.lock().map_err(|_|"Companion state is unavailable.")?;
+        if let Some(runtime)=cache.ready_for(&key){
+            let note=runtime.engine.companion_ready_note();
+            cache.rename_ready(&key,nonce);
+            return Ok(note);
+        }
+        cache.begin(key.clone(),nonce)
+    };
+    let activity=match desktop.protect_activity(){Ok(x)=>Arc::new(x),Err(e)=>{desktop.companion.lock().unwrap_or_else(|x|x.into_inner()).fail(&ticket);return Err(e);}};
+    // Optional summary refinement must not compete with the newly requested
+    // foreground engine setup. Its extractive checkpoint is already durable.
+    if let Ok(mut slot)=desktop.summary_cancel.lock(){if let Some(cancel)=slot.take(){cancel.store(true,Ordering::Release);}}
+    let library=Arc::clone(&desktop.library);
+    let resources=desktop.engine_resources.clone();
+    let serial=Arc::clone(&desktop.companion_serial);
+    let worker_ticket=ticket.clone();
+    let result=tauri::async_runtime::spawn_blocking(move||->Result<ActiveRuntime,String>{
+        let _serial=serial.lock().map_err(|_|"Companion preparation unavailable.")?;
+        let cancel=Arc::clone(&worker_ticket.cancel);
+        if cancel.load(Ordering::Acquire){return Err("Companion preparation cancelled.".into());}
+        let (done,wait)=std::sync::mpsc::channel::<()>();
+        let signal=Arc::clone(&cancel);
+        let watchdog=std::thread::spawn(move||{
+            if matches!(wait.recv_timeout(std::time::Duration::from_secs(120)),Err(std::sync::mpsc::RecvTimeoutError::Timeout)){signal.store(true,Ordering::Release);}
+        });
+        let result=(||->Result<ActiveRuntime,String>{
+            let mut runtime=configured_runtime(library,character,speech_language,&cancel,activity,resources)?;
+            runtime.warm_cancel=Arc::clone(&cancel);
+            runtime.engine.warm(&cancel)?;
+            if cancel.load(Ordering::Acquire){return Err("Companion preparation cancelled or timed out.".into());}
+            Ok(runtime)
+        })();
+        let _=done.send(());let _=watchdog.join();
+        result
+    }).await.map_err(|_|"Companion preparation stopped.".to_owned()).and_then(|value|value);
+    let current=desktop.companion_plan(fallback).map(|p|p.0);
+    let mut cache=desktop.companion.lock().map_err(|_|"Companion state is unavailable.")?;
+    match result{
+        Ok(runtime) if current.as_ref().is_ok_and(|value|value==&key)&&!desktop.companion_host_conflict()=>{
+            let note=runtime.engine.companion_ready_note();
+            if cache.complete(&ticket,runtime){Ok(note)}else{Err("Companion preparation cancelled.".into())}
+        },
+        Ok(_)=>{cache.fail(&ticket);Err("Companion selection changed. Prepare again.".into())},
+        Err(error)=>{cache.fail(&ticket);Err(error)}
+    }
+}
+
+#[tauri::command]
+fn companion_cancel(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String)->Result<(),String>{
+    require_main(&window)?;
+    if !valid_request_id(&nonce)||!nonce.starts_with("prewarm-"){return Err("Invalid companion cancellation request.".into());}
+    desktop.cancel_companion(Some(&nonce));Ok(())
+}
+
+#[tauri::command]
 async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce:String,speech_language:Option<String>) -> Result<u64, String> {
     require_main(&window)?;
     if let Ok(mut slot)=desktop.summary_cancel.lock(){if let Some(cancel)=slot.take(){cancel.store(true,Ordering::Release);}}
     let fallback_language=local_speech_language(speech_language.as_deref())?;
+    let (companion_key,character,speech_language)=desktop.companion_plan(fallback_language)?;
     if !valid_request_id(&nonce){return Err("Invalid Talk start request.".into());}
     let activity = Arc::new(desktop.protect_activity()?);
     let id = desktop.next_capture.fetch_add(1, Ordering::SeqCst);
@@ -918,11 +1032,8 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
         *pending=Some(PendingCapture{id,nonce,cancel:cancel.clone()});
     }
     let library=Arc::clone(&desktop.library);
-    let character=library.active();
-    let speech_language=match character.as_ref().and_then(|p|p.language.as_deref()){
-        Some(value)=>local_speech_language(Some(value)),
-        None=>Ok(fallback_language),
-    };
+    let prepared=desktop.companion.lock().map_err(|_|"Companion state is unavailable.")?.take(&companion_key);
+    let serial=Arc::clone(&desktop.companion_serial);
     let archive_ticket=match desktop.archive.ticket(&DesktopPersona::from_profile(character.as_ref())) {
         Ok(ticket)=>ticket,
         Err(_)=>{
@@ -938,27 +1049,35 @@ async fn capture_begin(window: WebviewWindow, desktop: State<'_, Desktop>, nonce
         let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|"Local time unavailable.")?.as_nanos();
         let session=format!("call-{}-{stamp}-{id}",std::process::id());
         let conversation=memory.conversation_ticket(&memory_identity,&session)?;
-        let mut runtime=configured_runtime(library, character, speech_language?, &cancel, activity, engine_resources)?;
+        if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
+        let mut runtime=if let Some(ready)=prepared{ready}else{
+            // Compatibility fallback: still complete engine warm-up before the
+            // frontend obtains microphone permission. No background first-turn race.
+            let _serial=serial.lock().map_err(|_|"Companion preparation unavailable.")?;
+            if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
+            let runtime=configured_runtime(library,character,speech_language,&cancel,activity,engine_resources)?;
+            runtime.engine.warm(&cancel)?;
+            runtime
+        };
+        if cancel.load(Ordering::Acquire){return Err("Talk was stopped.".into());}
+        runtime.warm_cancel=Arc::clone(&cancel);
         runtime.memory_recall=notes.map(Arc::new);
         runtime.conversation_ticket=conversation.map(Arc::new);
         runtime.person_identity=Some(memory_identity);
         Ok(runtime)
     })
         .await.map_err(|_|"The local engine check stopped.".to_string()).and_then(|value| value);
+    let selection_matches=desktop.companion_plan(fallback_language).is_ok_and(|plan|plan.0==companion_key);
     let mut slot=desktop.runtime_slot();
     let mut pending=desktop.pending_capture.lock().unwrap_or_else(|e|e.into_inner());
     if !pending.as_ref().is_some_and(|p|p.id==id){return Err("Talk was stopped.".into());}
     pending.take();
+    if !selection_matches{return Err("Companion selection changed. Prepare again.".into());}
     let mut runtime=result?;
     runtime.archive_ticket=archive_ticket;
-    let warm_engine=Arc::clone(&runtime.engine);
-    let warm_cancel=Arc::clone(&runtime.warm_cancel);
     let _=window.emit_to(tauri::EventTarget::webview_window(MAIN_WINDOW),"soulbot:speech-engine",runtime.speech_model_label.clone());
     *slot=Some(runtime);
     desktop.active_capture.store(id,Ordering::SeqCst);
-    // Explicit Talk owns this warm worker; stopping Talk cancels startup and
-    // releases the model. Do not delay microphone permission or capture.
-    tauri::async_runtime::spawn_blocking(move||{let _=warm_engine.warm(&warm_cancel);});
     Ok(id)
 }
 
@@ -1310,6 +1429,7 @@ fn stop_capture(app: &AppHandle) {
 fn voice_studio_capture_begin(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String)->Result<u64,String>{
     require_main(&window)?;
     if !valid_request_id(&nonce){return Err("Invalid Voice Studio recording request.".into())}
+    desktop.cancel_companion(None);
     if !desktop.library.studio_snapshot()?.available{return Err("Install the verified Voice Studio package first.".into())}
     let _runtime=desktop.runtime_slot();
     let pending=desktop.pending_capture.lock().map_err(|_|"Microphone state unavailable.")?;
@@ -1334,6 +1454,7 @@ fn voice_studio_capture_end(window:WebviewWindow,desktop:State<'_,Desktop>,captu
 fn mic_test_begin(window:WebviewWindow,desktop:State<'_,Desktop>,nonce:String)->Result<u64,String>{
     require_main(&window)?;
     if !valid_request_id(&nonce)||!nonce.starts_with("mic-test-"){return Err("Invalid microphone test request.".into())}
+    desktop.cancel_companion(None);
     let _runtime=desktop.runtime_slot();
     let pending=desktop.pending_capture.lock().map_err(|_|"Microphone state unavailable.")?;
     let mut slot=desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?;
@@ -1358,6 +1479,7 @@ async fn voice_studio_snapshot(window:WebviewWindow,desktop:State<'_,Desktop>)->
     tauri::async_runtime::spawn_blocking(move||library.studio_snapshot()).await.map_err(|_|"Voice Studio is unavailable.".to_owned())?
 }
 fn studio_idle(desktop:&Desktop)->Result<(),String>{
+    desktop.cancel_companion(None);
     if desktop.active_capture.load(Ordering::SeqCst)!=0||
         desktop.pending_capture.lock().map_err(|_|"Microphone state unavailable.")?.is_some()||
         desktop.studio_capture.lock().map_err(|_|"Microphone state unavailable.")?.is_some(){
@@ -1509,6 +1631,7 @@ async fn models(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Vec<Mode
 #[tauri::command]
 fn download_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<(),String>{
     require_main(&window)?;
+    desktop.cancel_companion(None);
     desktop.library.start(window,id,desktop.protect_activity()?)
 }
 #[tauri::command]
@@ -1812,6 +1935,11 @@ async fn discord_invite(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desk
 }
 #[cfg(all(feature="discord",windows))]
 async fn start_discord_host(app:AppHandle,desktop:&Desktop,application:soulbot_discord::invite::InviteApplication)->Result<(),String>{
+        struct Starting<'a>(&'a AtomicBool);
+        impl Drop for Starting<'_>{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
+        if desktop.host_initializing.swap(true,Ordering::AcqRel){return Err("Discord hosting is already starting.".into());}
+        let _starting=Starting(&desktop.host_initializing);
+        desktop.cancel_companion(None);
         let (profile,expected_epoch)={
             let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
             (desktop.library.active(),*epoch)
@@ -1825,7 +1953,11 @@ async fn start_discord_host(app:AppHandle,desktop:&Desktop,application:soulbot_d
         let activity = Arc::new(desktop.protect_activity()?);
         let runtime_activity = Arc::clone(&activity);
         let engine_resources = desktop.engine_resources.clone();
-        let engine=tauri::async_runtime::spawn_blocking(move||configured_runtime(library,profile,None,&AtomicBool::new(false),runtime_activity,engine_resources)).await
+        let serial=Arc::clone(&desktop.companion_serial);
+        let engine=tauri::async_runtime::spawn_blocking(move||{
+            let _serial=serial.lock().map_err(|_|"Companion preparation unavailable.")?;
+            configured_runtime(library,profile,None,&AtomicBool::new(false),runtime_activity,engine_resources)
+        }).await
             .map_err(|_|"Local voice engines could not start.".to_owned())?
             .map_err(|error|format!("Install your character's Packages and try again to start hosting. {error}"))?;
         let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
@@ -1883,6 +2015,7 @@ fn main() {
     let app = builder.invoke_handler(tauri::generate_handler![
             local_identity, capture_begin,
             capture_cancel_pending,
+            companion_prepare, companion_cancel,
             capture_end,
             talk_interrupt, talk_output_finished,
             talk, asr_prepare, caption_preview, caption_cancel_preview,

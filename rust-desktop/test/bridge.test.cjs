@@ -15,7 +15,7 @@ class Element extends EventTarget {
   append(...n){this.children.push(...n)}
 }
 const ticks=()=>new Promise(resolve=>setImmediate(resolve));
-function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null, identity=null, pcmSupport=false) {
+function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLanguage=null, identity=null, pcmSupport=false, companionSupport=false) {
   const events=new Map(), elements=new Map(), commands=[], calls={mic:0,tracksStopped:false};
   let processor, elapsed=0, animationFrame=0, width=1000, timerSeq=0;
   const timers=new Map();
@@ -88,7 +88,10 @@ function preview(invoke, sidebarStored=null, cueSupport=false, legacySpeechLangu
     Option:class{constructor(label,value){this.label=label;this.value=value;}},
     localStorage:{getItem:k=>k.endsWith(':output')?'speaker-test':stored.get(k)||null,setItem(k,v){stored.set(k,v)}},
   });
-  sources.forEach(src=>vm.runInContext(src,sandbox));
+  vm.runInContext(sources[0],sandbox);
+  // Existing capture tests also cover the previous native API (no prewarm).
+  if(!companionSupport)window.soulbot={...window.soulbot,companionPrepare:undefined,companionCancel:undefined};
+  vm.runInContext(sources[1],sandbox);
   return {commands,elements,events,window,sandbox,calls,stored,advance,resize(next){width=next;window.dispatchEvent(new Event('resize'));},animate(){const pending=[...animationCallbacks.values()];animationCallbacks.clear();pending.forEach(cb=>cb());},frames(arr,count){
     for(let n=0;n<count;n++) { elapsed += arr.length / 48; processor.onaudioprocess({inputBuffer:{getChannelData:()=>arr}}); }
   },start:()=>vm.runInContext('start()',sandbox)};
@@ -675,4 +678,44 @@ test('PCM playout interrupts all future scheduled audio and settles only after f
   assert.ok(second.calls.scheduled.every(node=>node.stopped));
   assert.ok(second.commands.some(([name,body])=>name==='talk_interrupt'&&body.requestId===id2));
   assert.equal(second.commands.filter(([name])=>name==='talk_output_finished').length,0);
+});
+
+test('companion loads before call, never asks mic until explicit Start after ready',async()=>{
+  let finish;
+  const shell=preview(async(name,body)=>{
+    if(name==='companion_prepare')return new Promise(resolve=>{finish=resolve;});
+    if(name==='capture_begin')return 17;
+  },null,false,null,null,false,true);
+  await ticks();
+  assert.equal(shell.calls.mic,0);
+  assert.equal(shell.elements.get('talk').disabled,true);
+  assert.equal(shell.elements.get('status-label').textContent,'Loading companion');
+  await shell.start();assert.equal(shell.calls.mic,0);
+  finish('Companion ready. Microphone off.');await ticks();
+  assert.equal(shell.elements.get('status-label').textContent,'Companion ready');
+  assert.equal(shell.elements.get('talk').disabled,false);
+  assert.equal(shell.calls.mic,0);
+  await shell.start();assert.equal(shell.calls.mic,1);
+  assert.deepEqual(shell.commands.filter(c=>['companion_prepare','capture_begin'].includes(c[0])).map(c=>c[0]),['companion_prepare','capture_begin']);
+});
+test('leaving Talk cancels idle prewarm and stale result cannot enable the call',async()=>{
+  let finish;
+  const shell=preview(async(name)=>{if(name==='companion_prepare')return new Promise(resolve=>{finish=resolve;});},null,false,null,null,false,true);
+  await ticks();
+  const nonce=shell.commands.find(c=>c[0]==='companion_prepare')[1].nonce;
+  shell.window.dispatchEvent(Object.assign(new Event('soulbot:workspace-page'),{detail:{screen:'models'}}));
+  await ticks();
+  assert.ok(shell.commands.some(c=>c[0]==='companion_cancel'&&c[1].nonce===nonce));
+  finish('Companion ready.');await ticks();
+  assert.notEqual(shell.elements.get('status-label').textContent,'Companion ready');
+  assert.equal(shell.calls.mic,0);
+});
+test('prewarm failure exposes retry without opening the microphone',async()=>{
+  let attempt=0;
+  const shell=preview(async(name)=>{if(name==='companion_prepare'){attempt++;if(attempt===1)throw Error('Missing local model');return 'Companion ready.';}},null,false,null,null,false,true);
+  await ticks();assert.match(shell.elements.get('status-message').textContent,/Missing local model/);
+  assert.equal(shell.elements.get('talk-control-label').textContent,'Retry companion');
+  assert.equal(shell.calls.mic,0);
+  await shell.start();await ticks();assert.equal(shell.elements.get('status-label').textContent,'Companion ready');
+  assert.equal(shell.calls.mic,0);
 });

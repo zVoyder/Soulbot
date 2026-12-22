@@ -421,6 +421,12 @@ impl Library {
         if package.kind!=kind{return Err("The selected model has the wrong type.".into());}
         self.catalogue.resolve_cancellable(&self.models_dir,id,cancel).map_err(|_|format!("Install or repair {} from Models before starting Talk.", package.title))
     }
+    /// Only stable package IDs, never private content, identify the ready-engine set.
+    pub(crate) fn companion_package_signature(&self)->Vec<String>{
+        let mut ids=self.models().into_iter().filter(|item|item.status=="installed").map(|item|item.id).collect::<Vec<_>>();
+        ids.sort_unstable();ids.dedup();ids
+    }
+
     pub fn installed_llms(&self) -> impl Iterator<Item = &ModelPackage> {
         self.catalogue.packages().iter().filter(|package| {
             package.kind == ModelKind::Llm

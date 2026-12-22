@@ -13,6 +13,10 @@
   }
   window.soulbot = Object.freeze({
     localIdentity(){return app.core.invoke("local_identity");},
+    companionPrepare({nonce,speechLanguage=null}) {
+      return app.core.invoke('companion_prepare',typeof speechLanguage==='string'&&/^[a-z]{2,3}$/.test(speechLanguage)?{nonce,speechLanguage}:{nonce});
+    },
+    companionCancel({nonce}) { return app.core.invoke('companion_cancel',{nonce}); },
     async armCapture(speechLanguage=null) {
       const current = ++version;
       const nonce = 'capture-' + current;
