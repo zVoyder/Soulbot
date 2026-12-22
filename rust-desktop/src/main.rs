@@ -823,7 +823,7 @@ impl CaptureRuntime<'_> {
     fn prompt(&self,messages:&[ChatMessage])->Result<Vec<ChatMessage>,String>{
         let mut scoped=if let Some((memory,ticket))=self.conversation {memory.conversation_context(ticket,messages)?}else{messages.to_vec()};
         if let Some((_,recall))=self.memory {scoped=recall.augment(&scoped)?;}
-        if let Some((_,recall))=self.person {scoped=recall.augment(&scoped)?;}
+        if let Some((memory,recall))=self.person {let request=messages.iter().rev().find(|msg|msg.role=="user").ok_or("Missing current request")?;scoped=memory.person_context(recall,&scoped,&request.content)?;}
         Ok(scoped)
     }
 }

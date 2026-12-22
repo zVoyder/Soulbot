@@ -17,7 +17,7 @@ async function build(){
   const elements=new Map(),calls=[],tab=new Element();
   const byId=id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);};
   const form=byId('character-form');form.dataset.personaId='nova';form.dataset.coreView='memory';
-  const facts={nova:[{kind:'communicationStyle',label:'Response style',summary:'Prefer concise replies.',source:'desktopConversation',evidence:'I prefer short answers.',confidence:.9}],souly:[{kind:'project',label:'Game',summary:'Crownfall.'}]};
+  const facts={nova:[{kind:'communicationStyle',label:'Response style',summary:'Prefer concise replies.',source:'desktopConversation',evidence:'I prefer short answers.',confidence:.9}],souly:[{kind:'project',label:'Game',summary:'Crownfall.',archived:true}]};
   const aliases={nova:[{kind:'preferredName',value:'Denis'}],souly:[{kind:'nickname',value:'Voyder'}]};
   const snapshot=personaId=>({personaId,persons:[{id:'desktop-owner',displayName:aliases[personaId][0]?.value||'You',aliases:aliases[personaId].slice(),facts:facts[personaId].slice()}]});
   const legacy=personaId=>({personaId,personaName:personaId==='nova'?'Nova':'Souly',enabled:true,notes:[]});
@@ -75,4 +75,13 @@ test('Clear Memory includes aliases and learned facts; manual empty list does no
   assert.equal(el('memory-clear').disabled,true);
   shell.choose('souly');await ticks();
   assert.equal(el('person-fact-list').children.length,1);
+});
+
+test('archived person facts are labeled and forgetting is scoped to the selected person profile',async()=>{
+  const shell=await build(),el=shell.byId;
+  assert.match(el('person-fact-list').children[0].children[0].children[0].children[0].textContent,/^Active/);
+  shell.choose('souly');await ticks();const row=el('person-fact-list').children[0];
+  assert.match(row.children[0].children[0].children[0].textContent,/^Secondary archive/);
+  row.children[0].children[1].click();await ticks();assert.ok(shell.calls.some(([op,id,kind,label])=>op==='forgetFact'&&id==='souly'&&kind==='project'&&label==='Game'));
+  assert.equal(el('person-fact-list').children.length,0);shell.choose('nova');await ticks();assert.equal(el('person-fact-list').children.length,1);
 });

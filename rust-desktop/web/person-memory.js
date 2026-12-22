@@ -49,7 +49,7 @@
       const row=document.createElement('li');row.className='person-fact';
       const header=document.createElement('div');header.className='person-fact-heading';
       const info=document.createElement('div');
-      const tag=document.createElement('span');tag.className='person-badge';tag.textContent=factLabels[fact.kind];
+      const tag=document.createElement('span');tag.className='person-badge';tag.textContent=(fact.archived?'Secondary archive':'Active')+' \u00b7 '+factLabels[fact.kind];
       const label=document.createElement('strong');label.textContent=fact.label;
       info.append(tag,label);
       const forget=document.createElement('button');forget.type='button';forget.className='button button-secondary button-small';

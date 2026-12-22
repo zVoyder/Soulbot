@@ -8,7 +8,9 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::{path::Path, time::Duration};
 
 const MAX_ALIASES: i64 = 16;
-const MAX_FACTS: i64 = 64;
+const MAX_FACTS: i64 = 4096;
+const PORTABLE_FACTS:usize=64;
+#[path="person_tiers.rs"] mod tiers;
 const MAX_ALIAS_BYTES: usize = 160;
 const MAX_LABEL_BYTES: usize = 80;
 const MAX_FACT_BYTES: usize = 480;
@@ -100,6 +102,7 @@ pub struct Fact { pub kind: FactKind, pub label:String, pub summary:String, pub 
     pub evidence:EvidenceKind,
     /// 0..=100 is provenance/grounding confidence, not proof of factual truth.
     pub confidence:u8,
+    pub archived:bool,
 }
 
 /// Construct only from a dedicated human review control; never raw transcripts
@@ -204,6 +207,7 @@ impl PersonMemory {
                   REFERENCES person_memory_facts(character,principal,scope,kind,label) ON DELETE CASCADE
              ) WITHOUT ROWID;"
         )?;
+        db.execute_batch(tiers::SCHEMA)?;
         Ok(Self{db})
     }
     /// Explicit subject approval, or local-owner default established by trusted
@@ -273,7 +277,7 @@ impl PersonMemory {
         let k=key(character,Delivery::DesktopPrivate,Scope::DesktopOnly)?;
         let mut alias_keys=std::collections::HashSet::new();
         let mut fact_keys=std::collections::HashSet::new();
-        if aliases.len()>MAX_ALIASES as usize||facts.len()>MAX_FACTS as usize||
+        if aliases.len()>MAX_ALIASES as usize||facts.len()>PORTABLE_FACTS||
             aliases.iter().any(|a|!valid_text(&a.value,MAX_ALIAS_BYTES)||!alias_keys.insert((a.kind.db(),&a.value)))||
             facts.iter().any(|f|!valid_text(f.label,MAX_LABEL_BYTES)||!valid_text(f.summary,MAX_FACT_BYTES)||!fact_keys.insert((f.kind.db(),f.label))){
             return Err(MemoryError::InvalidInput);
@@ -290,7 +294,9 @@ impl PersonMemory {
                 params![k.character,k.principal,k.scope,fact.kind.db(),fact.label,fact.summary])?;
             tx.execute("INSERT INTO person_memory_import_origins(character,principal,scope,kind,label) VALUES(?1,?2,?3,?4,?5)",
                 params![k.character,k.principal,k.scope,fact.kind.db(),fact.label])?;
+            tiers::touch_fact(&tx,&k,fact.kind.db(),fact.label)?;
         }
+        let now=tx.query_row("SELECT unixepoch()*1000",[],|r|r.get(0))?;tiers::compact(&tx,&k,now)?;
         tx.commit()?;Ok(())
     }
     pub fn save_approved_fact(&mut self,character:&str,delivery:Delivery,scope:Scope,fact:ApprovedFact<'_>)->Result<(),MemoryError>{
@@ -315,6 +321,8 @@ impl PersonMemory {
             params![k.character,k.principal,k.scope,fact.kind.db(),fact.label,fact.summary,source.db(),evidence.db(),confidence])?;
         tx.execute("DELETE FROM person_memory_import_origins WHERE character=?1 AND principal=?2 AND scope=?3 AND kind=?4 AND label=?5",
             params![k.character,k.principal,k.scope,fact.kind.db(),fact.label])?;
+        tiers::touch_fact(&tx,&k,fact.kind.db(),fact.label)?;
+        let now=tx.query_row("SELECT unixepoch()*1000",[],|r|r.get(0))?;tiers::compact(&tx,&k,now)?;
         Self::bump(&tx,&k)?;tx.commit()?;Ok(())
     }
     /// A separate durable authorization for automatic owner-only learning.
@@ -401,25 +409,43 @@ impl PersonMemory {
             params![k.character,k.principal,k.scope])?;
         Self::bump(&tx,&k)?;tx.commit()?;Ok(())
     }
+    /// Normal recall includes only active facts for this exact private identity.
     pub fn recall(&self,character:&str,delivery:Delivery,scope:Scope)->Result<PersonRecall,MemoryError>{
+        self.read(character,delivery,scope,false,None)
+    }
+    /// Explicit authorized review/export includes both active and archived facts.
+    pub fn review(&self,character:&str,delivery:Delivery,scope:Scope)->Result<PersonRecall,MemoryError>{
+        self.read(character,delivery,scope,true,None)
+    }
+    /// Prompt recall authenticates the same subject and scope first; the query only ranks facts.
+    pub fn recall_relevant(&self,character:&str,delivery:Delivery,scope:Scope,request:&str)->Result<PersonRecall,MemoryError>{
+        self.read(character,delivery,scope,tiers::should_search_archive(request),Some(request))
+    }
+    fn read(&self,character:&str,delivery:Delivery,scope:Scope,include_archive:bool,request:Option<&str>)->Result<PersonRecall,MemoryError>{
         let k=key(character,delivery,scope)?;
-        let revision=Self::revision(&self.db,&k)?;
-        let mut stmt=self.db.prepare("SELECT kind,alias FROM person_memory_aliases WHERE character=?1 AND principal=?2 AND scope=?3 ORDER BY kind,alias LIMIT 16")?;
+        let tx=rusqlite::Transaction::new_unchecked(&self.db,rusqlite::TransactionBehavior::Immediate)?;
+        let revision=Self::revision(&tx,&k)?;
+        let now=tx.query_row("SELECT unixepoch()*1000",[],|r|r.get(0))?;tiers::compact(&tx,&k,now)?;
+        let record={
+        let mut stmt=tx.prepare("SELECT kind,alias FROM person_memory_aliases WHERE character=?1 AND principal=?2 AND scope=?3 ORDER BY kind,alias LIMIT 16")?;
         let mut aliases=Vec::new();
         for row in stmt.query_map(params![k.character,k.principal,k.scope],|r|Ok((r.get::<_,String>(0)?,r.get(1)?)))? {
             let (kind,value)=row?;aliases.push(Alias{kind:AliasKind::parse(&kind)?,value});
         }
-        let mut stmt=self.db.prepare("SELECT f.kind,f.label,f.summary,f.source,f.evidence,f.confidence,
+        let mut stmt=tx.prepare("SELECT f.kind,f.label,f.summary,f.source,f.evidence,f.confidence,
             EXISTS(SELECT 1 FROM person_memory_import_origins o WHERE o.character=f.character AND o.principal=f.principal AND o.scope=f.scope AND o.kind=f.kind AND o.label=f.label)
-            FROM person_memory_facts f WHERE f.character=?1 AND f.principal=?2 AND f.scope=?3 ORDER BY f.kind,f.label LIMIT 64")?;
+            ,t.archived FROM person_memory_facts f JOIN person_memory_fact_tiers t USING(character,principal,scope,kind,label) WHERE f.character=?1 AND f.principal=?2 AND f.scope=?3 AND (?4=1 OR t.archived=0) ORDER BY t.archived,t.last_used DESC,f.kind,f.label")?;
         let mut facts=Vec::new();
-        for row in stmt.query_map(params![k.character,k.principal,k.scope],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,u8>(5)?,r.get::<_,bool>(6)?)))? {
-            let (kind,label,summary,source,evidence,confidence,imported)=row?;
+        for row in stmt.query_map(params![k.character,k.principal,k.scope,include_archive],|r|Ok((r.get::<_,String>(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,u8>(5)?,r.get::<_,bool>(6)?,r.get::<_,bool>(7)?)))? {
+            let (kind,label,summary,source,evidence,confidence,imported,archived)=row?;
             facts.push(Fact{kind:FactKind::parse(&kind)?,label,summary,
                 source:if imported{FactSource::OwnerImportedReview}else{FactSource::parse(&source)?},
-                evidence:if imported{EvidenceKind::ImportedRecord}else{EvidenceKind::parse(&evidence)?},confidence});
+                evidence:if imported{EvidenceKind::ImportedRecord}else{EvidenceKind::parse(&evidence)?},confidence,archived});
         }
-        Ok(PersonRecall{key:k,revision,aliases,facts})
+        drop(stmt);
+        if let Some(request)=request{facts=tiers::select(facts,request);tiers::promote(&tx,&k,&facts,now)?;}
+        PersonRecall{key:k,revision,aliases,facts}
+        };tx.commit()?;Ok(record)
     }
     /// Recheck before delivering generated results. Shared delivery, changed
     /// identities, changed characters/scopes or revocation cannot reuse recall.
@@ -468,6 +494,41 @@ mod tests {
     fn discord(account:u64,guild:u64,channel:u64)->Delivery{Delivery::DiscordEphemeral{account,guild,channel}}
     fn preference<'a>(label:&'a str,summary:&'a str)->ApprovedFact<'a>{ApprovedFact{kind:FactKind::Preference,label,summary}}
 
+    #[test]
+    fn person_tiers_keep_identity_aliases_manual_facts_and_recall_old_topics_only_relevantly(){
+        let mut db=store();let one=discord(10,100,1000);let two=discord(11,100,1000);let owner=Delivery::DesktopPrivate;let scope=Scope::PortablePersonal;
+        db.set_enabled("souly",one,scope,true).unwrap();db.set_enabled("souly",two,scope,true).unwrap();
+        db.add_alias("souly",one,scope,AliasKind::Nickname,"Mario").unwrap();db.add_alias("souly",two,scope,AliasKind::Nickname,"Mario").unwrap();
+        db.save_approved_fact("souly",one,scope,preference("starforge","Works on the Starforge project.")).unwrap();
+        for i in 0..60{db.save_approved_fact("souly",one,scope,preference(&format!("other-{i:02}"),&format!("Synthetic other project {i}. {}","detail ".repeat(40).trim()))).unwrap();}
+        db.save_approved_fact("souly",two,scope,preference("private","Different account private fact")).unwrap();
+        db.set_enabled("souly",owner,Scope::DesktopOnly,true).unwrap();db.save_approved_fact("souly",owner,Scope::DesktopOnly,preference("local","Local owner private fact")).unwrap();
+        let review=db.review("souly",one,scope).unwrap();assert_eq!(review.facts().len(),61);assert_eq!(review.aliases()[0].value,"Mario");assert!(review.facts().iter().find(|f|f.label=="starforge").unwrap().archived);
+        assert!(db.recall("souly",one,scope).unwrap().facts().len()<=tiers::ACTIVE_ROWS);
+        let ordinary=db.recall_relevant("souly",one,scope,"Hello, how are you today?").unwrap();assert!(ordinary.facts().iter().all(|f|!f.archived));
+        let relevant=db.recall_relevant("souly",discord(10,200,2000),scope,"Starforge project").unwrap();assert!(relevant.facts().iter().any(|f|f.label=="starforge"&&f.archived));
+        assert!(db.recall("souly",one,scope).unwrap().facts().iter().any(|f|f.label=="starforge"));
+        let wrong=db.recall_relevant("souly",two,scope,"What do you remember about Mario's Starforge project?").unwrap();assert_eq!(wrong.facts().len(),1);assert_eq!(wrong.facts()[0].label,"private");
+        assert!(db.recall_relevant("souly",Delivery::DiscordShared,scope,"Starforge").is_err());
+        assert!(db.recall_relevant("other",one,scope,"Starforge").is_err());
+        db.forget_fact("souly",one,scope,FactKind::Preference,"starforge").unwrap();assert!(!db.review("souly",one,scope).unwrap().facts().iter().any(|f|f.label=="starforge"));
+        db.set_enabled("souly",one,scope,false).unwrap();assert!(db.review("souly",one,scope).is_err());assert!(!db.still_authorized(&review,"souly",one,scope));
+        db.set_enabled("souly",one,scope,true).unwrap();assert!(db.review("souly",one,scope).unwrap().facts().is_empty());
+        assert_eq!(db.review("souly",two,scope).unwrap().facts().len(),1);assert_eq!(db.review("souly",owner,Scope::DesktopOnly).unwrap().facts().len(),1);
+    }
+    #[test]
+    fn person_tiers_age_byte_pressure_and_clear_preserve_reviewed_facts_until_explicit_forget(){
+        let mut db=store();let owner=Delivery::DesktopPrivate;let scope=Scope::DesktopOnly;
+        db.set_enabled("souly",owner,scope,true).unwrap();
+        db.save_approved_fact("souly",owner,scope,ApprovedFact{kind:FactKind::CommunicationStyle,label:"response-detail",summary:"Keep concise"}).unwrap();
+        for i in 0..22{db.save_approved_fact("souly",owner,scope,preference(&format!("large-{i:02}"),&"x".repeat(480))).unwrap();}
+        let review=db.review("souly",owner,scope).unwrap();assert_eq!(review.facts().len(),23);assert!(review.facts().iter().any(|f|f.archived));
+        assert!(review.facts().iter().filter(|f|!f.archived).map(|f|f.label.len()+f.summary.len()).sum::<usize>()<=tiers::ACTIVE_BYTES);
+        db.db.execute("UPDATE person_memory_fact_tiers SET last_used=unixepoch()*1000-86400000*40",[]).unwrap();
+        let aged=db.review("souly",owner,scope).unwrap();assert!(aged.facts().iter().filter(|f|!f.archived).count()<=9);
+        assert!(aged.facts().iter().any(|f|f.label=="response-detail"&&!f.archived));assert!(aged.facts().iter().all(|f|f.source==FactSource::SubjectReviewed));
+        db.clear("souly",owner,scope).unwrap();assert!(db.review("souly",owner,scope).unwrap().facts().is_empty());
+    }
     #[test]
     fn only_direct_consented_owner_aliases_are_learned(){
         let mut db=store();let local=Delivery::DesktopPrivate;let scope=Scope::DesktopOnly;

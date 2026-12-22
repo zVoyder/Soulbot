@@ -62,7 +62,7 @@ struct PersonView {id:&'static str,display_name:String,aliases:Vec<AliasView>,fa
 #[derive(Serialize)]
 struct AliasView {kind:&'static str,value:String}
 #[derive(Serialize)]
-struct FactView {kind:&'static str,label:String,summary:String,source:&'static str,evidence:&'static str,confidence:u8}
+struct FactView {kind:&'static str,label:String,summary:String,source:&'static str,evidence:&'static str,confidence:u8,archived:bool}
 
 pub(crate) struct DesktopPersonRecall {
     identity:DesktopMemoryIdentity,
@@ -167,7 +167,9 @@ impl DesktopMemory {
         Ok(record.flatten())
     }
     fn person_view(&self,identity:&DesktopMemoryIdentity)->Result<PersonMemorySnapshot,String>{
-        let record=self.ensure_person(identity).map_err(|e|e.to_string())?;
+        let record=if self.ensure_person(identity).map_err(|e|e.to_string())?.is_some(){
+            self.with_person(false,|db|db.review(&identity.id,DELIVERY,SCOPE)).map_err(|e|e.to_string())?
+        }else{None};
         let persons=record.into_iter().map(|record|{
             let display_name=[AliasKind::PreferredName,AliasKind::Nickname,AliasKind::DisplayName].into_iter()
                 .find_map(|kind|record.aliases().iter().find(|a|a.kind==kind).map(|a|a.value.clone()))
@@ -175,7 +177,7 @@ impl DesktopMemory {
             PersonView{id:"desktop-owner",display_name,
                 aliases:record.aliases().iter().map(|a|AliasView{kind:alias_name(a.kind),value:a.value.clone()}).collect(),
                 facts:record.facts().iter().map(|f|FactView{kind:fact_name(f.kind),label:f.label.clone(),
-                    summary:f.summary.clone(),source:fact_source(f.source),evidence:evidence_name(f.evidence),confidence:f.confidence}).collect()}
+                    summary:f.summary.clone(),source:fact_source(f.source),evidence:evidence_name(f.evidence),confidence:f.confidence,archived:f.archived}).collect()}
         }).collect();
         Ok(PersonMemorySnapshot {persona_id:identity.id.clone(),persons})
     }
@@ -217,6 +219,17 @@ impl DesktopMemory {
         self.legacy_enabled(&record.identity).is_ok_and(|enabled|enabled) &&
             self.with_person(false,|db|Ok(db.still_authorized(&record.recall,&record.identity.id,DELIVERY,SCOPE)))
                 .is_ok_and(|allowed|allowed==Some(true))
+    }
+    /// Rank facts only after the actual final owner request is known. The
+    /// earlier revision fence still applies before and after the database read.
+    pub fn person_context(&self,record:&DesktopPersonRecall,messages:&[ChatMessage],request:&str)->Result<Vec<ChatMessage>,String>{
+        let _gate=self.person_gate.lock().map_err(|_|"Person Memory state is unavailable.")?;
+        if !self.legacy_enabled(&record.identity).map_err(|e|e.to_string())?{return Err("Person Memory changed.".into());}
+        let recall=self.with_person(false,|db|{
+            if !db.still_authorized(&record.recall,&record.identity.id,DELIVERY,SCOPE){return Err(MemoryError::Unavailable)}
+            db.recall_relevant(&record.identity.id,DELIVERY,SCOPE,request)
+        }).map_err(|e|e.to_string())?.ok_or("Person Memory unavailable")?;
+        DesktopPersonRecall{identity:record.identity.clone(),recall}.augment(messages)
     }
     /// Called after TalkCoordinator accepts the final local owner turn. The
     /// revision and capture fence mean edits/clear/revocation win. No ASR raw
@@ -294,7 +307,7 @@ impl DesktopMemory {
         let notes=self.export_notes(identity)?;
         let structured=self.with_person(false,|db|{
             if db.preference(&identity.id,DELIVERY,SCOPE)?!=Some(true){return Ok(None);}
-            let recall=db.recall(&identity.id,DELIVERY,SCOPE)?;
+            let recall=db.review(&identity.id,DELIVERY,SCOPE)?;
             let bundle=PortableOwnerMemory{
                 aliases:recall.aliases().iter().map(|a|PortableOwnerAlias{kind:portable_alias(a.kind),value:a.value.clone()}).collect(),
                 // Do not serialize original confidence or provenance claims.
@@ -435,7 +448,8 @@ impl DesktopPersonRecall {
         }
         for fact in self.recall.facts().iter().take(6){
             let summary:String=fact.summary.chars().take(240).collect();
-            user.content.push_str(&format!("\n- {} / {} ({}; confidence {}): {:?}",fact_name(fact.kind),fact.label,evidence_name(fact.evidence),fact.confidence,summary));
+            let tier=if fact.archived{"Secondary recalled"}else{"Active"};
+            user.content.push_str(&format!("\n- {tier}: {} / {} ({}; confidence {}): {:?}",fact_name(fact.kind),fact.label,evidence_name(fact.evidence),fact.confidence,summary));
         }
         Ok(prompt)
     }
