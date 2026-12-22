@@ -88,24 +88,42 @@ mod release {
         InstallerLaunched,
     }
 
-    fn endpoint() -> Result<Url, &'static str> {
-        let slug = option_env!("SOULBOT_RELEASE_REPOSITORY")
-            .ok_or("Updater unavailable: no release repository was configured at build time.")?;
-        let (owner, repo) = slug.split_once('/').ok_or("Invalid release repository.")?;
-        let segment = |value: &str| !value.is_empty() && value.len() <= 100
-            && value.as_bytes()[0].is_ascii_alphanumeric()
-            && value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'));
-        if !segment(owner) || !segment(repo) { return Err("Invalid release repository."); }
-        Url::parse(&format!("https://github.com/{owner}/{repo}/releases/latest/download/latest.json"))
-            .map_err(|_| "Invalid update endpoint.")
+    fn trusted_https(value: &str) -> Result<Url, &'static str> {
+        let url = Url::parse(value).map_err(|_| "Invalid update URL.")?;
+        if url.scheme() != "https" || url.host_str().is_none()
+            || !url.username().is_empty() || url.password().is_some()
+            || url.port().is_some() || url.query().is_some() || url.fragment().is_some()
+            || url.as_str() != value || !url.path().bytes().all(|c|
+                c.is_ascii_alphanumeric() || matches!(c, b'/' | b'-' | b'_' | b'.'))
+            || url.path().split('/').any(|p| matches!(p, "." | ".."))
+        { return Err("Update URLs must be canonical public HTTPS paths."); }
+        Ok(url)
     }
 
-    fn public_github(url: &Url) -> bool {
-        url.scheme() == "https"
-            && url.username().is_empty() && url.password().is_none()
-            && url.port().is_none()
-            && matches!(url.host_str(),
-                Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
+    fn endpoint() -> Result<Url, &'static str> {
+        let endpoint = trusted_https(option_env!("SOULBOT_RELEASE_ENDPOINT")
+            .ok_or("Updater unavailable: no release endpoint configured at build time.")?)?;
+        let prefix = asset_prefix()?;
+        if endpoint.origin() != prefix.origin() || !endpoint.path().ends_with("/latest.json") {
+            return Err("Release manifest must use the approved distribution origin.");
+        }
+        Ok(endpoint)
+    }
+
+    fn asset_prefix() -> Result<Url, &'static str> {
+        let prefix = trusted_https(option_env!("SOULBOT_RELEASE_ASSET_PREFIX")
+            .ok_or("Updater unavailable: no asset prefix configured at build time.")?)?;
+        if !prefix.path().ends_with('/') || prefix.path() == "/" {
+            return Err("Release assets require a dedicated directory.");
+        }
+        Ok(prefix)
+    }
+
+    fn approved_asset(url: &Url, prefix: &Url) -> bool {
+        trusted_https(url.as_str()).is_ok() && url.origin() == prefix.origin()
+            && url.path().strip_prefix(prefix.path()).is_some_and(|name|
+                !name.is_empty() && !name.contains('/') && name.ends_with(".exe")
+                && name.as_bytes()[0].is_ascii_alphanumeric())
     }
 
     pub fn configured<R: Runtime>(app: &AppHandle<R>) -> bool {
@@ -142,18 +160,13 @@ mod release {
         let updater = app.updater_builder()
             .endpoints(vec![release_endpoint]).map_err(|_| "Invalid updater configuration.")?
             .timeout(Duration::from_secs(90))
-            .configure_client(|client| client.https_only(true).redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if public_github(attempt.url()) && attempt.previous().len() < 5 {
-                    attempt.follow()
-                } else {
-                    attempt.error("Updater only follows public HTTPS release redirects.")
-                }
-            })))
+            .configure_client(|client| client.https_only(true)
+                .redirect(reqwest::redirect::Policy::none()))
             .build().map_err(|_| "Updater not configured for this release.")?;
         let Some(update) = updater.check().await.map_err(|_| "Could not check the release manifest.")?
         else { return Ok(Outcome::Current); };
-        if !public_github(&update.download_url) {
-            return Err("The release payload is not hosted on public GitHub HTTPS.");
+        if !approved_asset(&update.download_url, &asset_prefix()?) {
+            return Err("Release payload is outside the approved HTTPS asset directory.");
         }
         let bytes = update.download(|_, _| {}, || {}).await
             .map_err(|_| "Update download or signature verification failed.")?;
