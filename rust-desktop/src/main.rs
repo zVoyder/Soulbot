@@ -1560,7 +1560,10 @@ fn archive_clear(window:WebviewWindow,desktop:State<'_,Desktop>,persona_id:Strin
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DiscordSurface {available:bool,phase:&'static str,error:Option<&'static str>}
+struct DiscordSurface {available:bool,phase:&'static str,error:Option<&'static str>,diagnostics:Option<DiscordDiagnosticSurface>}
+#[derive(Serialize)]
+#[serde(rename_all="camelCase")]
+struct DiscordDiagnosticSurface {ticks:u64,speaking_packets:u64,unknown_speakers:u64,eligible_packets:u64,decoded_packets:u64,queued_frames:u64,dropped_frames:u64}
 
 #[tauri::command]
 fn discord_status(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<DiscordSurface,String>{
@@ -1572,10 +1575,11 @@ fn discord_status(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Discor
         let phase=match s.phase {
             Off=>"off",Starting=>"starting",GatewayTaskRunning=>"gatewayTaskRunning",Stopping=>"stopping",Error=>"error",
         };
-        Ok(DiscordSurface{available:true,phase,error:s.error.map(discord_error)})
+        let diagnostics=desktop.discord.diagnostics().map(|d|DiscordDiagnosticSurface{ticks:d.ticks,speaking_packets:d.speaking_packets,unknown_speakers:d.unknown_speakers,eligible_packets:d.eligible_packets,decoded_packets:d.decoded_packets,queued_frames:d.queued_frames,dropped_frames:d.dropped_frames});
+        Ok(DiscordSurface{available:true,phase,error:s.error.map(discord_error),diagnostics})
     }
     #[cfg(not(all(feature="discord",windows)))]
-    {let _=desktop;Ok(DiscordSurface{available:false,phase:"off",error:None})}
+    {let _=desktop;Ok(DiscordSurface{available:false,phase:"off",error:None,diagnostics:None})}
 }
 #[cfg(all(feature="discord",windows))]
 fn discord_error(error:discord_service::DiscordFailure)->&'static str{
@@ -1659,6 +1663,14 @@ async fn discord_invite(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desk
         if desktop.discord.is_hosting() {
             return Ok("Invite opened. Choose your server in Discord.".into());
         }
+        start_discord_host(app,&desktop,application).await?;
+        Ok("Invite opened. Choose your server in Discord to finish; the local host is connecting.".into())
+    }
+    #[cfg(not(all(feature="discord",windows)))]
+    {let _=(app,desktop);Err("Discord hosting is not included in this build.".into())}
+}
+#[cfg(all(feature="discord",windows))]
+async fn start_discord_host(app:AppHandle,desktop:&Desktop,application:soulbot_discord::invite::InviteApplication)->Result<(),String>{
         let (profile,expected_epoch)={
             let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
             (desktop.library.active(),*epoch)
@@ -1673,10 +1685,10 @@ async fn discord_invite(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desk
         let runtime_activity = Arc::clone(&activity);
         let engine_resources = desktop.engine_resources.clone();
         let engine=tauri::async_runtime::spawn_blocking(move||configured_runtime(library,profile,None,&AtomicBool::new(false),runtime_activity,engine_resources)).await
-            .map_err(|_|"Invite opened, but local voice engines could not start.".to_owned())?
-            .map_err(|error|format!("Invite opened. Install your character's Packages and try again to start hosting. {error}"))?;
+            .map_err(|_|"Local voice engines could not start.".to_owned())?
+            .map_err(|error|format!("Install your character's Packages and try again to start hosting. {error}"))?;
         let epoch=desktop.character_epoch.lock().map_err(|_|"Active character state is unavailable.".to_owned())?;
-        if *epoch!=expected_epoch {return Err("The active character changed. Choose Invite to Server again for the current character.".into());}
+        if *epoch!=expected_epoch {return Err("The active character changed. Restart hosting for the current character.".into());}
         service.start_discovered(
             application,
             engine.engine,
@@ -1685,7 +1697,17 @@ async fn discord_invite(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desk
             activity,
             discord_service::MemoryConfig {path:memory_path,persona},
         ).map_err(|err|discord_error(err).to_owned())?;
-        Ok("Invite opened. Choose your server in Discord to finish; the local host is connecting.".into())
+    Ok(())
+}
+#[tauri::command]
+async fn discord_start(app:AppHandle,window:WebviewWindow,desktop:State<'_,Desktop>)->Result<String,String>{
+    require_main(&window)?;
+    #[cfg(all(feature="discord",windows))]
+    {
+        if desktop.discord.is_hosting(){return Ok("The local Discord host is already running or connecting.".into());}
+        let application=desktop.discord.prepare_host().await.map_err(|err|discord_error(err).to_owned())?;
+        start_discord_host(app,&desktop,application).await?;
+        Ok("Local Discord host connecting. Wait until it is online before using /join.".into())
     }
     #[cfg(not(all(feature="discord",windows)))]
     {let _=(app,desktop);Err("Discord hosting is not included in this build.".into())}
@@ -1727,7 +1749,7 @@ fn main() {
             archive_history, archive_set_consent, archive_delete, archive_clear,
             memory_snapshot, memory_set_consent, memory_save_note, memory_forget_note, memory_clear,
             person_memory_snapshot, person_alias_save, person_alias_forget, person_fact_forget,
-            discord_status, discord_invite, discord_configure, discord_open_portal
+            discord_status, discord_invite, discord_configure, discord_open_portal, discord_start, discord_stop
         ])
         .setup(|app| {
             // An unsigned preview has no updater plugin config or verification key.

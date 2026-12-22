@@ -14,13 +14,38 @@ use songbird::driver::DecodeMode;
 use songbird::{CoreEvent, Event, EventContext, EventHandler, Songbird};
 use soulbot_core::discord::{Channel, DiscordPolicy, Snowflake, VoiceConsent, VoiceRoute};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 
 const FRAME_QUEUE: usize = 100;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
+
+/// Aggregate transport counters only. No account IDs, raw packets, or audio.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VoiceDiagnostics {
+    pub ticks: u64,
+    pub speaking_packets: u64,
+    pub unknown_speakers: u64,
+    pub eligible_packets: u64,
+    pub decoded_packets: u64,
+    pub queued_frames: u64,
+    pub dropped_frames: u64,
+}
+#[derive(Default)]
+struct VoiceCounters {
+    ticks: AtomicU64, speaking_packets: AtomicU64, unknown_speakers: AtomicU64,
+    eligible_packets: AtomicU64, decoded_packets: AtomicU64, queued_frames: AtomicU64, dropped_frames: AtomicU64,
+}
+impl VoiceCounters {
+    fn snapshot(&self) -> VoiceDiagnostics {
+        let get=|v:&AtomicU64|v.load(Ordering::Relaxed);
+        VoiceDiagnostics { ticks:get(&self.ticks), speaking_packets:get(&self.speaking_packets),
+            unknown_speakers:get(&self.unknown_speakers), eligible_packets:get(&self.eligible_packets),
+            decoded_packets:get(&self.decoded_packets), queued_frames:get(&self.queued_frames), dropped_frames:get(&self.dropped_frames) }
+    }
+}
 
 pub struct VoiceConfig {
     pub channels: BTreeSet<Channel>,
@@ -153,6 +178,8 @@ pub struct VoiceEndpoint {
     sessions: Arc<Mutex<Session>>,
     manager: Arc<Songbird>,
     ctrl: Arc<AsyncMutex<Control>>,
+    ready: watch::Receiver<bool>,
+    counters: Arc<VoiceCounters>,
 }
 
 #[derive(Clone)]
@@ -167,6 +194,11 @@ impl GreetingAuthorization {
 /// An opaque handle for sending audio to the same current route. It rejects
 /// turn output when the target session expired or moved.
 impl VoiceEndpoint {
+    pub fn diagnostics(&self) -> VoiceDiagnostics { self.counters.snapshot() }
+    pub async fn wait_gateway_ready(&self) -> bool {
+        let mut ready=self.ready.clone();
+        let connected=ready.wait_for(|ready|*ready).await.is_ok(); connected
+    }
     /// Revoke all capture and disconnect before ending the official gateway.
     /// The route has been explicitly opened by the host, the join notice
     /// succeeded, and every present human has opted in. No audio analysis
@@ -276,6 +308,8 @@ struct FrameCapture {
     bot: Snowflake,
     frames: mpsc::Sender<VoiceFrame>,
     speakers: Mutex<BTreeMap<u32, Snowflake>>,
+    counters: Arc<VoiceCounters>,
+    driver_valid: AtomicBool,
 }
 
 fn account_in_channel(cache: &Cache, channel: Channel, account: Snowflake) -> bool {
@@ -353,6 +387,8 @@ impl EventHandler for FrameCapture {
                 }
             }
             EventContext::VoiceTick(tick) => {
+                self.counters.ticks.fetch_add(1,Ordering::Relaxed);
+                self.counters.speaking_packets.fetch_add(tick.speaking.len() as u64,Ordering::Relaxed);
                 if !account_in_channel(&self.cache, self.route.channel, self.bot)
                     || !can_participate(&self.cache, self.route.channel, self.bot)
                 {
@@ -372,6 +408,7 @@ impl EventHandler for FrameCapture {
                 }
                 for (ssrc, data) in &tick.speaking {
                     let Some(&speaker) = speakers.get(ssrc) else {
+                        self.counters.unknown_speakers.fetch_add(1,Ordering::Relaxed);
                         continue;
                     };
                     let Some(entry) = session.entries.get(&speaker) else {
@@ -384,20 +421,25 @@ impl EventHandler for FrameCapture {
                     {
                         continue;
                     }
+                    self.counters.eligible_packets.fetch_add(1,Ordering::Relaxed);
                     if let Some(pcm) = data.decoded_voice.as_ref().filter(|pcm| !pcm.is_empty()) {
+                        self.counters.decoded_packets.fetch_add(1,Ordering::Relaxed);
                         let stamp = entry.stamp;
-                        let _ = self.frames.try_send(VoiceFrame {
+                        let sent = self.frames.try_send(VoiceFrame {
                             source: self.route.channel,
                             speaker,
                             pcm: pcm.clone(),
                             route: self.route,
                             sessions: Arc::clone(&self.sessions),
                             stamp,
-                        });
+                        }).is_ok();
+                        if sent { self.counters.queued_frames.fetch_add(1,Ordering::Relaxed); }
+                        else { self.counters.dropped_frames.fetch_add(1,Ordering::Relaxed); }
                     }
                 }
             }
             EventContext::DriverDisconnect(_) | EventContext::DriverReconnect(_) => {
+                self.driver_valid.store(false,Ordering::Release);
                 if let Ok(mut session) = self.sessions.lock() {
                     session.disconnect(self.route);
                 }
@@ -425,6 +467,8 @@ pub(crate) struct VoiceRuntime {
     sessions: Arc<Mutex<Session>>,
     manager: Arc<Songbird>,
     frames: mpsc::Sender<VoiceFrame>,
+    ready: watch::Sender<bool>,
+    counters: Arc<VoiceCounters>,
 }
 
 impl VoiceRuntime {
@@ -465,10 +509,14 @@ impl VoiceRuntime {
             contact_epoch:0,
         }));
         let ctrl = Arc::new(AsyncMutex::new(Control::default()));
+        let (ready, ready_rx) = watch::channel(false);
+        let counters = Arc::new(VoiceCounters::default());
         let endpoint = VoiceEndpoint {
             manager: Arc::clone(&manager),
             sessions: Arc::clone(&sessions),
             ctrl: Arc::clone(&ctrl),
+            ready: ready_rx,
+            counters: Arc::clone(&counters),
         };
         (
             Self {
@@ -480,12 +528,15 @@ impl VoiceRuntime {
                 frames,
                 manager,
                 ctrl,
+                ready,
+                counters,
             },
             endpoint,
             receive,
         )
     }
 
+    pub(crate) fn mark_gateway_ready(&self) { self.ready.send_replace(true); }
     pub(crate) fn set_contact_store(&self,store:Option<Arc<dyn MemoryGateway>>){
         if let Ok(mut session)=self.sessions.lock(){session.contact_store=store;}
     }
@@ -754,14 +805,9 @@ impl VoiceRuntime {
         };
         ctrl.connected = Some(route);
         let target = ChannelId::new(channel.channel);
-        let Ok(call) = self.manager.join(guild, target).await else {
-            self.leave(ctrl).await;
-            return false;
-        };
-        if self.permitted_route(ctx, guild, bot) != Some(channel) {
-            self.leave(ctrl).await;
-            return false;
-        }
+        // Attach SSRC mapping listeners before the handshake: Discord may
+        // announce speakers during connection establishment, not after join().
+        let call = self.manager.get_or_insert(guild);
         let mut call = call.lock().await;
         let capture = Arc::new(FrameCapture {
             route,
@@ -770,6 +816,8 @@ impl VoiceRuntime {
             bot,
             frames: self.frames.clone(),
             speakers: Mutex::default(),
+            counters: Arc::clone(&self.counters),
+            driver_valid: AtomicBool::new(true),
         });
         for event in [
             CoreEvent::SpeakingStateUpdate,
@@ -780,14 +828,22 @@ impl VoiceRuntime {
         ] {
             call.add_global_event(Event::Core(event), CaptureHandler(Arc::clone(&capture)));
         }
+        drop(call);
+        if !matches!(tokio::time::timeout(Duration::from_secs(15),self.manager.join(guild,target)).await, Ok(Ok(_))) {
+            self.leave(ctrl).await;
+            return false;
+        }
+        if self.permitted_route(ctx,guild,bot)!=Some(channel) {
+            self.leave(ctrl).await;
+            return false;
+        }
         let activated = self.sessions.lock().is_ok_and(|mut session| {
-            if session.closing { return false; }
+            if session.closing || !capture.driver_valid.load(Ordering::Acquire) { return false; }
             session.route = Some(route);
             session.room_cache=Some((Arc::clone(&ctx.cache),bot));
             session.refresh_social(Instant::now());
             true
         });
-        drop(call);
         if !activated { self.leave(ctrl).await; }
         activated
     }
@@ -802,7 +858,7 @@ impl VoiceRuntime {
         let guild = GuildId::new(route.channel.guild);
         if let Some(call) = self.manager.get(guild) {
             call.lock().await.stop();
-            if self.manager.remove(guild).await.is_err() {
+            if !matches!(tokio::time::timeout(Duration::from_secs(5),self.manager.remove(guild)).await, Ok(Ok(()))) {
                 return false;
             }
         }
@@ -979,6 +1035,25 @@ mod tests {
         assert_eq!(current.consent_now(), VoiceConsent::None);
     }
 
+    #[tokio::test]
+    async fn gateway_readiness_requires_authenticated_ready_signal(){
+        let (runtime,endpoint,_frames)=VoiceRuntime::discovered(1);
+        assert!(tokio::time::timeout(Duration::from_millis(5),endpoint.wait_gateway_ready()).await.is_err());
+        runtime.mark_gateway_ready();
+        assert!(endpoint.wait_gateway_ready().await);
+        assert_eq!(endpoint.diagnostics().queued_frames,0);
+    }
+    #[test]
+    fn diagnostics_only_count_transport_totals(){
+        let counters=VoiceCounters::default();
+        counters.speaking_packets.fetch_add(3,Ordering::Relaxed);
+        counters.unknown_speakers.fetch_add(1,Ordering::Relaxed);
+        counters.eligible_packets.fetch_add(2,Ordering::Relaxed);
+        counters.decoded_packets.fetch_add(1,Ordering::Relaxed);
+        counters.queued_frames.fetch_add(1,Ordering::Relaxed);
+        let d=counters.snapshot();
+        assert_eq!((d.speaking_packets,d.unknown_speakers,d.eligible_packets,d.decoded_packets,d.queued_frames),(3,1,2,1,1));
+    }
     #[test]
     fn consent_is_explicit_and_unrecognized_values_do_not_opt_in() {
         assert_eq!(parse_consent("off"), Some(VoiceConsent::None));

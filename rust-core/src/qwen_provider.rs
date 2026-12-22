@@ -148,6 +148,7 @@ impl QwenSpeechWorker {
         })
     }
     pub fn synthesize(&self,text:&str,lang:&str,speaker:&str,style:Option<&str>,cancel:&AtomicBool)->Result<Vec<u8>,Error>{
+        let spoken=crate::talk::normalize_spoken_text(text);let text=spoken.as_str();
         if self.config.kind!=Kind::Tts || self.config.profile==Profile::Clone || (lang!="Auto"&&!TTS_LANGUAGES.contains(&lang)) || !SPEAKERS.contains(&speaker) || !sized_text(text,800)
             || style.is_some_and(|s|self.config.profile!=Profile::Quality || !sized_text(s,160)){return Err(Error::InvalidInput)}
         self.call(json!({"op":"synthesize","text":text,"language":lang,"speaker":speaker,"instruct":style}),cancel,|v|{
@@ -161,6 +162,7 @@ impl QwenSpeechWorker {
     /// Consented local reference; caller owns enrollment, storage, and consent.
     /// No path, URL, remote service, or arbitrary speaker identity reaches the worker.
     pub fn synthesize_clone(&self,text:&str,lang:&str,reference:&[u8],transcript:Option<&str>,cancel:&AtomicBool)->Result<Vec<u8>,Error>{
+        let spoken=crate::talk::normalize_spoken_text(text);let text=spoken.as_str();
         let format=validate_wave(reference).map_err(|_|Error::InvalidInput)?;
         if self.config.kind!=Kind::Tts||self.config.profile!=Profile::Clone||
             (lang!="Auto"&&!TTS_LANGUAGES.contains(&lang))||!sized_text(text,800)||

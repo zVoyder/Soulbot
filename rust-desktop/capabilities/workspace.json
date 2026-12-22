@@ -53,6 +53,8 @@
     "allow-discord-status",
     "allow-discord-invite",
     "allow-discord-configure",
-    "allow-discord-open-portal"
+    "allow-discord-open-portal",
+    "allow-discord-start",
+    "allow-discord-stop"
   ]
 }

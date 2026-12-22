@@ -66,18 +66,59 @@ fn add_prompt_message(prompt:&mut Vec<ChatMessage>,message:ChatMessage) {
     }
     prompt.push(message);
 }
-/// Generated chat can contain paragraph breaks, tabs or non-printing
-/// controls. Speech engines accept a single printable text fragment. Keep
-/// semantic words and punctuation intact, replacing separators with one space.
+/// Generated chat retains emoji and formatting in captions. TTS receives
+/// printable words and punctuation instead of emoji names or control codes.
+/// These are natural interjections, not a promise of non-verbal voice control.
 pub(crate) fn normalize_spoken_text(text:&str)->String{
+    fn emoji_base(c:char)->bool{
+        matches!(c,'\u{1f000}'..='\u{1faff}'|'\u{2600}'..='\u{27bf}'|'\u{2b50}'|'\u{2b55}')
+    }
+    fn modifier(c:char)->bool{
+        matches!(c,'\u{fe0e}'|'\u{fe0f}'|'\u{1f3fb}'..='\u{1f3ff}'|'\u{e0020}'..='\u{e007f}')
+    }
     let mut result=String::with_capacity(text.len());
     let mut space=false;
-    for ch in text.chars(){
+    let mut previous_cue=None;
+    let mut chars=text.chars().peekable();
+    while let Some(ch)=chars.next(){
         if ch.is_whitespace()||ch.is_control(){
             if !result.is_empty(){space=true;}
+        }else if emoji_base(ch){
+            // Consume the remainder of an emoji cluster so skin tones,
+            // variation selectors and ZWJ sequences never become speech.
+            while chars.peek().is_some_and(|&c|modifier(c)){chars.next();}
+            while chars.peek()==Some(&'\u{200d}'){
+                chars.next();
+                if !chars.peek().is_some_and(|&c|emoji_base(c)){break;}
+                chars.next();
+                while chars.peek().is_some_and(|&c|modifier(c)){chars.next();}
+            }
+            let cue=match ch{
+                '😂'|'🤣'|'😆'|'😹'=>Some("Ah ah!"),
+                '😅'=>Some("Eh eh..."),
+                '😮'|'😲'|'😯'|'😳'=>Some("Oh!"),
+                '😢'|'😭'|'😔'|'😞'|'🥺'=>Some("Oh..."),
+                _=>None,
+            };
+            if let Some(cue)=cue{
+                let existing=result.trim_end_matches(|c:char|c.is_ascii_punctuation()||c.is_whitespace()).to_lowercase();
+                let duplicate_laugh=cue=="Ah ah!"&&["ahah","ah ah","haha","ha ha"].iter().any(|ending|existing.ends_with(ending));
+                let duplicate_other=matches!(cue,"Oh!"|"Oh...")&&existing.ends_with("oh");
+                if previous_cue!=Some(cue)&&!duplicate_laugh&&!duplicate_other{
+                    if !result.is_empty(){result.push(' ');}
+                    result.push_str(cue);
+                }
+                previous_cue=Some(cue);
+            }else if matches!(ch,'😡'|'😠'|'🤬')&&result.chars().last().is_some_and(char::is_alphanumeric){
+                result.push('!');
+            }
+            space=!result.is_empty();
+        }else if modifier(ch)||ch=='\u{20e3}'{
+            // A standalone presentation modifier is non-verbal.
         }else{
-            if space{result.push(' ');space=false;}
-            result.push(ch);
+            if space&&previous_cue.is_some()&&matches!(ch,'.'|'!'|'?')&&result.ends_with(ch){space=false;previous_cue=None;continue;}
+            if space&&!matches!(ch,','|'.'|'!'|'?'|';'|':'){result.push(' ');}
+            space=false;previous_cue=None;result.push(ch);
         }
     }
     result
@@ -185,7 +226,10 @@ impl TalkCoordinator {
                 let mut synth=|text:&str|->Result<(),String>{
                     let text=text.trim();
                     let spoken=normalize_spoken_text(text);
-                    if spoken.is_empty(){return Ok(());}
+                    if spoken.is_empty(){
+                        if !text.is_empty(){if !delivered.is_empty(){delivered.push(' ');}delivered.push_str(text);}
+                        return Ok(());
+                    }
                     self.verify(&job).map_err(|e|e.to_string())?;
                     if streamed_chunks==0{notify(TalkStage::Speaking,"");}
                     let first=streamed_chunks;
@@ -337,6 +381,14 @@ mod early_clause_tests{
         assert_eq!(normalize_spoken_text("  Ciao!\n\nSono Denis,\tcome stai?\r\nParliamo di città e 日本語. "), "Ciao! Sono Denis, come stai? Parliamo di città e 日本語.");
         assert_eq!(normalize_spoken_text("\n\t"),"");
         assert_eq!(normalize_spoken_text("ciao\u{0000}mondo"),"ciao mondo");
+    }
+    #[test]fn emotion_emoji_become_spoken_cues_not_literal_names(){
+        assert_eq!(normalize_spoken_text("Sei fortissimo 😂🤣!"),"Sei fortissimo Ah ah!");
+        assert_eq!(normalize_spoken_text("Ciao 😊👋🏽!"),"Ciao!");
+        assert_eq!(normalize_spoken_text("Ahah 😂"),"Ahah");
+        assert_eq!(normalize_spoken_text("Oh! 😲"),"Oh!");
+        assert_eq!(normalize_spoken_text("Non è giusto 😡"),"Non è giusto!");
+        assert_eq!(normalize_spoken_text("🙂❤️👨‍👩‍👧‍👦"),"");
     }
     #[test]fn unfinished_decimal_is_not_a_clause(){
         let text="Il valore esatto della misurazione di prova è 3,";

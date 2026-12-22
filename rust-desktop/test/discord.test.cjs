@@ -20,8 +20,10 @@ async function build(available, phase='off'){
   const window={__TAURI__:{
     core:{invoke:async(name,body)=>{
       commands.push([name,body]);
-      if(name==='discord_status')return {available,phase};
+      if(name==='discord_status')return {available,phase,diagnostics:phase==='gatewayTaskRunning'?{ticks:4,speakingPackets:3,unknownSpeakers:1,eligiblePackets:2,decodedPackets:2,queuedFrames:2,droppedFrames:0}:null};
       if(name==='discord_invite')return 'Invite opened. Choose your server in Discord.';
+      if(name==='discord_start'){phase='gatewayTaskRunning';return null;}
+      if(name==='discord_stop'){phase='off';return null;}
       if(name==='discord_configure')return true;
       if(name==='discord_open_portal')return null;
     }},
@@ -41,12 +43,13 @@ test('supported and unsupported builds do not start or invite Discord on open',a
 });
 test('Discord page has a three-step guide and never exposes a renderer credential input',()=>{
   const panel=markup.match(/<section id="screen-discord"[\s\S]*?<\/section>/)[0];
-  assert.equal((panel.match(/<button\b/g)||[]).length,3);
+  assert.equal((panel.match(/<button\b/g)||[]).length,4);
+  assert.match(panel,/Start hosting/);
   assert.match(panel,/Invite to Server/);
   assert.doesNotMatch(panel,/<(?:input|textarea|select|form)\b/);
   assert.match(panel,/Enter bot token/);
   assert.match(panel,/Developer Portal/);
-  assert.doesNotMatch(panel,/Allowed server|Allowed voice|Live transcript/i);
+  assert.doesNotMatch(panel,/Allowed server|Allowed voice|Discord live transcript/i);
 });
 test('Invite opens native official setup without passing guilds, owner, token or voice rooms',async()=>{
   const shell=await build(true);
@@ -78,4 +81,19 @@ test('guide opens only fixed official portal and protected native credential pro
   assert.match(shell.get('discord-status').textContent,/token saved securely/);
   const hosting=await build(true,'gatewayTaskRunning');
   assert.equal(hosting.get('discord-configure').disabled,true);
+});
+
+test('Start and stop hosting are explicit actions separate from invitation and work without passing a token',async()=>{
+  const shell=await build(true);
+  assert.equal(shell.get('discord-host').textContent,'Start hosting');
+  shell.get('discord-host').dispatchEvent(new Event('click'));await ticks();
+  assert.equal(shell.commands.find(([cmd])=>cmd==='discord_start')[1],undefined);
+  assert.equal(shell.get('discord-host').textContent,'Stop hosting');
+  assert.match(shell.get('discord-status').textContent,/Online/);
+  assert.match(shell.get('discord-transport-counters').textContent,/2 decoded/);
+  assert.equal(shell.get('discord-transport').hidden,false);
+  shell.get('discord-host').dispatchEvent(new Event('click'));await ticks();
+  assert.equal(shell.commands.find(([cmd])=>cmd==='discord_stop')[1],undefined);
+  assert.equal(shell.get('discord-host').textContent,'Start hosting');
+  assert.ok(!shell.commands.some(([cmd])=>cmd==='discord_invite'));
 });

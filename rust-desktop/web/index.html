@@ -484,7 +484,16 @@
           <li><div><strong>Invite to your server</strong><p class="detail">Choose a server in Discord and grant the permissions there. Use slash commands or mention your character.</p></div><button id="discord-invite" class="button button-primary" type="button" disabled>Invite to Server</button></li>
         </ol>
         <p class="device-note">Your token stays in Windows Credential Manager. You can update it here when the bot is not hosting.</p>
-        <p class="feedback" id="discord-status" role="status">Invite your Soulbot to any server you manage.</p>
+        <div class="button-group discord-host-actions">
+          <button id="discord-host" class="button button-primary" type="button" disabled>Start hosting</button>
+        </div>
+        <p class="feedback" id="discord-status" role="status">Offline. Start hosting before using the bot in Discord.</p>
+        <p class="device-note">When the bot is online, enter a voice channel and use /join. Each speaker chooses /voice-consent → Live transcription only. Use /leave to disconnect. Soulbot must stay running on this PC.</p>
+        <details id="discord-transport" class="privacy-controls" hidden>
+          <summary>Voice connection diagnostics</summary>
+          <p class="device-note">Aggregate transport counters only. No account IDs, audio or transcripts are stored here.</p>
+          <p id="discord-transport-counters" class="detail">Waiting for voice traffic.</p>
+        </details>
       </div>
     </section>
 

@@ -5,15 +5,17 @@
   const tab=document.querySelector('[data-screen="discord"]');
   const invite=document.getElementById('discord-invite');
   const status=document.getElementById('discord-status');
+  const host=document.getElementById('discord-host');
   const configure=document.getElementById('discord-configure');
   const portal=document.getElementById('discord-portal');
   const live=document.getElementById('discord-live-history');
   const captions=document.getElementById('discord-captions');
+  const transport=document.getElementById('discord-transport'),counters=document.getElementById('discord-transport-counters');
   if (![tab,invite,status].every(Boolean)) return;
   const phrases={
-    off:'Invite your Soulbot to any server you manage.',
+    off:'Offline. Start hosting before using the bot in Discord.',
     starting:'Connecting to Discord…',
-    gatewayTaskRunning:'Local host running. Confirm the bot is online in Discord.',
+    gatewayTaskRunning:'Online. Use /join in Discord to enter your voice channel.',
     stopping:'Disconnecting from Discord…',
     error:'Discord hosting stopped.',
   };
@@ -21,6 +23,10 @@
   function render(){
     invite.disabled=!available||busy||phase==='stopping';
     invite.textContent=busy?'Please wait…':'Invite to Server';
+    if(host){
+      host.textContent=phase==='gatewayTaskRunning'?'Stop hosting':phase==='starting'?'Connecting…':phase==='stopping'?'Disconnecting…':'Start hosting';
+      host.disabled=!available||busy||!api.discordStart||!api.discordStop||phase==='starting'||phase==='stopping';
+    }
     if(configure)configure.disabled=!available||busy||!api.discordConfigure||!['off','error'].includes(phase);
     if(portal)portal.disabled=!available||busy||!api.discordPortal;
   }
@@ -28,13 +34,29 @@
     try{
       const current=await api.discordStatus();
       if(!current?.available)return;
-      available=true;tab.hidden=false;phase=current.phase;
+      available=true;tab.hidden=false;
+      if(phase!==current.phase)localMessage='';
+      phase=current.phase;
       if(live)live.hidden=phase!=='gatewayTaskRunning';
+      if(transport)transport.hidden=phase!=='gatewayTaskRunning'||!current.diagnostics;
+      if(counters&&current.diagnostics){
+        const d=current.diagnostics,number=v=>Number.isSafeInteger(v)&&v>=0?v:'—';
+        counters.textContent=`${number(d.speakingPackets)} incoming · ${number(d.unknownSpeakers)} unidentified · ${number(d.eligiblePackets)} consented · ${number(d.decodedPackets)} decoded · ${number(d.queuedFrames)} queued · ${number(d.droppedFrames)} dropped`;
+      }
       if(phase!=='gatewayTaskRunning')captions?.replaceChildren();
       status.textContent=current.error||localMessage||phrases[phase]||phrases.error;
       render();
     }catch{/* Older builds may not include native Discord hosting. */}
   }
+  host?.addEventListener('click',async()=>{
+    if(host.disabled||busy)return;
+    busy=true;localMessage='';render();
+    try{
+      if(phase==='gatewayTaskRunning'){await api.discordStop();}
+      else if(phase==='off'||phase==='error'){await api.discordStart();}
+    }catch(error){localMessage=String(error?.message||error||'Could not connect the local host.').slice(0,320);}
+    finally{busy=false;await refresh();render();}
+  });
   configure?.addEventListener('click',async()=>{
     if(configure.disabled||!api.discordConfigure)return;
     busy=true;localMessage='';render();

@@ -205,7 +205,7 @@ fn formatted_multiline_model_reply_is_speakable_without_losing_human_visible_tex
     struct Multiline(Mutex<Vec<String>>);
     impl TalkRuntime for Multiline{
         fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{Ok("Ciao".into())}
-        fn reply(&self,_:&[ChatMessage],_:&AtomicBool)->Result<String,String>{Ok("Ciao Denis!\n\nEcco una risposta con\ttesto italiano.".into())}
+        fn reply(&self,_:&[ChatMessage],_:&AtomicBool)->Result<String,String>{Ok("Ciao Denis!\n\nEcco una risposta con\ttesto italiano. 😂".into())}
         fn synthesize(&self,text:&str,_:&AtomicBool)->Result<Vec<u8>,String>{
             if text.chars().any(char::is_control){return Err("Invalid native speech text".into())}
             self.0.lock().unwrap().push(text.to_owned());Ok(wave())
@@ -214,7 +214,8 @@ fn formatted_multiline_model_reply_is_speakable_without_losing_human_visible_tex
     let runtime=Multiline(Mutex::new(Vec::new()));let coordinator=TalkCoordinator::new();
     let result=coordinator.talk(&runtime,"plain",&wave(),"",|_,_|{}).unwrap();
     assert!(result.reply.contains("\n\n"));
-    assert_eq!(runtime.0.lock().unwrap()[0],"Ciao Denis! Ecco una risposta con testo italiano.");
+    assert!(result.reply.contains("😂"));
+    assert_eq!(runtime.0.lock().unwrap()[0],"Ciao Denis! Ecco una risposta con testo italiano. Ah ah!");
     coordinator.stop();
     coordinator.talk_streaming(&runtime,"stream",&wave(),"",|_,_|{},&mut |_,_|Ok(())).unwrap();
     assert!(runtime.0.lock().unwrap().iter().all(|text|!text.chars().any(char::is_control)));

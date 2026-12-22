@@ -98,6 +98,8 @@
     onStopListening(callback) { return listen('soulbot:stop-listening',callback); },
     discordStatus() { return app.core.invoke('discord_status'); },
     discordInvite() { return app.core.invoke('discord_invite'); },
+    discordStart() { return app.core.invoke('discord_start'); },
+    discordStop() { return app.core.invoke('discord_stop'); },
     discordConfigure() { return app.core.invoke('discord_configure'); },
     discordPortal() { return app.core.invoke('discord_open_portal'); },
     onDiscordCaption(callback) { return listen('soulbot:discord-caption', callback); },

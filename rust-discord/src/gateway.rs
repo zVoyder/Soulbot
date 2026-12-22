@@ -283,6 +283,8 @@ impl Handler {
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         self.bot_id.store(ready.user.id.get(), Ordering::Release);
+        #[cfg(feature = "voice")]
+        if let Some(voice) = &self.voice { voice.mark_gateway_ready(); }
         // Create/update only Soulbot's own command, never replace the guild's
         // full command set. Do not register commands in unapproved guilds.
         for installed in ready.guilds {
@@ -340,6 +342,13 @@ impl EventHandler for Handler {
             return;
         };
         if !self.guild_allowed(&ctx, guild) {
+            // Acknowledge only with a generic ephemeral refusal, never act
+            // on a guild whose membership has not yet been verified.
+            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+                CreateInteractionResponseMessage::new().ephemeral(true)
+                    .content("Soulbot is not ready in this server yet. Check local hosting and try again.")
+                    .allowed_mentions(allowed_mentions()),
+            )).await;
             return;
         }
         if command.data.name == crate::memory::COMMAND_NAME {

@@ -9,7 +9,7 @@ use soulbot_discord::{
     gateway::{GatewayConfig, ReplyEngine, build_client_with_voice_and_memory_token, build_discovered_client},
     invite::{InviteApplication, InviteError, verify_application, DEVELOPER_PORTAL},
     turn_bridge::{self, VoiceTurnConfig, VoiceTurnEvents},
-    voice::VoiceConfig,
+    voice::{VoiceConfig, VoiceEndpoint, VoiceDiagnostics},
 };
 use std::{
     collections::BTreeSet,
@@ -78,6 +78,7 @@ struct State {
     credential_busy: bool,
     retry_credential: bool,
     memory_live: Option<Arc<AtomicBool>>,
+    endpoint: Option<VoiceEndpoint>,
 }
 pub(crate) struct MemoryConfig {pub path:PathBuf,pub persona:String}
 #[derive(Default)]
@@ -88,6 +89,9 @@ impl DiscordService {
         self.state.lock().map(|state| state.status).unwrap_or(DiscordStatus {
             phase:DiscordPhase::Error,error:Some(DiscordFailure::Internal),
         })
+    }
+    pub fn diagnostics(&self) -> Option<VoiceDiagnostics> {
+        self.state.lock().ok()?.endpoint.as_ref().map(VoiceEndpoint::diagnostics)
     }
     fn reserve_credentials(&self) -> Result<CredentialReservation<'_>, DiscordFailure> {
         let mut state = self.state.lock().map_err(|_| DiscordFailure::Internal)?;
@@ -147,6 +151,19 @@ impl DiscordService {
         Ok(application)
     }
 
+    /// User-selected reconnect: access only the existing credential, no browser
+    /// invite or credential prompt. The token never leaves native code.
+    pub async fn prepare_host(&self) -> Result<InviteApplication, DiscordFailure> {
+        let token=tokio::task::spawn_blocking(native::read).await.map_err(|_|DiscordFailure::Internal)??;
+        tokio::time::timeout(STARTUP_LIMIT,verify_application(token.as_str())).await
+            .map_err(|_|DiscordFailure::GatewayUnavailable)?
+            .map_err(|err| match err {
+                InviteError::Connection=>DiscordFailure::RejectedCredential,
+                InviteError::PersonalApplicationRequired=>DiscordFailure::PersonalApplicationRequired,
+                InviteError::UnsupportedInstall=>DiscordFailure::AuthorizationCodeRequired,
+            })
+    }
+
     pub fn is_hosting(&self) -> bool {
         self.state.lock().is_ok_and(|s| s.stop.is_some())
     }
@@ -188,6 +205,7 @@ impl DiscordService {
                 let stopping=state.status.phase==DiscordPhase::Stopping;
                 state.stop.take();
                 state.memory_live.take();
+                state.endpoint.take();
                 state.status=match result {
                     Err(error) if !stopping=>DiscordStatus {phase:DiscordPhase::Error,error:Some(error)},
                     _=>DiscordStatus::default(),
@@ -260,18 +278,34 @@ async fn run(approved:HostScope,runtime:Arc<dyn TalkRuntime>,character:VoiceTurn
     {
         let mut state=status.lock().map_err(|_|DiscordFailure::Internal)?;
         if state.status.phase==DiscordPhase::Stopping { return Ok(()); }
-        state.status.phase=DiscordPhase::GatewayTaskRunning;
+        state.endpoint=Some(endpoint.clone());
     }
     let shutdown=endpoint.clone();
     let shards=client.shard_manager.clone();
     let mut gateway=tokio::spawn(async move{client.start().await});
     let mut bridge=tokio::spawn(turn_bridge::run(frames,endpoint,runtime,events,character));
-    let reason=tokio::select!{
+    // Do not announce a connected gateway until the actual authenticated
+    // Serenity READY event arrives. On timeout, fail with useful local status.
+    let initial=tokio::select!{
+        biased;
+        _=stop.changed()=>Some(Ok(())),
+        _=&mut gateway=>Some(Err(DiscordFailure::GatewayStopped)),
+        _=&mut bridge=>Some(Err(DiscordFailure::GatewayStopped)),
+        result=tokio::time::timeout(STARTUP_LIMIT,shutdown.wait_gateway_ready())=>{
+            if matches!(result,Ok(true)) {
+                if let Ok(mut state)=status.lock(){
+                    if state.status.phase==DiscordPhase::Stopping {Some(Ok(()))}
+                    else {state.status.phase=DiscordPhase::GatewayTaskRunning;None}
+                }else{Some(Err(DiscordFailure::Internal))}
+            }else{Some(Err(DiscordFailure::GatewayUnavailable))}
+        }
+    };
+    let reason=match initial {Some(reason)=>reason,None=>tokio::select!{
         biased;
         _=stop.changed()=>Ok(()),
         _=&mut gateway=>Err(DiscordFailure::GatewayStopped),
         _=&mut bridge=>Err(DiscordFailure::GatewayStopped),
-    };
+    }};
     // Permanently revoke capture before attempting graceful disconnect.
     let _=tokio::time::timeout(STOP_LIMIT,shutdown.shutdown()).await;
     bridge.abort();
