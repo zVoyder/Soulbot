@@ -1,0 +1,7 @@
+# Short speech recognition qualification (2026-12-23)
+
+Qwen3-ASR on llama.cpp b13171 ignored the requested language for `/v1/audio/transcriptions`; see upstream [PR #34309](https://github.com/ggml-org/llama.cpp/pull/34309), merged December 21. The dedicated ASR CPU and Vulkan runtimes are pinned to b13638; the conversation LLM and cloned voice runtimes retain their previously qualified b13171 binaries.
+
+Windows synthetic tests used a public Italian Pocket TTS voice, not user recordings. Three short words (ciao, sì, no), each with original, trimmed and additional silence variants, yielded exact transcription in nine of nine cases on both CPU and Vulkan. Warm Vulkan samples took 62–125 ms, excluding the first inference (1.58 s). CPU samples took 140–250 ms. Old runtime misidentified ciao and no; the corrected runtime received an explicit Italian language code. These are isolated ASR timings, not full turn latency or a claim of universal speech accuracy.
+
+The capture thresholds are revised only for speech that passes existing acoustic checks: Talk 75 ms, Discord 80 ms. Existing noise rejection and semantic interruption protections remain; native unit tests cover short voiced segments and isolated clicks. Four public optional Piper voices were downloaded and all 12 declared files checked by SHA-256. All four synthesized nonempty finite mono WAVs with the bundled Piper engine. No claims about subjective quality or automatic installation.

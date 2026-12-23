@@ -654,6 +654,28 @@ mod tests{
         assert!(root.empty());
     }
     #[test]
+    fn added_piper_voice_packages_are_optional_and_integrity_pinned(){
+        let c=ModelCatalogue::bundled().unwrap();
+        let root=Fixture::new();
+        for (id,language,total) in [
+            ("piper-it-riccardo-x-low","it-IT",28135212),
+            ("piper-en-bryce-medium","en-US",63536750),
+            ("piper-en-northern-male-medium","en-GB",63228698),
+            ("piper-en-ljspeech-high","en-US",114204494),
+        ]{
+            let package=c.package(id).unwrap();
+            assert_eq!(package.engine,"Piper");
+            assert_eq!(package.languages,vec![language.to_string()]);
+            assert_eq!(package.total_bytes(),total);
+            assert_eq!(package.source,"rhasspy/piper-voices");
+            assert_eq!(package.revision,"97f2183611472245675bc257b5849a85ad0e853e");
+            assert_eq!(package.files.len(),3);
+            assert!(package.files.iter().any(|f| f.path.ends_with("/MODEL_CARD")));
+            assert_eq!(c.status(root.path(),id).unwrap(),InstallStatus::NotInstalled);
+        }
+        assert!(root.empty());
+    }
+    #[test]
     fn install_is_atomic_and_verified_resolve_detects_same_size_tampering(){
         let c=catalogue();let root=Fixture::new();let running=AtomicBool::new(false);
         assert_eq!(c.status(root.path(),ID).unwrap(),InstallStatus::NotInstalled);

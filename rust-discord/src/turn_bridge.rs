@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{self,Receiver,Sender,error::TrySendError};
 use tokio::task::JoinHandle;
 
-const MIN_VOICED: usize = SAMPLE_RATE as usize * 150 / 1000;
+// Brief monosyllables can contain only four voiced 20-ms Discord packets.
+const MIN_VOICED: usize = SAMPLE_RATE as usize * 80 / 1000;
 const INTERRUPTION: usize = SAMPLE_RATE as usize * 60 / 1000;
 const MAX_TURN: usize = SAMPLE_RATE as usize * 15;
 const GAP: Duration = Duration::from_millis(420);
@@ -1748,6 +1749,18 @@ mod tests {
         assert!(!segment.add(&[2000; 1920], now + clock(20)));
         assert!(segment.has_finished(now + clock(700)));
         assert!(segment.wave().is_none());
+    }
+
+    #[test]
+    fn four_voiced_frames_preserve_a_short_answer_without_admitting_a_click() {
+        let now=Instant::now();
+        let mut segment=Segment::new(now);
+        for n in 0..3 { segment.add(&[2200;1920],now+clock(n*20)); }
+        assert!(segment.wave().is_none());
+        segment.add(&[2200;1920],now+clock(60));
+        segment.add(&[0;1920],now+clock(80));
+        let wave=segment.wave().expect("80ms of confirmed voiced audio reaches ASR");
+        assert_eq!(soulbot_core::validate_wave(&wave).unwrap().sample_rate,16000);
     }
 
     #[test]

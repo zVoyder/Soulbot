@@ -281,7 +281,7 @@ fn configured_engines(resources: Option<&Path>) -> Result<EnginePaths, String> {
     let llama = development_file("SOULBOT_LLAMA_BIN")?;
     let piper = development_file("SOULBOT_PIPER_BIN")?;
     if let (Some(whisper), Some(llama), Some(piper)) = (&whisper, &llama, &piper) {
-        return Ok(EnginePaths { whisper: whisper.clone(), llama: llama.clone(), llama_accelerated:None,native_tts:None,native_tts_accelerated:None,linnet:None,pocket:None,piper: piper.clone() });
+        return Ok(EnginePaths { whisper: whisper.clone(), llama: llama.clone(), llama_accelerated:None,llama_asr:None,llama_asr_accelerated:None,native_tts:None,native_tts_accelerated:None,linnet:None,pocket:None,piper: piper.clone() });
     }
     let packaged = EnginePaths::from_resources(resources.ok_or(
         "The Soulbot engine resources could not be located. Repair the installation."
@@ -289,6 +289,8 @@ fn configured_engines(resources: Option<&Path>) -> Result<EnginePaths, String> {
     Ok(EnginePaths {
         whisper: whisper.unwrap_or(packaged.whisper),
         llama_accelerated:if llama.is_some(){None}else{packaged.llama_accelerated},
+        llama_asr:if llama.is_some(){None}else{packaged.llama_asr},
+        llama_asr_accelerated:if llama.is_some(){None}else{packaged.llama_asr_accelerated},
         llama: llama.unwrap_or(packaged.llama),
         native_tts:packaged.native_tts,
         native_tts_accelerated:packaged.native_tts_accelerated,
@@ -834,7 +836,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
             }
         },
     })};
-    let EnginePaths { whisper: whisper_executable, llama: llama_executable, llama_accelerated,native_tts:_,native_tts_accelerated:_,linnet:_,pocket:_,piper: piper_executable } =
+    let EnginePaths { whisper: whisper_executable, llama: llama_executable, llama_accelerated,llama_asr,llama_asr_accelerated,native_tts:_,native_tts_accelerated:_,linnet:_,pocket:_,piper: piper_executable } =
         configured_engines(engine_resources.as_deref())?;
     // Interim captions use an independent process, never cancel or unload the
     // selected Qwen ASR worker when the final utterance arrives. A previously
@@ -847,8 +849,10 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     let transcriber=if let Some(pack)=native_asr{
         let projector=pack.config_file.ok_or("Native Qwen ASR projector is missing.")?;
         let config=LlamaConfig{
-            executable:llama_executable.clone(),
-            accelerated_executable:if option_env!("SOULBOT_NATIVE_ASR_VULKAN_TESTED")==Some("1"){llama_accelerated.clone()}else{None},
+            executable:llama_asr.clone().unwrap_or_else(||llama_executable.clone()),
+            accelerated_executable:if option_env!("SOULBOT_NATIVE_ASR_VULKAN_TESTED")==Some("1"){
+                if llama_asr.is_some(){llama_asr_accelerated.clone()}else{llama_accelerated.clone()}
+            }else{None},
             model:pack.primary_model,model_id:pack.id,context_size:Some(4096),thinking:false};
         Transcriber::Native{runtime:LlamaRuntime::new_audio(config,projector).map_err(|e|e.to_string())?,language:speech_language.map(|l|l.native)}
     }else{match (qwen_worker,whisper_model){

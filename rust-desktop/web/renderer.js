@@ -11,7 +11,7 @@ const ui = Object.fromEntries([
 const api = window.soulbot;
 const media = navigator.mediaDevices;
 const rate = 16000, maxSeconds = 30;
-const preRollSeconds = 0.32, minSpeechSeconds = 0.115, tailSeconds = 0.18;
+const preRollSeconds = 0.32, minSpeechSeconds = 0.075, tailSeconds = 0.18;
 const detectionProfile={minimum:.0025,ratio:2.35};
 let automaticSensitivity=getSelection('mic-auto-sensitivity')!=='disabled';
 let sensitivity=Number(getSelection('mic-sensitivity'));
