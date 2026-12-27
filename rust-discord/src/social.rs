@@ -201,7 +201,16 @@ pub(crate) fn exact_address(name:&str,phrase:&str)->bool{
     let offset=usize::from(words.first().is_some_and(|s|matches!(s.as_str(),"hey"|"hi"|"hello"|"ciao"|"ehi"|"ok"|"salve")));
     words.get(offset..).is_some_and(|tail|tail.starts_with(&wanted))
 }
+// A narrow spelling accommodation for Italian ASR of an English display
+// name (e.g. Souly -> Soli/Suli). The caller still requires a genuine
+// direct request and rejects a collision with a consenting human alias.
+fn near_pronunciation(wanted:&str,heard:&str)->bool{
+    if !(4..=12).contains(&wanted.chars().count())||!wanted.ends_with('y')||!wanted.contains("ou"){return false;}
+    let base=wanted.strip_suffix('y').unwrap_or(wanted);
+    ["o","u"].into_iter().any(|v|format!("{}i",base.replacen("ou",v,1))==heard)
+}
 fn near_name(wanted:&str,heard:&str)->bool{
+    if near_pronunciation(wanted,heard){return true;}
     let a=wanted.chars().collect::<Vec<_>>();let b=heard.chars().collect::<Vec<_>>();
     if a.len()<4||b.len()<3||a.len().abs_diff(b.len())>1||a.first()!=b.first(){return false;}
     if a.len()==b.len(){return a.iter().zip(&b).filter(|(x,y)|x!=y).count()==1;}
@@ -280,6 +289,14 @@ mod tests {
         assert!(!addressed("Mario","Mario mi ha risposto ieri"));
         assert!(addressed("Mario","Mario mi senti?"));
         assert!(addressed("Souly","Souli mi senti?"));
+        assert!(addressed("Souly","Soli, mi senti?"));
+        // Actual offline Windows CPU model output from public synthetic QA voice.
+        assert!(addressed("Souly","Soli mi senti."));
+        assert!(addressed("Souly","Souly, mi senti."));
+        assert!(addressed("Souly","Suli puoi aiutarmi?"));
+        assert!(!addressed("Souly","Soli Denis e Luca stanno parlando."));
+        assert!(!addressed("Souly","Soli"));
+        assert!(!addressed_with_labels("Souly","Soli, mi senti?",&["Soli".into()]));
         assert!(addressed_with_labels("Souly Rossi","Souli mi senti?",&["Denis".into(),"Luca".into()]));
         assert!(!addressed_with_labels("Souly Rossi","Souli mi senti?",&["Souli".into(),"Luca".into()]));
         assert!(!addressed_with_labels("Souly Rossi","Luca mi senti?",&["Luca".into()]));
