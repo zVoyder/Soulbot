@@ -4,7 +4,7 @@ use soulbot_core::discord::{Snowflake,VoiceRoute};
 use std::{collections::{BTreeMap,BTreeSet},time::{Duration,Instant}};
 
 const MAX_HUMANS:usize=16;
-const MAX_GREETING_HUMANS:usize=3;
+const MAX_GREETING_HUMANS:usize=16;
 const MAX_KNOWN:usize=256;
 const QUIET:Duration=Duration::from_millis(800);
 const JOIN_WINDOW:Duration=Duration::from_secs(35);
@@ -163,29 +163,29 @@ impl SocialState {
         if room.greeted.len().saturating_add(room.pending.len())>MAX_KNOWN{
             room.pending.clear();return None;
         }
-        if members.len()>MAX_GREETING_HUMANS||room.pending.is_empty()||members!=consented||
+        if members.len()>MAX_GREETING_HUMANS||room.pending.is_empty()||consented.is_empty()||!members.is_superset(consented)||
             now.saturating_duration_since(room.activity)<QUIET||
             now.saturating_duration_since(room.changed)<QUIET||
             self.last_greeting.is_some_and(|t|now.saturating_duration_since(t)<ROOM_COOLDOWN){
             return None;
         }
-        let targets=room.pending.iter().copied().filter(|id|
+        let targets=room.pending.iter().copied().filter(|id|consented.contains(id)).filter(|id|
             self.last_target.get(id).is_none_or(|t|now.saturating_duration_since(*t)>=PERSON_COOLDOWN))
             .collect::<BTreeSet<_>>();
         if targets.is_empty(){return None;}
         let kind=if targets.iter().all(|id|self.known.contains_key(id)){GreetingKind::WelcomeBack}else{GreetingKind::Introduction};
         // Reserve once (even if speech later interrupts synthesis). No delayed
         // retries or repeated greetings after a failed/aborted greeting.
-        room.greeted.extend(room.pending.iter().copied());
-        room.pending.clear();
+        room.greeted.extend(targets.iter().copied());
+        room.pending.retain(|id|!targets.contains(id));
         self.last_greeting=Some(now);
         self.last_target.retain(|_,time|now.saturating_duration_since(*time)<PERSON_COOLDOWN);
         for id in &targets{self.last_target.insert(*id,now);}
-        Some(GreetingTicket{route:room.route,members:members.clone(),kind,epoch:room.epoch})
+        Some(GreetingTicket{route:room.route,members:consented.clone(),kind,epoch:room.epoch})
     }
     pub fn allowed(&self,ticket:&GreetingTicket,consented:&BTreeSet<Snowflake>)->bool{
         self.room.as_ref().is_some_and(|room|room.route==ticket.route&&room.epoch==ticket.epoch&&
-            room.members.as_ref()==Some(&ticket.members)&&consented==&ticket.members)
+            room.members.as_ref().is_some_and(|members|members.is_superset(&ticket.members))&&consented==&ticket.members)
     }
 }
 
@@ -231,7 +231,7 @@ pub(crate) fn addressed(name:&str,phrase:&str)->bool{
     if exact&&normalized.find(&lowercase_name).and_then(|index|normalized.get(index+lowercase_name.len()..)).is_some_and(|tail|
         tail.starts_with([',',':','!','?','.'])){return true;}
     matches!(remaining[0].as_str(),"can"|"could"|"would"|"what"|"how"|"why"|"where"|"when"|"please"|"tell"|
-        "puoi"|"potresti"|"come"|"cosa"|"che"|"perché"|"perche"|"dove"|"quando"|"dimmi"|"scrivi"|"manda"|"rispondi"|"ascolta")||
+        "puoi"|"potresti"|"come"|"cosa"|"che"|"perché"|"perche"|"dove"|"quando"|"dimmi"|"scrivi"|"manda"|"rispondi"|"ascolta"|"mutati"|"smutati"|"smetti"|"smettila"|"fermati"|"vai"|"esci"|"stop"|"mute"|"unmute"|"leave")||
         (remaining[0]=="mi"&&remaining.get(1).is_some_and(|word|matches!(word.as_str(),"senti"|"ascolti"|"dici"|"aiuti"|"puoi"|"potresti"|"spieghi")))
 }
 
@@ -295,7 +295,7 @@ mod tests {
     fn greetings_need_small_quiet_all_consented_room_and_dedup(){
         let now=Instant::now();let r=route();let mut social=SocialState::default();
         social.observe(r,Some(ids(&[1,2])),now);
-        assert!(social.reserve(now+QUIET,&ids(&[1])).is_none());
+        assert!(social.reserve(now+QUIET,&ids(&[])).is_none());
         social.activity(r,now+QUIET);
         assert!(social.reserve(now+QUIET,&ids(&[1,2])).is_none());
         let ticket=social.reserve(now+QUIET*2,&ids(&[1,2])).unwrap();
@@ -308,6 +308,47 @@ mod tests {
         assert!(social.reserve(now+ROOM_COOLDOWN,&ids(&[1,2])).is_none());
         social.observe(r,Some(ids(&[1,2,3,4])),now+ROOM_COOLDOWN);
         assert!(social.reserve(now+ROOM_COOLDOWN+QUIET,&ids(&[1,2,3,4])).is_none());
+    }
+    #[test]
+    fn simulated_newcomer_greeting_ignores_refusing_bystanders(){
+        for n in [2u64,4,8,12,16]{
+            let now=Instant::now();let route=route();let mut social=SocialState::default();
+            let original=(1..n).collect::<BTreeSet<_>>();
+            let consenting=original.iter().copied().filter(|id|id%2==0).collect::<BTreeSet<_>>();
+            social.observe(route,Some(original.clone()),now);
+            if !consenting.is_empty(){assert!(social.reserve(now+QUIET,&consenting).is_some());}
+            let joined=now+ROOM_COOLDOWN+QUIET*2;
+            let expanded=(1..=n).collect::<BTreeSet<_>>();
+            social.observe(route,Some(expanded.clone()),joined);
+            assert!(social.reserve(joined+QUIET,&consenting).is_none());
+            social.consent_activated(route,n,joined+QUIET*2);
+            let accepted=consenting.iter().copied().chain([n]).collect::<BTreeSet<_>>();
+            let intro=social.reserve(joined+QUIET*3,&accepted).unwrap();
+            assert!(accepted.len()<expanded.len());
+            assert_eq!(intro.members,accepted);assert!(!intro.members.contains(&1)); // bystander still refused
+            assert!(social.allowed(&intro,&accepted));assert!(social.reserve(joined+QUIET*4,&accepted).is_none());
+            eprintln!("SIMULATION newcomer mixed participants={n} refused={} greeting=1 duplicates=0",expanded.len()-accepted.len());
+        }
+    }
+    #[test]
+    fn simulated_newcomers_in_large_rooms_are_greeted_once_after_consent(){
+        for n in [2u64,4,8,12,16]{
+            let now=Instant::now();let route=route();let mut social=SocialState::default();
+            let original=(1..n).collect::<BTreeSet<_>>();
+            social.observe(route,Some(original.clone()),now);
+            let first=social.reserve(now+QUIET,&original).unwrap();
+            assert!(social.allowed(&first,&original));
+            let joined=now+ROOM_COOLDOWN+QUIET*2;
+            let expanded=(1..=n).collect::<BTreeSet<_>>();
+            social.observe(route,Some(expanded.clone()),joined);
+            assert!(social.reserve(joined+QUIET,&original).is_none());
+            social.consent_activated(route,n,joined+QUIET*2);
+            let intro=social.reserve(joined+QUIET*3,&expanded).unwrap();
+            assert_eq!(intro.kind,GreetingKind::Introduction);
+            assert!(social.allowed(&intro,&expanded));
+            assert!(social.reserve(joined+QUIET*4,&expanded).is_none());
+            eprintln!("SIMULATION newcomer participants={n} pre_consent_greetings=0 after_consent_greetings=1 duplicates=0");
+        }
     }
     #[test]
     fn delayed_consent_and_transient_unknown_roster_allow_one_safe_opening(){

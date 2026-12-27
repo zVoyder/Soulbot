@@ -70,11 +70,36 @@ fn strip_prefixes<'a>(text:&'a str,prefixes:&[&str])->Option<&'a str>{
     prefixes.iter().find_map(|prefix|normalized_prefix(text,prefix).map(|end|trim_directive(&text[end..])))
 }
 
+/// A small, literal self-control vocabulary. Never infer moderation,
+/// member targets or commands from generated LLM output.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) enum VoiceControl{Mute,Unmute,Stop,Leave}
+pub(crate) fn requested_control(transcript:&str,companion:&str)->Option<VoiceControl>{
+    if transcript.chars().count()>100||transcript.contains(['"','“','”','«','»','`','\n','\r']){return None;}
+    let mut text=transcript.trim();
+    for hello in ["ciao","ehi","hey","ok"]{if let Some(after)=strip_prefixes(text,&[hello]){text=after;break;}}
+    if !companion.trim().is_empty(){
+        if let Some(after)=strip_prefixes(text,&[companion]){text=after;}
+        else if let Some(first)=companion.split_whitespace().next(){if let Some(after)=strip_prefixes(text,&[first]){text=after;}}
+    }
+    for polite in ["per favore","puoi","potresti","please","can you"]{if let Some(after)=strip_prefixes(text,&[polite]){text=after;}}
+    let command=text.trim().trim_end_matches(['.','!','?']).to_lowercase();
+    match command.as_str(){
+        "mutati"|"mutati il microfono"|"disattiva il tuo microfono"|"mute yourself"=>Some(VoiceControl::Mute),
+        "smutati"|"riattiva il tuo microfono"|"unmute yourself"=>Some(VoiceControl::Unmute),
+        "smetti"|"smettila"|"smetti di parlare"|"fermati"|"stop"|"stop talking"=>Some(VoiceControl::Stop),
+        "vai via"|"esci dalla chiamata"|"esci dal vocale"|"esci dal canale vocale"|"leave the call"|"leave voice"=>Some(VoiceControl::Leave),
+        _=>None,
+    }
+}
+
 pub(crate) fn requested_post(transcript:&str,companion:&str)->PostIntent{
     let mut text=transcript.trim();
     if text.chars().count()>1900||text.contains(['\n','\r','`']){return PostIntent::None;}
+    for greeting in ["ciao","ehi","hey","ok"]{if let Some(after)=strip_prefixes(text,&[greeting]){text=after;break;}}
     if !companion.trim().is_empty(){
         if let Some(after)=strip_prefixes(text,&[companion]){text=after;}
+        else if let Some(first)=companion.split_whitespace().next(){if let Some(after)=strip_prefixes(text,&[first]){text=after;}}
     }
     for polite in ["per favore","please","potresti","puoi","could you","can you","vorrei che","per piacere"]{
         if let Some(after)=strip_prefixes(text,&[polite]){text=after;}
@@ -108,7 +133,7 @@ pub(crate) fn requested_post(transcript:&str,companion:&str)->PostIntent{
         let after=trim_directive(after);
         let reference=after.trim_end_matches(['.','!','?']).to_lowercase();
         if reference.trim().is_empty(){
-            return if explicit_message{PostIntent::Clarify}else{PostIntent::LastReply};
+            return if !explicit_message&&matches!(text.split_whitespace().next().unwrap_or("").to_lowercase().as_str(),"scrivilo"|"scrivila"|"mandalo"|"invialo"){PostIntent::LastReply}else{PostIntent::Clarify};
         }
         if matches!(reference.as_str(),"quello che hai detto"|"la tua risposta"|"your last answer"|"what you said"){
             return PostIntent::LastReply;
@@ -439,7 +464,7 @@ mod tests{
             assert_eq!(request.destination(),&PostDestination::Current);
             assert_eq!(request.text(),"Ciao a tutti!");
         }
-        assert_eq!(requested_post("Mario, scrivi in chat.","Mario"),PostIntent::LastReply);
+        assert_eq!(requested_post("Mario, scrivi in chat.","Mario"),PostIntent::Clarify);
         assert_eq!(requested_post("Mario, scrivilo in chat.","Mario"),PostIntent::LastReply);
         assert_eq!(requested_post("Mario, invia un messaggio in chat.","Mario"),PostIntent::Clarify);
         assert_eq!(requested_post("Mario, scrivi quello che hai detto in chat.","Mario"),PostIntent::LastReply);
