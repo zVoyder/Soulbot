@@ -12,7 +12,7 @@ use serenity::all::{
     UserId, VoiceState, ComponentInteraction, CreateActionRow, CreateButton, ButtonStyle, CreateAllowedMentions,
 };
 use serenity::async_trait;
-use discortp::{Packet,PacketSize,rtp::RtpExtensionPacket};
+use discortp::{Packet,rtp::RtpPacket};
 use songbird::driver::DecodeMode;
 use songbird::{CoreEvent, Event, EventContext, EventHandler, Songbird};
 use soulbot_core::discord::{Channel, Destination, DiscordPolicy, Snowflake, VoiceConsent, VoiceRoute};
@@ -795,6 +795,24 @@ impl VoiceEndpoint {
     }
 }
 
+/// Songbird's raw RTP event (not the older VoiceTick packet) has already
+/// transport/DAVE-decrypted the speech and supplies an offset past the
+/// COMPLETE RTP extension plus a trailing byte count. Never parse that
+/// offset slice as another extension: it starts at the Opus TOC byte.
+fn decrypted_opus_payload<'a>(rtp:&'a RtpPacket<'_>,offset:usize,end_pad:usize)->Option<&'a[u8]>{
+    let payload=rtp.payload();
+    let end=payload.len().checked_sub(end_pad)?;
+    if rtp.get_extension()!=0{
+        // Validate the original clear RTP extension preamble, not the Opus
+        // bytes. A transport-decrypt fallback reports an offset before this
+        // complete extension and must not reach the codec.
+        let header=payload.get(..4)?;
+        let words=u16::from_be_bytes([header[2],header[3]]) as usize;
+        if offset!=4+4*words{return None;}
+    }else if offset!=0{return None;}
+    let opus=payload.get(offset..end)?;
+    (!opus.is_empty()).then_some(opus)
+}
 struct SpeakerDecoder{speaker:Snowflake,stamp:u64,sequence:Option<u16>,last_used:Instant,codec:opus2::Decoder}
 fn decode_speaker(decoders:&mut BTreeMap<u32,SpeakerDecoder>,ssrc:u32,speaker:Snowflake,stamp:u64,sequence:u16,opus:&[u8])->Option<Vec<i16>>{
     if decoders.get(&ssrc).is_some_and(|state|state.speaker!=speaker||state.stamp!=stamp){decoders.remove(&ssrc);}
@@ -977,14 +995,7 @@ impl EventHandler for FrameCapture {
                 let Some(entry)=session.entries.get(&speaker)else{return None;};
                 if entry.allowed==VoiceConsent::None||entry.capture_after>Instant::now()||!account_in_channel(&self.cache,self.route.channel,speaker){return None;}
                 let stamp=entry.stamp;self.counters.eligible_packets.fetch_add(1,Ordering::Relaxed);
-                let payload=rtp.payload();
-                let Some(end)=payload.len().checked_sub(packet.payload_end_pad)else{return None;};
-                let Some(mut opus)=payload.get(packet.payload_offset..end)else{return None;};
-                if rtp.get_extension()!=0{
-                    let Some(ext)=RtpExtensionPacket::new(opus)else{return None;};
-                    let Some(rest)=opus.get(ext.packet_size()..)else{return None;};opus=rest;
-                }
-                if opus.is_empty(){return None;}
+                let Some(opus)=decrypted_opus_payload(&rtp,packet.payload_offset,packet.payload_end_pad)else{return None;};
                 let seq:u16=rtp.get_sequence().into();
                 let Some(pcm)=decode_speaker(&mut decoders,ssrc,speaker,stamp,seq,opus)else{return None;};
                 self.counters.decoded_packets.fetch_add(1,Ordering::Relaxed);
@@ -1788,6 +1799,38 @@ mod tests {
         let session=accepted.sessions.lock().unwrap();
         assert!(!session.entries.contains_key(&3));
         assert_eq!(session.consent(accepted.route,3),VoiceConsent::None);
+    }
+    #[test]
+    fn raw_rtp_extension_and_transport_dave_tail_decode_real_opus_exactly_once(){
+        let mut encoder=opus2::Encoder::new(48000,opus2::Channels::Stereo,opus2::Application::Voip).unwrap();
+        let mut opus=vec![0u8;4000];let frame=(0..1920).map(|i|((i as f64*0.071).sin()*9000.0) as i16).collect::<Vec<_>>();
+        let count=encoder.encode(&frame,&mut opus).unwrap();opus.truncate(count);
+        assert!(!opus.is_empty());
+        // RTP v2, X=1, Opus payload type, sequence 1, SSRC 7. A real
+        // RFC 5285-style extension preamble and one 32-bit extension word.
+        let mut packet=vec![0x90,0x78,0,1,0,0,0,0,0,0,0,7,0xbe,0xde,0,1,0x10,0x09,0,0];
+        packet.extend_from_slice(&opus);
+        // Songbird counts transport nonce/tag and already-decrypted DAVE
+        // trailing bytes as an end byte count. This fixture simulates that
+        // output contract, not DAVE authentication itself.
+        let tail=31usize;packet.extend(std::iter::repeat_n(0xaa,tail));
+        let rtp=RtpPacket::new(&packet).unwrap();let payload=decrypted_opus_payload(&rtp,8,tail).unwrap();
+        assert_eq!(payload,&opus);
+        // Reproduce the shipped regression on the same real encoded bytes.
+        use discortp::{PacketSize,rtp::RtpExtensionPacket};
+        let previously_double_skipped=RtpExtensionPacket::new(payload).and_then(|ext|payload.get(ext.packet_size()..));
+        assert_ne!(previously_double_skipped,Some(opus.as_slice()));
+        let mut decoders=BTreeMap::new();
+        let pcm=decode_speaker(&mut decoders,rtp.get_ssrc(),2,1,rtp.get_sequence().into(),payload).unwrap();
+        assert_eq!(pcm.len(),1920);assert!(pcm.iter().any(|sample|sample.abs()>100));
+        assert!(decrypted_opus_payload(&rtp,0,tail).is_none()); // decrypt fallback
+        assert!(decrypted_opus_payload(&rtp,4,tail).is_none()); // incomplete offset
+        assert!(decrypted_opus_payload(&rtp,8,usize::MAX).is_none());
+        assert!(decrypted_opus_payload(&rtp,8,tail+count).is_none());
+        // Ordinary RTP without extensions must not skip the Opus TOC.
+        let mut plain=packet[..12].to_vec();plain[0]=0x80;plain.extend_from_slice(&opus);plain.extend(std::iter::repeat_n(0xaa,tail));
+        let rtp=RtpPacket::new(&plain).unwrap();assert_eq!(decrypted_opus_payload(&rtp,0,tail),Some(opus.as_slice()));
+        assert!(decrypted_opus_payload(&rtp,4,tail).is_none());
     }
     #[test]
     fn selective_opus_decoder_handles_sequence_and_generation(){
