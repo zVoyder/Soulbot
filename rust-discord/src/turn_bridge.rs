@@ -39,7 +39,11 @@ const GROUP_BATCH_LIMIT:usize=4;
 const GROUP_BATCH_ADJACENCY:Duration=Duration::from_millis(300);
 const GROUP_COALESCE_LIMIT:Duration=Duration::from_millis(30);
 const TICK: Duration = Duration::from_millis(30);
-const MAX_SPEAKERS: usize = 16;
+// Capture all consenting participants in a verified large room, but only
+// retain 16 completed candidates and 16 text rows. At full capacity,
+// raw mono segment memory is bounded by 64 * 15s * 48kHz * 2 bytes.
+const MAX_SPEAKERS: usize = crate::social::MAX_VERIFIED_HUMANS;
+const FRESH_PRIORITY_BACKLOG: usize = 8;
 const FOLLOWUP_WINDOW: Duration = Duration::from_secs(14);
 const SAMPLE_CEILING: usize = SAMPLE_RATE as usize * 120 / 1000;
 const RMS_GATE: f64 = 420.0;
@@ -505,7 +509,7 @@ fn queue_candidate(queue:&mut VecDeque<Candidate>,candidate:Candidate){
     queue.push_back(candidate);
 }
 // Keep each participant's actual input and identity separate. Batching is
-// local only, for the same currently quiet, all-consented room generation.
+// local only, for the same verified consenting-only room generation.
 struct GroupText { candidate:Candidate, text:String }
 struct GroupBatch { epoch:u64, frame:Arc<VoiceFrame>, cancelled:Arc<AtomicBool>, worker:JoinHandle<Option<Vec<GroupText>>> }
 impl Drop for GroupBatch{fn drop(&mut self){self.cancelled.store(true,Ordering::Release);}}
@@ -525,8 +529,16 @@ fn take_group_candidates(queue:&mut VecDeque<Candidate>,now:Instant)->Option<(u6
 // an addressed turn is not stuck behind several other ASR requests. The
 // rolling text context still retains prior authorized speakers separately.
 fn take_next_group_candidate(queue:&mut VecDeque<Candidate>,now:Instant)->Option<(u64,Vec<Candidate>)>{
-    let (index,epoch)=queue.iter().enumerate().find_map(|(index,candidate)|
-        candidate.fresh(now).then(||candidate.frame.consented_group_now()).flatten().map(|epoch|(index,epoch)))?;
+    let eligible=|candidate:&Candidate|candidate.fresh(now).then(||candidate.frame.consented_group_now()).flatten();
+    // No address guess from raw PCM. Under pressure prioritize the newest
+    // completed utterance; below the high-water mark return to FIFO. The
+    // caller serves recognized direct turns before starting another decode.
+    let chosen=if queue.len()>FRESH_PRIORITY_BACKLOG{
+        queue.iter().enumerate().rev().find_map(|(i,c)|eligible(c).map(|epoch|(i,epoch)))
+    }else{
+        queue.iter().enumerate().find_map(|(i,c)|eligible(c).map(|epoch|(i,epoch)))
+    };
+    let (index,epoch)=chosen?;
     Some((epoch,vec![queue.remove(index)?]))
 }
 fn coalesce_next_group_candidate(queue:&VecDeque<Candidate>,pending:&BTreeMap<Snowflake,Pending>,now:Instant)->bool{
@@ -2186,7 +2198,7 @@ mod tests {
     /// Reproducible, scripted host-pipeline simulation. Scores are injected
     /// model outputs, not a claim about a real model's semantic accuracy.
     #[tokio::test]
-    async fn scripted_group_simulation_2_4_8_12_16_and_oversize(){
+    async fn scripted_group_simulation_2_to_64_and_oversize(){
         struct Sim{transcript:&'static str,score:&'static str,asr:AtomicUsize,decisions:AtomicUsize,replies:AtomicUsize,cloud:AtomicUsize}
         impl TalkRuntime for Sim{
             fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{panic!("ASR hints must be routed")}
@@ -2216,13 +2228,13 @@ mod tests {
             ("Ho comprato il pane.","0.71",false,false,false),
             ("Sentiamo cosa ne pensa il bot?","0.99 maybe",false,false,false),
         ];
-        for (count,all) in [(2,false),(4,false),(8,false),(12,false),(16,false),(2,true),(4,true),(8,true),(12,true),(16,true),(20,false)]{
+        for (count,all) in [(2,false),(4,false),(8,false),(12,false),(16,false),(20,false),(32,false),(64,false),(2,true),(4,true),(8,true),(12,true),(16,true),(20,true),(32,true),(64,true),(65,false)]{
             let frames=crate::voice::test_simulated_room(count,false,all);
             let accepted=frames.len();assert!(accepted>=1);assert_eq!(accepted==count,all);
             let mut cases=0;let mut expected_speech=0;let mut replies=0;let mut false_interventions=0;let mut missed=0;let mut asr_us=0u128;let mut first_audio_us=0u128;
             for (index,(speech,score,expected,direct,followup)) in scenarios.iter().copied().enumerate(){
-                if count>16&&!direct{continue;}
-                let frame=Arc::clone(&frames[index%frames.len()]);
+                if count>crate::social::MAX_VERIFIED_HUMANS&&(!direct||followup){continue;}
+                let frame=Arc::clone(&frames[frames.len()-1-index%frames.len()]);
                 let sim=Arc::new(Sim{transcript:speech,score,asr:AtomicUsize::new(0),decisions:AtomicUsize::new(0),replies:AtomicUsize::new(0),cloud:AtomicUsize::new(0)});
                 let runtime:Arc<dyn TalkRuntime>=sim.clone();
                 let events=Arc::new(Events::default());
@@ -2259,39 +2271,54 @@ mod tests {
                 cases+=1;expected_speech+=usize::from(expected);replies+=usize::from(result.is_some());
                 if expected&&!result.is_some(){missed+=1;}if !expected&&result.is_some(){false_interventions+=1;}
                 if direct{assert_eq!(sim.decisions.load(Ordering::Acquire),0,"direct command hit classifier");}
+                else{assert_eq!(sim.decisions.load(Ordering::Acquire),1,"ambiguous turn did not reach selected classifier");}
+                assert_eq!(sim.cloud.load(Ordering::Acquire),usize::from(!direct)+usize::from(expected),"consenting-only cloud routing changed");
                 if result.is_some(){assert_eq!(sim.replies.load(Ordering::Acquire),1);first_audio_us+=first_audio.unwrap_or(0);}
                 assert_eq!(result.is_some(),expected,"room {count}, {speech}");
             }
             eprintln!("SIMULATION participants={count} consented={accepted} ignored={} cases={cases} expected_replies={expected_speech} replies={replies} false={false_interventions} missed={missed} mock_asr_mean_us={} mock_prepared_to_first_tts_mean_us={}",count-accepted,asr_us/(cases.max(1) as u128),first_audio_us/(replies.max(1) as u128));
             assert_eq!(false_interventions,0);assert_eq!(missed,0);
         }
-        let mixed=crate::voice::test_simulated_room(8,true,false);assert!(!mixed[0].cloud_group_now());assert!(mixed[0].cloud_speaker_now());
+        for count in [8,20,32,64]{let mixed=crate::voice::test_simulated_room(count,true,false);assert!(!mixed[0].cloud_group_now());assert!(mixed[0].cloud_speaker_now());}
     }
     #[test]
     fn full_room_overlapping_speaker_queue_is_fair_and_keeps_context(){
-        let frames=crate::voice::test_simulated_room(16,false,true);
-        let now=Instant::now();let mut queue=VecDeque::new();
-        for (index,frame) in frames.iter().enumerate(){
-            queue_candidate(&mut queue,Candidate{frame:Arc::clone(frame),wave:vec![],ended:now-clock(20*(16-index as u64))});
+        for n in [16usize,20,32,64] {
+            let frames=crate::voice::test_simulated_room(n,false,true);
+            let now=Instant::now();let mut queue=VecDeque::new();
+            for (index,frame) in frames.iter().enumerate(){
+                queue_candidate(&mut queue,Candidate{frame:Arc::clone(frame),wave:vec![],ended:now-clock(20*(n-index) as u64)});
+            }
+            assert_eq!(queue.len(),MAX_CANDIDATES);
+            // Oldest waiting utterances expire/are evicted; a newer request from
+            // any speaker, even one whose old turn was dropped, gets a slot.
+            queue_candidate(&mut queue,Candidate{frame:Arc::clone(&frames[0]),wave:vec![],ended:now});
+            assert_eq!(queue.len(),MAX_CANDIDATES);assert_eq!(queue.back().unwrap().frame.speaker,1);
+            let mut order=Vec::new();let mut window=GroupWindow::default();
+            #[derive(Default)]struct Events;impl VoiceTurnEvents for Events{}
+            while let Some((epoch,mut candidates))=take_next_group_candidate(&mut queue,now){
+                assert_eq!(candidates.len(),1);let candidate=candidates.pop().unwrap();order.push(candidate.frame.speaker);
+                window.observe(vec![GroupText{candidate,text:"Un punto della discussione.".into()}],epoch,now,&Events);
+            }
+            assert_eq!(order.first(),Some(&1));
+            assert_eq!(order.iter().copied().collect::<std::collections::BTreeSet<_>>().len(),MAX_CANDIDATES);
+            assert_eq!(order.len(),MAX_CANDIDATES);
+            assert_eq!(window.lines.len(),GROUP_CONTEXT_ROWS);
+            // A previously evicted speaker can speak again and enter the
+            // bounded context, independently of total room size.
+            queue_candidate(&mut queue,Candidate{frame:Arc::clone(&frames[1]),wave:vec![],ended:now+clock(1)});
+            let (epoch,mut next)=take_next_group_candidate(&mut queue,now+clock(1)).unwrap();
+            window.observe(vec![GroupText{candidate:next.pop().unwrap(),text:"Mario, puoi aiutarmi?".into()}],epoch,now+clock(1),&Events);
+            let (_,_,turn)=window.take_opportunity("Mario",now+clock(1)).unwrap();
+            assert!(turn.direct);assert_eq!(window.lines.len(),GROUP_CONTEXT_ROWS);
+            assert_eq!(turn.context.matches(" said: ").count(),GROUP_CONTEXT_ROWS);
+            assert!(queue.is_empty());
+            eprintln!("SIMULATION {n} simultaneous accepted speakers: processed={}, intentionally_superseded_or_evicted={}, duplicate=0, bounded_context={}, evicted_speaker_reentry=1",MAX_CANDIDATES,n-MAX_CANDIDATES,GROUP_CONTEXT_ROWS);
         }
-        assert_eq!(queue.len(),16);
-        // Same speaker's newer utterance supersedes only that speaker.
-        queue_candidate(&mut queue,Candidate{frame:Arc::clone(&frames[0]),wave:vec![],ended:now});
-        assert_eq!(queue.len(),16);assert_eq!(queue.back().unwrap().frame.speaker,1);
-        let mut order=Vec::new();let mut window=GroupWindow::default();
-        #[derive(Default)]struct Events;impl VoiceTurnEvents for Events{}
-        while let Some((epoch,mut candidates))=take_next_group_candidate(&mut queue,now){
-            assert_eq!(candidates.len(),1);let candidate=candidates.pop().unwrap();order.push(candidate.frame.speaker);
-            window.observe(vec![GroupText{candidate,text:"Un punto della discussione.".into()}],epoch,now,&Events);
-        }
-        assert_eq!(order, (2..=16).chain([1]).collect::<Vec<_>>());
-        assert_eq!(window.lines.len(),16);
-        assert!(queue.is_empty());
-        eprintln!("SIMULATION 16 simultaneous accepted speakers: queued=16, processed=16, duplicate=0, bounded_context=16");
     }
     #[test]
     fn self_control_queue_is_independent_of_full_text_queue(){
-        let frames=crate::voice::test_simulated_room(4,false,false);
+        let frames=crate::voice::test_simulated_room(32,false,false);
         let (text,mut text_rx)=mpsc::channel(1);let (control,mut control_rx)=mpsc::channel(1);
         let senders=ActionSenders{text,control};
         let request=PostRequest::from_last_reply("Authorized literal message").unwrap();

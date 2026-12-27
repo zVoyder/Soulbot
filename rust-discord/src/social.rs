@@ -3,8 +3,10 @@
 use soulbot_core::discord::{Snowflake,VoiceRoute};
 use std::{collections::{BTreeMap,BTreeSet},time::{Duration,Instant}};
 
-const MAX_HUMANS:usize=16;
-const MAX_GREETING_HUMANS:usize=16;
+// Verified human membership is independent of the much smaller rolling
+// transcript/ASR queue. Keep group semantics in ordinary large voice rooms;
+// beyond this ceiling, unknown membership permits explicit speaker-only turns.
+pub(crate) const MAX_VERIFIED_HUMANS:usize=64;
 const MAX_KNOWN:usize=256;
 const QUIET:Duration=Duration::from_millis(800);
 const JOIN_WINDOW:Duration=Duration::from_secs(35);
@@ -50,7 +52,7 @@ pub(crate) struct SocialState {
 impl SocialState {
     pub fn clear_room(&mut self){self.room=None;}
     pub fn observe(&mut self,route:VoiceRoute,members:Option<BTreeSet<Snowflake>>,now:Instant){
-        let members=members.filter(|set|!set.is_empty()&&set.len()<=MAX_HUMANS&&!set.contains(&0));
+        let members=members.filter(|set|!set.is_empty()&&set.len()<=MAX_VERIFIED_HUMANS&&!set.contains(&0));
         if self.room.as_ref().is_none_or(|r|r.route!=route){
             self.room=Some(Room{route,pending:members.clone().unwrap_or_default(),members,greeted:BTreeSet::new(),changed:now,activity:now,epoch:1});
             return;
@@ -163,7 +165,7 @@ impl SocialState {
         if room.greeted.len().saturating_add(room.pending.len())>MAX_KNOWN{
             room.pending.clear();return None;
         }
-        if members.len()>MAX_GREETING_HUMANS||room.pending.is_empty()||consented.is_empty()||!members.is_superset(consented)||
+        if room.pending.is_empty()||consented.is_empty()||!members.is_superset(consented)||
             now.saturating_duration_since(room.activity)<QUIET||
             now.saturating_duration_since(room.changed)<QUIET||
             self.last_greeting.is_some_and(|t|now.saturating_duration_since(t)<ROOM_COOLDOWN){
@@ -311,7 +313,7 @@ mod tests {
     }
     #[test]
     fn simulated_newcomer_greeting_ignores_refusing_bystanders(){
-        for n in [2u64,4,8,12,16]{
+        for n in [2u64,4,8,12,16,20,32,64]{
             let now=Instant::now();let route=route();let mut social=SocialState::default();
             let original=(1..n).collect::<BTreeSet<_>>();
             let consenting=original.iter().copied().filter(|id|id%2==0).collect::<BTreeSet<_>>();
@@ -332,7 +334,7 @@ mod tests {
     }
     #[test]
     fn simulated_newcomers_in_large_rooms_are_greeted_once_after_consent(){
-        for n in [2u64,4,8,12,16]{
+        for n in [2u64,4,8,12,16,20,32,64]{
             let now=Instant::now();let route=route();let mut social=SocialState::default();
             let original=(1..n).collect::<BTreeSet<_>>();
             social.observe(route,Some(original.clone()),now);
@@ -349,6 +351,24 @@ mod tests {
             assert!(social.reserve(joined+QUIET*4,&expanded).is_none());
             eprintln!("SIMULATION newcomer participants={n} pre_consent_greetings=0 after_consent_greetings=1 duplicates=0");
         }
+    }
+    #[test]
+    fn large_roster_cap_fails_closed_then_recovers_verified_group(){
+        let now=Instant::now();let route=route();let mut social=SocialState::default();
+        let capped=(1..=MAX_VERIFIED_HUMANS as u64).collect::<BTreeSet<_>>();
+        let accepted=ids(&[1,64]);
+        social.observe(route,Some(capped.clone()),now);
+        assert!(social.group_epoch(route,64).is_some());
+        assert!(social.quiet_group(route,64,&accepted,now+QUIET).is_some());
+        let greeting=social.reserve(now+QUIET,&accepted).unwrap();
+        let oversized=(1..=MAX_VERIFIED_HUMANS as u64+1).collect();
+        social.observe(route,Some(oversized),now+ROOM_COOLDOWN);
+        assert!(social.group_epoch(route,64).is_none());
+        assert!(!social.allowed(&greeting,&accepted));
+        assert!(social.reserve(now+ROOM_COOLDOWN+QUIET,&accepted).is_none());
+        social.observe(route,Some(capped),now+ROOM_COOLDOWN+QUIET*2);
+        assert!(social.quiet_group(route,64,&accepted,now+ROOM_COOLDOWN+QUIET*3).is_some());
+        assert!(social.reserve(now+ROOM_COOLDOWN+QUIET*3,&accepted).is_none());
     }
     #[test]
     fn delayed_consent_and_transient_unknown_roster_allow_one_safe_opening(){

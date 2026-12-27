@@ -1,7 +1,7 @@
 //! Voice transport for a self-hosted application account. Songbird owns all
 //! Discord voice signaling, packet handling, codecs and encryption.
 
-use crate::social::{GreetingTicket,QuietGroup,SocialState};
+use crate::social::{GreetingTicket,QuietGroup,SocialState,MAX_VERIFIED_HUMANS};
 use crate::voice_actions::{SummaryRequest,bounded_summary,PostRequest,PostDestination,VoiceControl};
 use crate::voice_consent::{self, Key as ConsentKey};
 use crate::memory::{ContactIdentity,ContactMarker,MemoryGateway};
@@ -22,7 +22,10 @@ use std::sync::{Arc, Mutex, atomic::{AtomicBool,AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 
-const FRAME_QUEUE: usize = 100;
+// A short burst from a full verified room must not starve one speaker
+// solely because 64 clients produce packets together. The consumer still
+// discards frames older than 500ms; no unbounded transport backlog.
+const FRAME_QUEUE: usize = 256;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u16 = 2;
 
@@ -158,7 +161,9 @@ impl VoiceFrame {
         let consent=session.current_consent(self.route,Instant::now());
         if let Some((cache,_))=session.room_cache.as_ref(){
             if let Some(guild)=cache.guild(GuildId::new(self.source.guild)){
-                for id in consent{
+                // The current speaker's name must not disappear merely
+                // because more consenting users have lower account IDs.
+                for id in std::iter::once(self.speaker).chain(consent.into_iter().filter(|id|*id!=self.speaker)){
                     let user=UserId::new(id);
                     let Some(state)=guild.voice_states.get(&user).filter(|state|state.channel_id==Some(ChannelId::new(self.source.channel)))else{continue;};
                     let Some(member)=state.member.as_ref().or_else(||guild.members.get(&user))else{continue;};
@@ -790,18 +795,23 @@ impl VoiceEndpoint {
     }
 }
 
-struct SpeakerDecoder{speaker:Snowflake,stamp:u64,sequence:Option<u16>,codec:opus2::Decoder}
+struct SpeakerDecoder{speaker:Snowflake,stamp:u64,sequence:Option<u16>,last_used:Instant,codec:opus2::Decoder}
 fn decode_speaker(decoders:&mut BTreeMap<u32,SpeakerDecoder>,ssrc:u32,speaker:Snowflake,stamp:u64,sequence:u16,opus:&[u8])->Option<Vec<i16>>{
     if decoders.get(&ssrc).is_some_and(|state|state.speaker!=speaker||state.stamp!=stamp){decoders.remove(&ssrc);}
     if !decoders.contains_key(&ssrc){
-        if decoders.len()>=32{return None;}
-        decoders.insert(ssrc,SpeakerDecoder{speaker,stamp,sequence:None,codec:opus2::Decoder::new(48000,opus2::Channels::Stereo).ok()?});
+        if decoders.len()>=MAX_VERIFIED_HUMANS{
+            // Oversized/unknown rooms remain speaker-only. Rotate an inactive
+            // codec slot so a later consenting speaker is not permanently denied.
+            let oldest=decoders.iter().min_by_key(|(_,state)|state.last_used).map(|(&key,_)|key)?;
+            decoders.remove(&oldest);
+        }
+        decoders.insert(ssrc,SpeakerDecoder{speaker,stamp,sequence:None,last_used:Instant::now(),codec:opus2::Decoder::new(48000,opus2::Channels::Stereo).ok()?});
     }
     let decoder=decoders.get_mut(&ssrc)?;
     if decoder.sequence.is_some_and(|last|{let diff=sequence.wrapping_sub(last);diff==0||diff>32768}){return None;}
     let mut pcm=vec![0i16;5760*2];
     let length=decoder.codec.decode(opus,&mut pcm,false).ok()?;
-    decoder.sequence=Some(sequence);pcm.truncate(length*2);Some(pcm)
+    decoder.sequence=Some(sequence);decoder.last_used=Instant::now();pcm.truncate(length*2);Some(pcm)
 }
 struct FrameCapture {
     route: VoiceRoute,
@@ -921,7 +931,7 @@ fn room_people(cache:&Cache,route:Channel,bot:Snowflake)->Option<BTreeSet<Snowfl
         let member=state.member.as_ref().or_else(||guild.members.get(id))?;
         if member.user.bot{return None;}
         people.insert(id.get());
-        if people.len()>16{return None;}
+        if people.len()>MAX_VERIFIED_HUMANS{return None;}
     }
     (!people.is_empty()).then_some(people)
 }
@@ -1757,12 +1767,12 @@ mod tests {
     }
     #[test]
     fn greeting_cloud_is_explicit_in_mixed_room_and_rejected_for_legacy_group(){
-        for legacy in [false,true]{
-            let frames=test_simulated_room(4,legacy,false);let frame=&frames[0];
+        for (count,legacy) in [(4,false),(4,true),(20,false),(20,true),(32,false),(32,true),(64,false),(64,true)]{
+            let frames=test_simulated_room(count,legacy,false);let frame=&frames[0];
             let mut session=frame.sessions.lock().unwrap();let now=Instant::now()+Duration::from_secs(2);
             let consent=session.current_consent(frame.route,now);
             let ticket=session.social.reserve(now,&consent).unwrap();
-            assert!(ticket.members.len()<4);
+            assert!(ticket.members.len()<count);
             assert_eq!(session.greeting_cloud_scope(&ticket),!legacy);
         }
     }
@@ -1789,6 +1799,20 @@ mod tests {
         assert!(decode_speaker(&mut decoders,5,2,1,1,&packet).is_none());
         assert!(decode_speaker(&mut decoders,5,2,2,1,&packet).is_some());
         assert_eq!(decoders.get(&5).unwrap().stamp,2);
+    }
+    #[test]
+    fn codec_slots_cover_verified_roster_and_rotate_for_later_speaker(){
+        let mut encoder=opus2::Encoder::new(48000,opus2::Channels::Stereo,opus2::Application::Voip).unwrap();
+        let mut packet=vec![0u8;4000];let frame=vec![1600i16;1920];
+        let count=encoder.encode(&frame,&mut packet).unwrap();packet.truncate(count);
+        let mut decoders=BTreeMap::new();
+        for id in 1..=MAX_VERIFIED_HUMANS as u32{
+            assert!(decode_speaker(&mut decoders,id,id as u64,1,1,&packet).is_some());
+        }
+        let next=MAX_VERIFIED_HUMANS as u32+1;
+        assert!(decode_speaker(&mut decoders,next,next as u64,1,1,&packet).is_some());
+        assert_eq!(decoders.len(),MAX_VERIFIED_HUMANS);
+        assert!(decoders.contains_key(&next));
     }
     #[test]
     fn loaded_durable_contact_requires_current_consent_and_revoke_invalidates_greeting(){
