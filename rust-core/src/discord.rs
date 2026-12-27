@@ -75,6 +75,8 @@ pub enum VoiceConsent {
     None,
     LiveOnly,
     LiveAndArchive,
+    /// Explicit new grant: local conversation and configured cloud text.
+    All,
 }
 
 pub struct DiscordPolicy {

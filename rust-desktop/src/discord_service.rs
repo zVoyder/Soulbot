@@ -331,14 +331,17 @@ struct LocalText(SharedPersona);
 #[async_trait::async_trait]
 impl ReplyEngine for LocalText {
     async fn respond(&self, ask: Ask) -> Option<String> {
+        self.respond_scoped(ask,Arc::new(||false)).await
+    }
+    async fn respond_scoped(&self,ask:Ask,allow_cloud:Arc<dyn Fn()->bool+Send+Sync>)->Option<String>{
         let host=current(&self.0)?;
         let live=Arc::clone(&host.voice.live);
         let cancel=Interrupt(Arc::new(AtomicBool::new(false)));
         let signal=Arc::clone(&cancel.0);
-        let reply=tokio::task::spawn_blocking(move||host.voice.runtime.reply(&[
+        let reply=tokio::task::spawn_blocking(move||host.voice.runtime.discord_reply_stream(&[
             ChatMessage {role:"system",content:host.voice.config.soul.chars().take(8000).collect()},
             ChatMessage {role:"user",content:ask.prompt.chars().take(8000).collect()},
-        ],&signal));
+        ],&signal,&||host.voice.live.load(Ordering::Acquire)&&allow_cloud(),&mut |_|Ok(())));
         let result=tokio::select!{
             biased;
             _=async{while live.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(20)).await;}}=>return None,
@@ -364,6 +367,10 @@ impl MemoryGateway for LocalMemory {
         let host=current(&self.0)?;
         let result=host.memory.set_contact_enabled(id,enabled).await;
         host.voice.live.load(Ordering::Acquire).then_some(result).flatten()
+    }
+    async fn clear_voice_archive(&self,guild:u64,speaker:u64)->bool{
+        let Some(host)=current(&self.0)else{return false;};
+        host.memory.clear_voice_archive(guild,speaker).await
     }
     async fn remember_contact(&self,id:ContactIdentity,revision:i64)->bool{
         let Some(host)=current(&self.0) else{return false;};

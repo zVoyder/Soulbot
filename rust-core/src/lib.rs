@@ -1,4 +1,6 @@
 pub mod engines;
+#[cfg(feature="native-http")]
+pub mod ollama;
 #[cfg(feature="catalogue")]
 pub mod denoise;
 #[cfg(all(feature="catalogue",feature="profiles"))]

@@ -177,6 +177,18 @@ impl DiscordMemory {
 
 #[async_trait]
 impl MemoryGateway for DiscordMemory {
+    async fn clear_voice_archive(&self,guild:u64,speaker:u64)->bool{
+        let Some(parent)=self.store.path.parent()else{return false;};
+        let path=parent.join("transcripts.sqlite3");
+        let activity=Arc::clone(&self._activity);
+        tokio::task::spawn_blocking(move||{
+            let _activity=activity;
+            if !path.exists(){return true;}
+            soulbot_core::transcript_archive::TranscriptArchive::open(&path).and_then(|db|
+                db.clear_discord_account(&guild.to_string(),&speaker.to_string())).is_ok()
+        }).await.unwrap_or(false)
+    }
+
     async fn contact_marker(&self,id:ContactIdentity)->Option<ContactMarker>{
         let service=self.clone();
         tokio::task::spawn_blocking(move||{

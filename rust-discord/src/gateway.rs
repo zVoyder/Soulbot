@@ -25,6 +25,7 @@ pub trait ReplyEngine: Send + Sync + 'static {
     /// Return user-facing text only. Keep tool actions out of this callback.
     /// Key conversation history by source guild/channel, not by author alone.
     async fn respond(&self, ask: Ask) -> Option<String>;
+    async fn respond_scoped(&self,ask:Ask,_allow_cloud:Arc<dyn Fn()->bool+Send+Sync>)->Option<String>{self.respond(ask).await}
 }
 
 pub struct GatewayConfig {
@@ -216,15 +217,15 @@ impl Handler {
     }
 
     async fn register(&self, ctx: &Context, guild: GuildId) {
-        let _ = guild.create_command(&ctx.http, ask_command()).await;
-        if self.memory.is_some() {
-            let _ = guild.create_command(&ctx.http, crate::memory::registration()).await;
-        }
-        #[cfg(feature = "voice")]
-        if self.voice.is_some() {
-            for command in VoiceRuntime::commands() {
-                let _ = guild.create_command(&ctx.http, command).await;
-            }
+        let mut commands=vec![ask_command()];
+        if self.memory.is_some(){commands.push(crate::memory::registration());}
+        #[cfg(feature="voice")]
+        if self.voice.is_some(){commands.extend(VoiceRuntime::commands());}
+        // Replace this application's guild command catalogue atomically.
+        // Old /voice-consent registrations are retired, but their narrowly
+        // scoped handler remains for stale clients during propagation.
+        if guild.set_commands(&ctx.http,commands).await.is_err(){
+            eprintln!("Soulbot Discord command registration failed; check application commands scope and guild permissions.");
         }
     }
 
@@ -272,7 +273,13 @@ impl Handler {
         let Ok(_permit) = self.capacity.try_acquire() else {
             return "I'm busy with other requests. Try again in a moment.".into();
         };
-        match tokio::time::timeout(RESPONSE_BUDGET, self.engine.respond(ask)).await {
+        let allow_cloud:Arc<dyn Fn()->bool+Send+Sync>={
+            #[cfg(feature="voice")]
+            {self.voice.as_ref().map(|voice|voice.text_cloud_permission(ask.source.guild,ask.author,self.bot_id.load(Ordering::Acquire))).unwrap_or_else(||Arc::new(||false))}
+            #[cfg(not(feature="voice"))]
+            {Arc::new(||false)}
+        };
+        match tokio::time::timeout(RESPONSE_BUDGET, self.engine.respond_scoped(ask,allow_cloud)).await {
             Ok(Some(reply)) if !reply.trim().is_empty() => capped_reply(&reply),
             _ => "I couldn't respond. Check the local Soulbot app.".into(),
         }
@@ -335,8 +342,14 @@ impl EventHandler for Handler {
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
-        let Interaction::Command(command) = interaction else {
-            return;
+        let command=match interaction{
+            Interaction::Command(command)=>command,
+            #[cfg(feature="voice")]
+            Interaction::Component(component)=>{
+                if let Some(voice)=&self.voice{voice.consent_component(&ctx,component,self.bot_id.load(Ordering::Acquire)).await;}
+                return;
+            }
+            _=>return,
         };
         let Some(guild) = command.guild_id else {
             return;

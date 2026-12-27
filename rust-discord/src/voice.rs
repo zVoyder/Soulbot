@@ -9,9 +9,10 @@ use serenity::all::{
     Cache, Http, ChannelId, ChannelType, CommandDataOptionValue, CommandInteraction, CommandOptionType,
     Context, CreateCommand, CreateCommandOption, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, GuildId, Permissions,
-    UserId, VoiceState,
+    UserId, VoiceState, ComponentInteraction, CreateActionRow, CreateButton, ButtonStyle, CreateAllowedMentions,
 };
 use serenity::async_trait;
+use discortp::{Packet,PacketSize,rtp::RtpExtensionPacket};
 use songbird::driver::DecodeMode;
 use songbird::{CoreEvent, Event, EventContext, EventHandler, Songbird};
 use soulbot_core::discord::{Channel, Destination, DiscordPolicy, Snowflake, VoiceConsent, VoiceRoute};
@@ -85,6 +86,18 @@ pub struct VoiceFrame {
     pub(crate) group_epoch: Option<u64>,
 }
 
+/// A finalized-caption storage permit carries no PCM. Revocation and
+/// commit are linearized on the same session lock.
+pub struct VoiceArchivePermit { sessions:Arc<Mutex<Session>>, route:VoiceRoute, speaker:Snowflake, stamp:u64 }
+impl VoiceArchivePermit {
+    pub fn commit<T>(self,write:impl FnOnce()->T)->Option<T>{
+        let session=self.sessions.lock().ok()?;
+        if session.closing||session.route!=Some(self.route)||
+            !session.entries.get(&self.speaker).is_some_and(|entry|entry.stamp==self.stamp)||
+            !matches!(session.consent(self.route,self.speaker),VoiceConsent::LiveAndArchive|VoiceConsent::All){return None;}
+        Some(write())
+    }
+}
 /// Platform display labels, not verified legal identity or instructions.
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub(crate) struct RoomMetadata{
@@ -117,6 +130,11 @@ impl VoiceFrame {
             .unwrap_or_default()
     }
 
+    pub fn archive_permit(&self)->Option<VoiceArchivePermit>{
+        matches!(self.consent_now(),VoiceConsent::All|VoiceConsent::LiveAndArchive).then(||VoiceArchivePermit{
+            sessions:Arc::clone(&self.sessions),route:self.route,speaker:self.speaker,stamp:self.stamp})
+    }
+
     /// A nickname is sent only to the owner's local caption surface, and
     /// only for this consenting speaker in the currently connected room.
     pub fn speaker_display_name(&self)->Option<String>{
@@ -133,6 +151,25 @@ impl VoiceFrame {
         (!name.trim().is_empty()&&self.consent_now()!=VoiceConsent::None).then_some(name)
     }
 
+    /// Suppress fuzzy wake words that exactly name an opted-in human in
+    /// the verified room. Display labels are consulted only locally.
+    pub(crate) fn addressed(&self,name:&str,text:&str)->bool{
+        if !crate::social::addressed_with_labels(name,text,&[]){return false;}
+        let names={
+            let Ok(session)=self.sessions.lock()else{return false;};
+            if !session.summary_authorized(self){return false;}
+            let consent=session.current_consent(self.route,Instant::now());
+            let Some((cache,_))=session.room_cache.clone()else{return true;};
+            let Some(guild)=cache.guild(GuildId::new(self.source.guild))else{return false;};
+            consent.iter().filter(|id|**id!=self.speaker).filter_map(|id|{
+                let user=UserId::new(*id);let state=guild.voice_states.get(&user)?;
+                if state.channel_id!=Some(ChannelId::new(self.source.channel)){return None;}
+                let member=state.member.as_ref().or_else(||guild.members.get(&user))?;
+                display_label(member.nick.as_deref().unwrap_or(&member.user.name))
+            }).collect::<Vec<_>>()
+        };
+        crate::social::addressed_with_labels(name,text,&names)
+    }
     /// Read only the actively authorized Discord room from the already
     /// available gateway cache. Never infer a server/channel from a
     /// transcript, profile, another participant, or an external request.
@@ -160,6 +197,20 @@ impl VoiceFrame {
             session.owner != 0 && session.owner == self.speaker && session.solo_valid(self))
     }
 
+    /// Cloud group authorization is stricter than ordinary live consent.
+    pub(crate) fn cloud_group_now(&self)->bool {
+        self.sessions.lock().is_ok_and(|mut session|{
+            let Some(epoch)=session.consented_group(self) else{return false;};
+            let now=Instant::now();
+            let live=session.current_consent(self.route,now);
+            live.iter().all(|id|session.consent(self.route,*id)==VoiceConsent::All)&&
+                session.social.consented_group_epoch(self.route,self.speaker,&live)==Some(epoch)
+        })
+    }
+
+    pub(crate) fn cloud_speaker_now(&self)->bool{
+        self.sessions.lock().is_ok_and(|session|session.summary_authorized(self)&&session.consent(self.route,self.speaker)==VoiceConsent::All)
+    }
     /// No earlier group exchange may be uploaded after a member departs.
     pub(crate) fn same_cloud_scope(&self,other:&VoiceFrame)->bool{
         self.same_consent_generation(other)&&self.solo_epoch.is_some()&&
@@ -186,6 +237,13 @@ impl VoiceFrame {
             self.group_epoch==other.group_epoch&&self.consent_now()!=VoiceConsent::None&&other.consent_now()!=VoiceConsent::None
     }
 
+    pub(crate) fn group_ticket_now(&self)->Option<QuietGroup>{
+        let mut session=self.sessions.lock().ok()?;
+        session.consented_group(self)?;
+        let consent=session.current_consent(self.route,Instant::now());
+        session.social.group_ticket(self.route,self.speaker,&consent)
+    }
+
     pub(crate) fn quiet_group_now(&self) -> Option<QuietGroup> {
         self.sessions.lock().ok()?.quiet_group(self)
     }
@@ -203,6 +261,15 @@ impl VoiceFrame {
             sessions:Arc::clone(&self.sessions),stamp:self.stamp,solo_epoch:self.solo_epoch,group_epoch:self.group_epoch})
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_all_consent(&self)->Arc<Self>{
+        let mut session=self.sessions.lock().unwrap();
+        let people=session.entries.keys().copied().collect::<Vec<_>>();
+        let past=Instant::now()-Duration::from_secs(2);
+        for id in people{assert!(session.set_consent(self.route,id,VoiceConsent::All));session.entries.get_mut(&id).unwrap().capture_after=past;}
+        Arc::new(Self{source:self.source,speaker:self.speaker,pcm:Vec::new(),captured_at:Instant::now(),route:self.route,
+            sessions:Arc::clone(&self.sessions),stamp:session.entries.get(&self.speaker).unwrap().stamp,solo_epoch:session.social.solo_epoch(self.route,self.speaker),group_epoch:session.social.group_epoch(self.route,self.speaker)})
+    }
     #[cfg(test)]
     pub(crate) fn test_revoke_peer(&self,speaker:Snowflake){let _=self.sessions.lock().unwrap().set_consent(self.route,speaker,VoiceConsent::None);}
     #[cfg(test)]
@@ -274,8 +341,9 @@ impl Session {
         self.stop_reply(user);
         // Group authorization includes everyone, so a change by any member
         // invalidates tickets and stops already-playing contextual replies.
-        self.social.invalidate_scope(route);
-        self.stop_contextual_reply();
+        if consent!=VoiceConsent::None||self.entries.contains_key(&user){
+            self.social.invalidate_scope(route);self.stop_contextual_reply();
+        }
         if self.active_greeting.as_ref().is_some_and(|(members,_)| members.contains(&user)) {
             if let Some((_,track)) = self.active_greeting.take() { let _ = track.stop(); }
         }
@@ -651,6 +719,19 @@ impl VoiceEndpoint {
     }
 }
 
+struct SpeakerDecoder{speaker:Snowflake,stamp:u64,sequence:Option<u16>,codec:opus2::Decoder}
+fn decode_speaker(decoders:&mut BTreeMap<u32,SpeakerDecoder>,ssrc:u32,speaker:Snowflake,stamp:u64,sequence:u16,opus:&[u8])->Option<Vec<i16>>{
+    if decoders.get(&ssrc).is_some_and(|state|state.speaker!=speaker||state.stamp!=stamp){decoders.remove(&ssrc);}
+    if !decoders.contains_key(&ssrc){
+        if decoders.len()>=32{return None;}
+        decoders.insert(ssrc,SpeakerDecoder{speaker,stamp,sequence:None,codec:opus2::Decoder::new(48000,opus2::Channels::Stereo).ok()?});
+    }
+    let decoder=decoders.get_mut(&ssrc)?;
+    if decoder.sequence.is_some_and(|last|{let diff=sequence.wrapping_sub(last);diff==0||diff>32768}){return None;}
+    let mut pcm=vec![0i16;5760*2];
+    let length=decoder.codec.decode(opus,&mut pcm,false).ok()?;
+    decoder.sequence=Some(sequence);pcm.truncate(length*2);Some(pcm)
+}
 struct FrameCapture {
     route: VoiceRoute,
     sessions: Arc<Mutex<Session>>,
@@ -658,6 +739,7 @@ struct FrameCapture {
     bot: Snowflake,
     frames: mpsc::Sender<VoiceFrame>,
     speakers: Mutex<BTreeMap<u32, Snowflake>>,
+    decoders:Mutex<BTreeMap<u32,SpeakerDecoder>>,
     counters: Arc<VoiceCounters>,
     driver_valid: AtomicBool,
 }
@@ -768,7 +850,7 @@ fn room_people(cache:&Cache,route:Channel,bot:Snowflake)->Option<BTreeSet<Snowfl
         let member=state.member.as_ref().or_else(||guild.members.get(id))?;
         if member.user.bot{return None;}
         people.insert(id.get());
-        if people.len()>3{return None;}
+        if people.len()>16{return None;}
     }
     (!people.is_empty()).then_some(people)
 }
@@ -793,81 +875,44 @@ impl EventHandler for FrameCapture {
                 }
                 if let Ok(mut session) = self.sessions.lock() {
                     if session.route == Some(self.route) {
-                        session.invalidate_room_scope(self.route);
+                        if session.entries.contains_key(&user){session.invalidate_room_scope(self.route);}
                         session.set_consent(self.route, user, VoiceConsent::None);
                     }
                 }
             }
-            EventContext::VoiceTick(tick) => {
-                if !self.driver_valid.load(Ordering::Acquire) || !account_in_channel(&self.cache, self.route.channel, self.bot)
-                    || !can_participate(&self.cache, self.route.channel, self.bot)
-                {
-                    return None;
-                }
-                let Ok(speakers) = self.speakers.lock() else {
-                    return None;
-                };
-                let Ok(mut session) = self.sessions.lock() else {
-                    return None;
-                };
-                if session.closing || session.route != Some(self.route)
-                    || !self.driver_valid.load(Ordering::Acquire) { return None; }
+            EventContext::RtpPacket(packet) => {
+                if !self.driver_valid.load(Ordering::Acquire)||!account_in_channel(&self.cache,self.route.channel,self.bot)||
+                    !can_participate(&self.cache,self.route.channel,self.bot){return None;}
+                let rtp=packet.rtp();let ssrc=rtp.get_ssrc();
                 self.counters.ticks.fetch_add(1,Ordering::Relaxed);
-                self.counters.speaking_packets.fetch_add(
-                    tick.speaking.values().filter(|data|data.packet.is_some()).count() as u64,Ordering::Relaxed);
-                // Known consented speakers may send continuous near-silent
-                // packets. Only their audible acoustic frames delay a new
-                // group opportunity. Unknown/unconsented speakers are counted
-                // conservatively by metadata, never by inspecting their PCM.
-                // Activity alone does not cut an admitted reply; semantic ASR
-                // interruption or actual scope revocation owns that decision.
-                if tick.speaking.iter().any(|(ssrc,data)|{
-                    if data.packet.is_none(){return false;}
-                    let Some(&speaker)=speakers.get(ssrc)else{return true;};
-                    if speaker==self.bot{return false;}
-                    if session.consent(self.route,speaker)==VoiceConsent::None{return true;}
-                    data.decoded_voice.as_ref().is_none_or(|pcm|audible_group_pcm(pcm))
-                }){session.social.activity(self.route,Instant::now());}
-                if session.route == Some(self.route) && !tick.speaking.is_empty() {
-                    session.refresh_social(Instant::now());
+                self.counters.speaking_packets.fetch_add(1,Ordering::Relaxed);
+                let speaker=self.speakers.lock().ok().and_then(|speakers|speakers.get(&ssrc).copied());
+                let Some(speaker)=speaker.filter(|id|*id!=self.bot)else{self.counters.unknown_speakers.fetch_add(1,Ordering::Relaxed);return None;};
+                let Ok(mut session)=self.sessions.lock()else{return None;};
+                if session.closing||session.route!=Some(self.route){return None;}
+                let Ok(mut decoders)=self.decoders.lock()else{return None;};
+                // Discard all codec state from revoked generations before decoding.
+                decoders.retain(|_,decoder|session.entries.get(&decoder.speaker).is_some_and(|entry|entry.stamp==decoder.stamp));
+                let Some(entry)=session.entries.get(&speaker)else{return None;};
+                if entry.allowed==VoiceConsent::None||entry.capture_after>Instant::now()||!account_in_channel(&self.cache,self.route.channel,speaker){return None;}
+                let stamp=entry.stamp;self.counters.eligible_packets.fetch_add(1,Ordering::Relaxed);
+                let payload=rtp.payload();
+                let Some(end)=payload.len().checked_sub(packet.payload_end_pad)else{return None;};
+                let Some(mut opus)=payload.get(packet.payload_offset..end)else{return None;};
+                if rtp.get_extension()!=0{
+                    let Some(ext)=RtpExtensionPacket::new(opus)else{return None;};
+                    let Some(rest)=opus.get(ext.packet_size()..)else{return None;};opus=rest;
                 }
-                for (ssrc, data) in &tick.speaking {
-                    let Some(&speaker) = speakers.get(ssrc) else {
-                        if data.packet.is_some() {
-                            self.counters.unknown_speakers.fetch_add(1,Ordering::Relaxed);
-                        }
-                        continue;
-                    };
-                    let Some(entry) = session.entries.get(&speaker) else {
-                        continue;
-                    };
-                    if session.route != Some(self.route)
-                        || entry.allowed == VoiceConsent::None
-                        || entry.capture_after > Instant::now()
-                        || !account_in_channel(&self.cache, self.route.channel, speaker)
-                    {
-                        continue;
-                    }
-                    if data.packet.is_none(){continue;} // packet-loss concealment is not new speech
-                    self.counters.eligible_packets.fetch_add(1,Ordering::Relaxed);
-                    if let Some(pcm) = data.decoded_voice.as_ref().filter(|pcm| !pcm.is_empty()) {
-                        self.counters.decoded_packets.fetch_add(1,Ordering::Relaxed);
-                        let stamp = entry.stamp;
-                        let sent = self.frames.try_send(VoiceFrame {
-                            source: self.route.channel,
-                            speaker,
-                            pcm: pcm.clone(),
-                            captured_at:Instant::now(),
-                            route: self.route,
-                            sessions: Arc::clone(&self.sessions),
-                            stamp,
-                            solo_epoch: session.social.solo_epoch(self.route,speaker),
-                            group_epoch: session.social.group_epoch(self.route,speaker),
-                        }).is_ok();
-                        if sent { self.counters.queued_frames.fetch_add(1,Ordering::Relaxed); }
-                        else { self.counters.dropped_frames.fetch_add(1,Ordering::Relaxed); }
-                    }
-                }
+                if opus.is_empty(){return None;}
+                let seq:u16=rtp.get_sequence().into();
+                let Some(pcm)=decode_speaker(&mut decoders,ssrc,speaker,stamp,seq,opus)else{return None;};
+                self.counters.decoded_packets.fetch_add(1,Ordering::Relaxed);
+                if audible_group_pcm(&pcm){session.social.activity(self.route,Instant::now());}
+                session.refresh_social(Instant::now());
+                let sent=self.frames.try_send(VoiceFrame{source:self.route.channel,speaker,pcm,captured_at:Instant::now(),route:self.route,
+                    sessions:Arc::clone(&self.sessions),stamp,solo_epoch:session.social.solo_epoch(self.route,speaker),
+                    group_epoch:session.social.group_epoch(self.route,speaker)}).is_ok();
+                if sent{self.counters.queued_frames.fetch_add(1,Ordering::Relaxed);}else{self.counters.dropped_frames.fetch_add(1,Ordering::Relaxed);}
             }
             EventContext::DriverDisconnect(_) | EventContext::DriverReconnect(_) => {
                 self.driver_valid.store(false,Ordering::Release);
@@ -889,11 +934,26 @@ struct Control {
     connected: Option<VoiceRoute>,
 }
 
+const CONSENT_PROMPT_PREFIX:&str="soulbot-consent:";
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct ConsentPrompt{route:VoiceRoute,bot:Snowflake,actor:Snowflake,revision:u64,nonce:u64}
+#[derive(Default)]
+struct PromptBook{sent:BTreeMap<(Snowflake,Snowflake),ConsentPrompt>,suppressed:BTreeSet<(Snowflake,Snowflake)>}
+impl PromptBook{
+    fn reserve(&mut self,route:VoiceRoute,bot:Snowflake,actor:Snowflake,revision:u64,nonce:u64)->Option<ConsentPrompt>{
+        let key=(route.channel.guild,actor);
+        if self.suppressed.contains(&key)||self.sent.get(&key).is_some_and(|p|p.route==route)||self.sent.len()>=1024{return None;}
+        let prompt=ConsentPrompt{route,bot,actor,revision,nonce};self.sent.insert(key,prompt);Some(prompt)
+    }
+    fn suppress(&mut self,guild:Snowflake,actor:Snowflake){self.sent.remove(&(guild,actor));self.suppressed.insert((guild,actor));}
+    fn find(&self,actor:Snowflake,nonce:u64)->Option<ConsentPrompt>{self.sent.values().copied().find(|p|p.actor==actor&&p.nonce==nonce)}
+}
 pub(crate) struct VoiceRuntime {
     owner: Snowflake,
     channels: BTreeSet<Channel>,
     discovered: bool,
     contact_ops:AsyncMutex<()>,
+    prompts:Mutex<PromptBook>,
     ctrl: Arc<AsyncMutex<Control>>,
     sessions: Arc<Mutex<Session>>,
     manager: Arc<Songbird>,
@@ -920,7 +980,7 @@ impl VoiceRuntime {
     ) -> (Self, VoiceEndpoint, mpsc::Receiver<VoiceFrame>) {
         let (frames, receive) = mpsc::channel(FRAME_QUEUE);
         let manager = Songbird::serenity_from_config(
-            songbird::Config::default().decode_mode(DecodeMode::Decode(Default::default())),
+            songbird::Config::default().decode_mode(DecodeMode::Decrypt),
         );
         let sessions = Arc::new(Mutex::new(Session {
             owner,
@@ -961,6 +1021,7 @@ impl VoiceRuntime {
                 channels: config.channels,
                 discovered,
                 contact_ops:AsyncMutex::new(()),
+                prompts:Mutex::new(PromptBook::default()),
                 sessions,
                 frames,
                 manager,
@@ -1029,6 +1090,78 @@ impl VoiceRuntime {
         else{"Current-session familiarity forgotten; durable storage could not be verified."}
     }
 
+    /// Only known membership of the active voice room qualifies for a
+    /// one targeted room prompt. Failed delivery is not retried during this route.
+    fn prompt_consent(&self,ctx:&Context,route:VoiceRoute,bot:Snowflake,account:Snowflake){
+        if !account_in_channel(&ctx.cache,route.channel,account)||!account_in_channel(&ctx.cache,route.channel,bot){return;}
+        let prompt={
+            let Ok(session)=self.sessions.lock()else{return;};
+            if session.closing||session.route!=Some(route)||session.consent(route,account)!=VoiceConsent::None||session.persistent_reads_disabled{return;}
+            let key=match ConsentKey::new(bot,route.channel.guild,account){Some(key)=>key,None=>return};
+            if let Some(path)=session.voice_consent_store.as_ref(){
+                match voice_consent::load(path,key){Ok(None)=>{},_=>return}
+            }
+            static NEXT:AtomicU64=AtomicU64::new(1);
+            let nonce=(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64)^NEXT.fetch_add(1,Ordering::Relaxed);
+            let Ok(mut book)=self.prompts.lock()else{return;};
+            let Some(prompt)=book.reserve(route,bot,account,session.consent_revisions.get(&account).copied().unwrap_or(0),nonce)else{return;};prompt
+        };
+        let ctx=ctx.clone();let sessions=Arc::clone(&self.sessions);
+        tokio::spawn(async move{
+            if !sessions.lock().is_ok_and(|s|!s.closing&&s.route==Some(prompt.route)&&s.consent(prompt.route,prompt.actor)==VoiceConsent::None){return;}
+            if !account_in_channel(&ctx.cache,prompt.route.channel,prompt.actor){return;}
+            let controls=CreateActionRow::Buttons(vec![
+                CreateButton::new(format!("{CONSENT_PROMPT_PREFIX}{}:accept",prompt.nonce)).label("Accept / Accetta").style(ButtonStyle::Success),
+                CreateButton::new(format!("{CONSENT_PROMPT_PREFIX}{}:decline",prompt.nonce)).label("Decline / Rifiuta").style(ButtonStyle::Secondary)]);
+            let message=CreateMessage::new().content(format!("<@{}> Soulbot is in your current voice channel. Accept only if you allow your own speech to be transcribed, saved in the host's local conversation archive and used for conversation memory. If enabled by the host, your directed text messages, transcript text and consenting context may be sent to the configured cloud LLM (no raw audio). This permission applies in this server, including future calls. Decline means no processing. Use /consent off to revoke, or /consent erase to revoke and erase your own stored voice transcripts here.
+
+Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memoria conversazionale e l'archivio locale sul PC host; se attivo, i tuoi messaggi diretti, il testo trascritto e il contesto autorizzato possono essere inviati al modello Cloud configurato (non l'audio). Il consenso vale solo in questo server, anche nelle chiamate future. Rifiutando non registreremo le tue parole. /consent off revoca; /consent erase revoca e cancella il tuo archivio vocale qui.",prompt.actor))
+                .allowed_mentions(CreateAllowedMentions::new().users([UserId::new(prompt.actor)]))
+                .components(vec![controls]);
+            // No alternate channel or broader mention if this fails.
+            let _=tokio::time::timeout(Duration::from_secs(8),ChannelId::new(prompt.route.channel.channel).send_message(&ctx.http,message)).await;
+        });
+    }
+
+    pub(crate) async fn consent_component(&self,ctx:&Context,component:ComponentInteraction,bot:Snowflake){
+        if component.user.bot{return;}
+        let Some(value)=component.data.custom_id.strip_prefix(CONSENT_PROMPT_PREFIX)else{return;};
+        let Some((id,choice))=value.split_once(':')else{return;};
+        let Ok(nonce)=id.parse::<u64>()else{return;};
+        if !matches!(choice,"accept"|"decline"){return;}
+        let actor=component.user.id.get();
+        let prompt=self.prompts.lock().ok().and_then(|book|book.find(actor,nonce));
+        let _contact=self.contact_ops.lock().await;
+        let status=if let Some(prompt)=prompt.filter(|p|p.bot==bot&&component.guild_id==Some(GuildId::new(p.route.channel.guild))&&component.channel_id==ChannelId::new(p.route.channel.channel)&&account_in_channel(&ctx.cache,p.route.channel,actor)&&account_in_channel(&ctx.cache,p.route.channel,bot)){
+            let current=self.sessions.lock().is_ok_and(|s|!s.closing&&s.route==Some(prompt.route)&&s.consent_revisions.get(&actor).copied().unwrap_or(0)==prompt.revision);
+            if current {
+                let guild=GuildId::new(prompt.route.channel.guild);
+                if choice=="decline"{self.revoke_voice(guild,bot,actor)}
+                else{
+                    let status=self.consent(ctx,guild,bot,actor,Some(VoiceConsent::All),Some((prompt.route,prompt.revision)));
+                    if self.sessions.lock().is_ok_and(|s|s.consent(prompt.route,actor)==VoiceConsent::All){
+                        if let Ok(mut book)=self.prompts.lock(){book.suppress(guild.get(),actor);}
+                        self.load_familiarity(actor).await;
+                    }
+                    status
+                }
+            }else{"Consent request expired. Use /consent in the current server."}
+        }else{"Consent request expired. Use /consent in the current server."};
+        let _=component.create_response(&ctx.http,CreateInteractionResponse::Message(
+            CreateInteractionResponseMessage::new().ephemeral(true).content(status).allowed_mentions(CreateAllowedMentions::new()))).await;
+    }
+
+    pub(crate) fn text_cloud_permission(&self,guild:Snowflake,actor:Snowflake,bot:Snowflake)->Arc<dyn Fn()->bool+Send+Sync>{
+        let sessions=Arc::clone(&self.sessions);
+        Arc::new(move||{
+            let Some(key)=ConsentKey::new(bot,guild,actor)else{return false;};
+            let Ok(session)=sessions.lock()else{return false;};
+            if session.closing||session.persistent_reads_disabled{return false;}
+            if session.route.is_some_and(|route|route.channel.guild==guild&&session.consent(route,actor)==VoiceConsent::All){return true;}
+            session.voice_consent_store.as_ref().is_some_and(|path|voice_consent::load(path,key).ok().flatten().is_some_and(|grant|grant.scope==VoiceConsent::All))
+        })
+    }
+
     pub(crate) fn manager(&self) -> Arc<Songbird> {
         Arc::clone(&self.manager)
     }
@@ -1043,24 +1176,16 @@ impl VoiceRuntime {
                 .description("Choose whether this character may recognize you in future calls")
                 .add_option(CreateCommandOption::new(CommandOptionType::String,"mode","Optional first-contact marker only; needs portable personal Memory")
                     .required(true).add_string_choice("Remember prior direct conversations","remember").add_string_choice("Forget familiarity","forget")),
-            CreateCommand::new("voice-consent")
-                .description("Choose how Soulbot may use your speech now and in future calls here")
-                .add_option(
-                    CreateCommandOption::new(
-                        CommandOptionType::String,
-                        "mode",
-                        "Your own permission in this server; off revokes it at any time",
-                    )
-                    .required(true)
-                    .add_string_choice("Off — revoke current and future permission", "off")
-                    .add_string_choice("Allow live transcription, including future calls", "live")
-                    .add_string_choice("Allow live and local archive, including future calls", "archive"),
-                ),
+            CreateCommand::new("consent")
+                .description("Allow your transcription, local memory/archive and configured cloud text; /consent off revokes")
+                .add_option(CreateCommandOption::new(CommandOptionType::String,"mode","Your permission in this server only; default all")
+                    .required(false).add_string_choice("Allow all disclosed uses","all").add_string_choice("Revoke permission","off").add_string_choice("Revoke and erase my voice archive here","erase")),
+
         ]
     }
 
     pub(crate) fn matches(name: &str) -> bool {
-        matches!(name, "join" | "leave" | "follow" | "voice-consent" | "voice-familiarity")
+        matches!(name, "join" | "leave" | "follow" | "consent" | "voice-consent" | "voice-familiarity")
     }
 
     pub(crate) async fn dispatch(
@@ -1075,12 +1200,13 @@ impl VoiceRuntime {
         if command.user.bot{return;}
         let requester = command.user.id.get();
         let name = command.data.name.as_str();
-        let mode = (name == "voice-consent").then(|| command.data.options.iter()
+        let erase=name=="consent"&&command.data.options.iter().any(|option|option.name=="mode"&&matches!(&option.value,CommandDataOptionValue::String(value) if value=="erase"));
+        let mode = (name == "voice-consent" || name == "consent").then(|| command.data.options.iter()
             .find(|item| item.name == "mode")
             .and_then(|item| match &item.value {
                 CommandDataOptionValue::String(value) => parse_consent(value),
                 _ => None,
-            })).flatten();
+            })).flatten().or_else(||erase.then_some(VoiceConsent::None)).or_else(|| (name=="consent"&&command.data.options.is_empty()).then_some(VoiceConsent::All));
         // Clear current frames, generation, playback and durable grant before Discord HTTP.
         let revoked = (mode == Some(VoiceConsent::None))
             .then(|| self.revoke_voice(guild, bot_id, requester));
@@ -1099,9 +1225,16 @@ impl VoiceRuntime {
         {
             return;
         }
-        let status = if name == "voice-consent" {
+        let status = if name == "voice-consent" || name == "consent" {
             let _contact=self.contact_ops.lock().await;
             let status = revoked.unwrap_or_else(|| self.consent(ctx,guild,bot_id,requester,mode,requested));
+            if erase{
+                let store=self.sessions.lock().ok().and_then(|session|session.contact_store.clone());
+                let erased=match store{Some(store)=>store.clear_voice_archive(guild.get(),requester).await,None=>false};
+                let reply=if erased{"Your voice permission is off. Your locally archived voice transcripts in this server were erased."}else{"Your voice permission is off, but archive erasure could not be verified."};
+                let _=command.edit_response(&ctx.http,serenity::all::EditInteractionResponse::new().content(reply)).await;
+                return;
+            }
             if mode.is_some_and(|value|value!=VoiceConsent::None)&&self.sessions.lock().is_ok_and(|s|
                 s.route.is_some_and(|r|r.channel.guild==guild.get()&&s.consent(r,requester)!=VoiceConsent::None)){
                 self.load_familiarity(requester).await;
@@ -1133,7 +1266,7 @@ impl VoiceRuntime {
                         if name == "follow" {
                             "Following the host in permitted channels. Saved speaker permissions can resume after the room notice."
                         } else {
-                            "Joined the voice channel. Use /voice-consent to choose or revoke how Soulbot may use your speech."
+                            "Joined the voice channel. Use /consent to allow your transcription, local memory/archive, and configured cloud text, or /consent off to revoke."
                         }
                     } else {
                         "Couldn't join. Be in an available voice channel and check the bot's View, Connect, Speak and Send Messages permissions."
@@ -1157,13 +1290,14 @@ impl VoiceRuntime {
             session.revoke_contact_cache(requester);
         }
         if let Some(path) = session.voice_consent_store.as_ref() {
-            if voice_consent::revoke(path,key).is_err() {
+            if voice_consent::deny(path,key).is_err() {
                 // Refuse to load any persisted grants until this host is restarted.
                 session.persistent_reads_disabled = true;
                 return "Your live permission is off, but the saved permission could not be removed from local storage. Ask the host to repair storage and remove it before restarting.";
             }
         }
-        "Transcription is off for you now and in future calls in this server. Existing archives and durable familiarity are not erased."
+        if let Ok(mut book)=self.prompts.lock(){book.suppress(guild.get(),requester);}
+        "Transcription is off for you now and in future calls in this server. Existing archives and durable familiarity are not erased. Use /consent erase to remove your voice archive in this server."
     }
 
     fn consent(
@@ -1200,8 +1334,10 @@ impl VoiceRuntime {
             return "Consent could not be updated.";
         }
         match (mode, remembered) {
-            (VoiceConsent::LiveOnly, true) => "Live transcription allowed now and in future calls in this server. No local transcript archive. Use /voice-consent off to revoke.",
-            (VoiceConsent::LiveAndArchive, true) => "Live transcription and local archiving permitted now and in future calls in this server. Use /voice-consent off to revoke.",
+            (VoiceConsent::All, true) => "Transcription, local conversation memory/archive and configured cloud text are allowed for you in this server, now and in future calls. /consent off revokes future processing. Use /consent erase to revoke and remove your local voice archive in this server.",
+            (VoiceConsent::All, false) => "Transcription, local conversation memory/archive and configured cloud text are allowed for you in this call only. /consent off revokes future processing.",
+            (VoiceConsent::LiveOnly, true) => "Live transcription allowed now and in future calls in this server. No local transcript archive. Use /consent off to revoke.",
+            (VoiceConsent::LiveAndArchive, true) => "Live transcription and local archiving permitted now and in future calls in this server. Use /consent off to revoke.",
             (VoiceConsent::LiveOnly, false) => "Live transcription is on for this call only. This host does not save voice permissions.",
             (VoiceConsent::LiveAndArchive, false) => "Live transcription and local archiving are allowed for this call only. This host does not save voice permissions.",
             _ => "Consent could not be updated.",
@@ -1226,6 +1362,7 @@ impl VoiceRuntime {
                 continue;
             }
             if let Ok(Some(grant)) = voice_consent::load(&path,key) {
+                if grant.scope==VoiceConsent::None{continue;}
                 if session.set_consent(route,account,grant.scope){restored.push(account);}
             }
         }
@@ -1281,7 +1418,7 @@ impl VoiceRuntime {
         // Notify the room before joining. If an announcement cannot be posted,
         // refuse to start a potentially surprising capture session.
         if room.send_message(&ctx.http, CreateMessage::new().content(
-            "Soulbot is joining. Only speakers who explicitly opted in can be transcribed. Your saved /voice-consent choice for this bot and server can resume after this notice (live only or live plus local transcript archive). Use /voice-consent to choose and /voice-consent off at any time to revoke. Leaving stops capture; it does not remove a saved choice. In a small quiet room, after everyone opts in, Soulbot may briefly introduce itself or greet a consenting acquaintance. It keeps a session-only contact marker, not private memories. Optional future recognition requires portable personal /memory and /voice-familiarity remember. Use /voice-familiarity forget to erase recognition, or opt out of live speech to stop greetings.",
+            "Soulbot is joining. Only speakers who explicitly opted in can be transcribed. Your saved consent for this bot and server can resume after this notice. /consent grants transcription, local memory/archive, and configured cloud text for you only. Use /consent off at any time to revoke. Leaving stops capture; it does not remove a saved choice. In a small quiet room, after everyone opts in, Soulbot may briefly introduce itself or greet a consenting acquaintance. It keeps a session-only contact marker, not private memories. Optional future recognition requires portable personal /memory and /voice-familiarity remember. Use /voice-familiarity forget to erase recognition, or opt out of live speech to stop greetings.",
         )).await.is_err() || self.permitted_route(ctx, guild, bot) != Some(channel) {
             return false;
         }
@@ -1310,13 +1447,14 @@ impl VoiceRuntime {
             bot,
             frames: self.frames.clone(),
             speakers: Mutex::default(),
+            decoders:Mutex::default(),
             counters: Arc::clone(&self.counters),
             driver_valid: AtomicBool::new(true),
         });
         for event in [
             CoreEvent::SpeakingStateUpdate,
             CoreEvent::ClientDisconnect,
-            CoreEvent::VoiceTick,
+            CoreEvent::RtpPacket,
             CoreEvent::DriverDisconnect,
             CoreEvent::DriverReconnect,
         ] {
@@ -1352,7 +1490,8 @@ impl VoiceRuntime {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             }).await;
-            let restored=self.restore_voice(ctx,route,bot,initial_members,None);
+            let restored=self.restore_voice(ctx,route,bot,initial_members.iter().copied(),None);
+            for account in initial_members {self.prompt_consent(ctx,route,bot,account);}
             let _contact=self.contact_ops.lock().await;
             for account in restored {self.load_familiarity(account).await;}
         }
@@ -1416,7 +1555,7 @@ impl VoiceRuntime {
                 if new.channel_id == Some(channel)
                     || old.as_ref().is_none_or(|old| old.channel_id == Some(channel))
                 {
-                    session.invalidate_room_scope(route);
+                    if session.entries.contains_key(&user)||user==bot||user==self.owner{session.invalidate_room_scope(route);}
                     session.refresh_social(Instant::now());
                 }
                 if new.channel_id != Some(channel) {
@@ -1435,13 +1574,14 @@ impl VoiceRuntime {
                 let key = ConsentKey::new(bot,guild.get(),user)?;
                 if session.persistent_reads_disabled { return None; }
                 let path = session.voice_consent_store.as_ref()?;
-                voice_consent::load(path,key).ok().flatten()?;
+                let grant=voice_consent::load(path,key).ok().flatten()?;
+                if grant.scope==VoiceConsent::None{return None;}
                 if !session.set_consent(route,user,VoiceConsent::None) { return None; }
                 Some((route,session.stamp))
             });
             if let Some((route,stamp)) = pending {
                 let notice = CreateMessage::new().content(
-                    "Soulbot voice is active. Only explicitly opted-in speakers may be transcribed. A saved choice after rejoining may allow live transcription or also a local archive. Use /voice-consent off at any time to revoke.",
+                    "Soulbot voice is active. Only explicitly opted-in speakers may be transcribed. A saved choice after rejoining may allow live transcription or also a local archive. Use /consent off at any time to revoke.",
                 );
                 if ChannelId::new(route.channel.channel).send_message(&ctx.http,notice).await.is_ok() {
                     let restored=self.restore_voice(ctx,route,bot,[user],Some((user,stamp)));
@@ -1449,6 +1589,8 @@ impl VoiceRuntime {
                     for account in restored {self.load_familiarity(account).await;}
                 }
             }
+            let route=self.sessions.lock().ok().and_then(|s|s.route.filter(|r|r.channel.guild==guild.get()&&new.channel_id==Some(ChannelId::new(r.channel.channel))));
+            if let Some(route)=route{self.prompt_consent(ctx,route,bot,user);}
             return;
         }
         let mut ctrl = self.ctrl.lock().await;
@@ -1490,6 +1632,7 @@ fn parse_consent(value: &str) -> Option<VoiceConsent> {
         "off" => Some(VoiceConsent::None),
         "live" => Some(VoiceConsent::LiveOnly),
         "archive" => Some(VoiceConsent::LiveAndArchive),
+        "all" => Some(VoiceConsent::All),
         _ => None,
     }
 }
@@ -1523,6 +1666,38 @@ mod tests {
         assert!(!group.cloud_owner_now());
         let (unknown,_,_)=test_audio_frame_as(0,1);
         assert!(!unknown.cloud_owner_now());
+    }
+    #[test]
+    fn targeted_prompt_is_one_per_session_and_actor_bound(){
+        let (frame,_,_)=test_audio_frame(2);let route=frame.route;
+        let mut book=PromptBook::default();let prompt=book.reserve(route,9,2,7,123).unwrap();
+        assert_eq!(book.find(2,123),Some(prompt));assert!(book.find(3,123).is_none());
+        assert!(book.reserve(route,9,2,7,456).is_none());book.suppress(route.channel.guild,2);
+        assert!(book.find(2,123).is_none());assert!(book.reserve(route,9,2,8,456).is_none());
+    }
+    #[test]
+    fn mixed_consent_only_accepted_speakers_eligible_and_cloud(){
+        let (old,_,_)=test_audio_frame_as(2,1);let full=old.test_all_consent();
+        full.test_revoke_peer(3);
+        let accepted=full.test_group_peer(1);
+        assert_eq!(accepted.consent_now(),VoiceConsent::All);
+        assert!(accepted.consented_group_now().is_some());
+        assert!(accepted.cloud_group_now());
+        assert!(accepted.cloud_speaker_now());
+        let session=accepted.sessions.lock().unwrap();
+        assert!(!session.entries.contains_key(&3));
+        assert_eq!(session.consent(accepted.route,3),VoiceConsent::None);
+    }
+    #[test]
+    fn selective_opus_decoder_handles_sequence_and_generation(){
+        let mut encoder=opus2::Encoder::new(48000,opus2::Channels::Stereo,opus2::Application::Voip).unwrap();
+        let mut packet=vec![0u8;4000];let frame=vec![1600i16;1920];
+        let count=encoder.encode(&frame,&mut packet).unwrap();packet.truncate(count);
+        let mut decoders=BTreeMap::new();
+        assert!(decode_speaker(&mut decoders,5,2,1,1,&packet).is_some());
+        assert!(decode_speaker(&mut decoders,5,2,1,1,&packet).is_none());
+        assert!(decode_speaker(&mut decoders,5,2,2,1,&packet).is_some());
+        assert_eq!(decoders.get(&5).unwrap().stamp,2);
     }
     #[test]
     fn loaded_durable_contact_requires_current_consent_and_revoke_invalidates_greeting(){
@@ -1697,11 +1872,11 @@ mod tests {
         assert_eq!(frame.consent_now(), VoiceConsent::LiveAndArchive);
         assert!(runtime.revoke_voice(GuildId::new(10),5,3).contains("off for you now"));
         assert_eq!(frame.consent_now(), VoiceConsent::None);
-        assert_eq!(voice_consent::load(&root,key).unwrap(),None);
+        assert_eq!(voice_consent::load(&root,key).unwrap().map(|grant|grant.scope),Some(VoiceConsent::None));
         assert_eq!(voice_consent::load(&root,other).unwrap().unwrap().scope,VoiceConsent::LiveOnly);
         runtime.sessions.lock().unwrap().disconnect(route);
         assert!(runtime.revoke_voice(GuildId::new(10),5,4).contains("off for you now"));
-        assert_eq!(voice_consent::load(&root,other).unwrap(),None);
+        assert_eq!(voice_consent::load(&root,other).unwrap().map(|grant|grant.scope),Some(VoiceConsent::None));
         std::fs::remove_dir_all(root).unwrap();
     }
 

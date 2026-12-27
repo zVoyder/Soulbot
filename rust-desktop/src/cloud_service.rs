@@ -185,8 +185,8 @@ impl CloudService{
         self.first_text_ms.store(u64::MAX,Ordering::Release);self.attempt_ms.store(u64::MAX,Ordering::Release);
         if !settings.cloud_automatic||!allow_cloud(){if let Ok(mut route)=self.last_route.lock(){*route="Local".into();}return Ok(None);}
         let mut plan=voice_reply::voice_reply_plan(messages,request);
-        if !matches!(plan.purpose,ReplyPurpose::Opening|ReplyPurpose::Conversation){return Ok(None);}
-        crate::clock_context::add_clock(&mut plan.messages);
+        if !matches!(plan.purpose,ReplyPurpose::Opening|ReplyPurpose::Conversation|ReplyPurpose::GroupDecision){return Ok(None);}
+        if plan.purpose!=ReplyPurpose::GroupDecision{crate::clock_context::add_clock(&mut plan.messages);}
         let started=Instant::now();let mut missing=Vec::new();
         let mut measured_emit=|part:&str|{if !allow_cloud(){return Err("Cloud reply scope changed.".into());}let elapsed=started.elapsed().as_millis().min(u128::from(u64::MAX-1)) as u64;let _=self.first_text_ms.compare_exchange(u64::MAX,elapsed,Ordering::AcqRel,Ordering::Acquire);emit(part)};
         let result=self.router.route_stream_with_source(&settings,RaceLimits::default(),cancel,|p,events|{

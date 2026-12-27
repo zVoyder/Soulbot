@@ -61,6 +61,8 @@ pub(crate) fn load(root: &Path, key: Key) -> io::Result<Option<Grant>> {
     let mut scope = match fields.next() {
         Some("live") => Some(VoiceConsent::LiveOnly),
         Some("archive") => Some(VoiceConsent::LiveAndArchive),
+        Some("all") => Some(VoiceConsent::All),
+        Some("off") => Some(VoiceConsent::None),
         _ => None,
     };
     if fields.next().is_some() { scope = None; }
@@ -73,8 +75,14 @@ pub(crate) fn save(root: &Path, key: Key, scope: VoiceConsent) -> io::Result<()>
     let scope = match scope {
         VoiceConsent::LiveOnly => "live",
         VoiceConsent::LiveAndArchive => "archive",
+        VoiceConsent::All => "all",
         VoiceConsent::None => return revoke(root, key),
     };
+    save_record(root,key,scope)
+}
+
+pub(crate) fn deny(root:&Path,key:Key)->io::Result<()> {save_record(root,key,"off")}
+fn save_record(root:&Path,key:Key,scope:&str)->io::Result<()> {
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_err(io::Error::other)?.as_millis();
     fs::create_dir_all(root)?;
     // Remove any previous broader grant first; a failed write cannot leave it active.

@@ -110,6 +110,7 @@ pub trait MemoryGateway: Send + Sync + 'static {
     async fn contact_marker(&self,_identity:ContactIdentity)->Option<ContactMarker>{None}
     async fn set_contact_enabled(&self,_identity:ContactIdentity,_enabled:bool)->Option<ContactMarker>{None}
     async fn remember_contact(&self,_identity:ContactIdentity,_revision:i64)->bool{false}
+    async fn clear_voice_archive(&self,_guild:u64,_speaker:u64)->bool{false}
 }
 
 pub(crate) fn registration() -> CreateCommand {

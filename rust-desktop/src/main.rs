@@ -351,6 +351,7 @@ struct DesktopVoiceRuntime {
     llama_path: PathBuf,
     llama_accelerated:Option<PathBuf>,
     legacy_model: Option<PathBuf>,
+    ollama_model:Option<String>,
     candidates: Vec<RoutingCandidate>,
     library: Arc<Library>,
     router: LlamaRouter,
@@ -570,7 +571,7 @@ impl NativeVoice{
 }
 
 impl TalkRuntime for DesktopVoiceRuntime {
-    fn generated_model(&self)->Option<String>{soulbot_core::engines::generated_local_model().map(|model|format!("Local · {model}"))}
+    fn generated_model(&self)->Option<String>{if let Some(model)=&self.ollama_model{return Some(format!("Local · Ollama · {model}"))}soulbot_core::engines::generated_local_model().map(|model|format!("Local · {model}"))}
     fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, String> {
         if let Some(Ok(text))=self.prepared_asr.take_exact(wav,cancel){
             return Ok(speech_guard::filter(text,self.speech_language.map(|l|l.native)));
@@ -694,6 +695,7 @@ impl DesktopVoiceRuntime {
                 asr?;voice
             })?;
         }else{warm_asr()?;warm_voice()?;}
+        if self.ollama_model.is_some(){return Ok(())}
         self.router.warm_inference(Tier::Fast,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),cancel)?;
         Ok(())
     }
@@ -701,12 +703,14 @@ impl DesktopVoiceRuntime {
         let mut plan=soulbot_core::voice_reply::voice_reply_plan(messages,request);
         if matches!(plan.purpose,soulbot_core::voice_reply::ReplyPurpose::Opening|soulbot_core::voice_reply::ReplyPurpose::Conversation){clock_context::add_clock(&mut plan.messages);}
         let tier=if matches!(plan.purpose,soulbot_core::voice_reply::ReplyPurpose::GroupDecision|soulbot_core::voice_reply::ReplyPurpose::Opening){Tier::Fast}else{requested_tier(request,Mode::Auto,false)};
+        if let Some(model)=&self.ollama_model{return soulbot_core::ollama::reply_stream(model,&plan.messages,plan.max_tokens as usize,cancel,emit);}
         self.router.reply_stream_bounded(tier,&self.candidates,available_memory,|id,cancel|self.config_for_model(id,cancel),&plan.messages,cancel,plan.max_tokens,emit)
     }
     fn reply_for_request(&self, messages:&[ChatMessage], request:&str, cancel:&AtomicBool)->Result<String,String> {
         let mut plan=soulbot_core::voice_reply::voice_reply_plan(messages,request);
         if matches!(plan.purpose,soulbot_core::voice_reply::ReplyPurpose::Opening|soulbot_core::voice_reply::ReplyPurpose::Conversation){clock_context::add_clock(&mut plan.messages);}
         let tier=if matches!(plan.purpose,soulbot_core::voice_reply::ReplyPurpose::GroupDecision|soulbot_core::voice_reply::ReplyPurpose::Opening){Tier::Fast}else{requested_tier(request,Mode::Auto,false)};
+        if let Some(model)=&self.ollama_model{return soulbot_core::ollama::reply_stream(model,&plan.messages,plan.max_tokens as usize,cancel,&mut |_|Ok(()));}
         self.router.reply_bounded(tier, &self.candidates, available_memory, |id, cancel| {
             let model = if id == LEGACY_MODEL {
                 self.legacy_model.clone().ok_or("Missing manually configured local model.")?
@@ -789,11 +793,13 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     if let Some(language)=speech_language{speech_model_label.push_str(&format!(" · {}",language.qwen));}
     else{speech_model_label.push_str(" · Automatic language");}
     let preferred = character.as_ref().and_then(|p| p.model_id.as_deref());
+    let ollama_model=preferred.and_then(soulbot_core::ollama::selected_model).map(str::to_owned);
+    if let Some(model)=&ollama_model { if !soulbot_core::ollama::models()?.iter().any(|m|m.name==*model){return Err("The selected local Ollama model is not installed.".into());} }
     let mut packs = library.installed_llms().collect::<Vec<_>>();
     // An explicit character model is a choice, not a routing hint. Keep its
     // single resident LLM for the call, including complex requests. Automatic
     // profiles retain documented deliberate Fast/Deep routing.
-    if let Some(selected)=preferred{
+    if let Some(selected)=preferred.filter(|_|ollama_model.is_none()){
         packs.retain(|pack|pack.id==selected);
         if packs.is_empty(){return Err("Install or repair the selected companion language model in Packages.".into());}
     }
@@ -819,7 +825,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
         });
     }
     let memory = available_memory();
-    if !candidates.iter().any(|candidate| candidate.minimum_available_bytes <= memory) {
+    if ollama_model.is_none()&&!candidates.iter().any(|candidate| candidate.minimum_available_bytes <= memory) {
         return Err("Install a local model that fits the currently available RAM in Models before starting Talk.".into());
     }
     let piper_model = if qwen_voice.is_some()||native_choice.is_some()||linnet_choice.is_some()||pocket_choice{None}else{Some(match voice_id {
@@ -894,7 +900,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
     let engine = DesktopVoiceRuntime {
         _activity: activity,
         transcriber, prepared_asr:PreparedSpeech::default(), caption_transcriber, speech_language, voice,tts_language,
-        llama_path: llama_executable, llama_accelerated, legacy_model, candidates, library, router: LlamaRouter::default(),
+        llama_path: llama_executable, llama_accelerated, legacy_model, ollama_model, candidates, library, router: LlamaRouter::default(),
     };
     let soul = match character {
         Some(character) => {
@@ -1918,6 +1924,18 @@ async fn models(window:WebviewWindow,desktop:State<'_,Desktop>)->Result<Vec<Mode
 #[tauri::command]
 fn download_model(window:WebviewWindow,desktop:State<'_,Desktop>,id:String)->Result<(),String>{
     require_main(&window)?;
+    if id=="ollama-engine"{
+        #[cfg(windows)]
+        {
+            // Fixed official setup page, opened only after the user clicks.
+            // No download, shell script, remote model or sign-in is automatic.
+            std::process::Command::new("explorer.exe").arg("https://ollama.com/download/windows").spawn()
+                .map_err(|_|"Could not open the official Ollama setup page.".to_owned())?;
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {return Err("Install Ollama from https://ollama.com/download and refresh Packages.".into());}
+    }
     desktop.cancel_companion(None);
     desktop.library.start(window,id,desktop.protect_activity()?)
 }
@@ -2218,7 +2236,25 @@ impl soulbot_discord::turn_bridge::VoiceTurnEvents for DiscordEvents {
     }
     fn hosted_transcript(&self,frame:&soulbot_discord::voice::VoiceFrame,text:&str,revision:u64){
         if frame.consent_now()==soulbot_core::discord::VoiceConsent::None{return;}
-        // This live-caption callback does not archive text or retain raw audio.
+        // A bounded local storage task carries only the finalized text and
+        // a consent ticket, never PCM. Its commit rechecks live authorization.
+        if let Some(permit)=frame.archive_permit(){
+            static PENDING:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+            let desktop=self.0.state::<Desktop>();
+            if let Some(host)=desktop.discord.host_view().filter(|h|h.revision==revision&&!h.switching&&!h.failed){
+                if PENDING.fetch_add(1,Ordering::AcqRel)<32{
+                    let archive=Arc::clone(&desktop.archive);let text=text.to_owned();
+                    let scope=soulbot_core::transcript_archive::ArchiveScope{persona_id:host.selected.id,speaker_id:frame.speaker.to_string(),source:soulbot_core::transcript_archive::ArchiveSource::Discord{guild_id:frame.source.guild.to_string(),channel_id:frame.source.channel.to_string()}};
+                    tauri::async_runtime::spawn_blocking(move||{
+                        // Persona switches fence the permit's consent generation
+                        // under the session lock; do not take the host lock here.
+                        let _=permit.commit(||archive.save_discord_final(scope,&text));
+                        PENDING.fetch_sub(1,Ordering::AcqRel);
+                    });
+                }else{PENDING.fetch_sub(1,Ordering::AcqRel);}
+            }
+        }
+        // Live captions still never retain raw audio.
         let _=self.0.emit_to(MAIN_WINDOW,"soulbot:discord-caption",DiscordCaption{
             guild:frame.source.guild.to_string(),channel:frame.source.channel.to_string(),speaker:frame.speaker.to_string(),speaker_name:frame.speaker_display_name(),role:"user",text,model_label:None,persona_revision:revision.to_string(),caption_id:None,caption_state:None,
         });
@@ -2263,7 +2299,8 @@ impl DiscordCloudRuntime{
 impl TalkRuntime for DiscordCloudRuntime{
     fn generated_model(&self)->Option<String>{DISCORD_CLOUD_MODEL.with(|slot|slot.borrow().clone()).or_else(||self.inner.generated_model())}
     fn transcribe(&self,wav:&[u8],cancel:&AtomicBool)->Result<String,String>{self.inner.transcribe(wav,cancel)}
-    // Classifiers, summaries, ordinary group replies and memory always stay local.
+    // Private memory and summary paths stay local. Consent-scoped Discord
+    // voice decisions and responses use the configured shared cloud router.
     fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{Self::clear_model();self.inner.reply(messages,cancel)}
     fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{Self::clear_model();self.inner.reply_stream(messages,cancel,emit)}
     fn opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{Self::clear_model();self.inner.opening_reply(messages,cancel)}

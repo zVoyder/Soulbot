@@ -442,6 +442,15 @@ impl TranscriptArchive {
             params![s.persona,s.route,s.guild,s.channel,s.speaker,id])?;
         Ok(rows == 1)
     }
+    /// Revoke and erase this authenticated Discord account's local
+    /// transcript archive in one guild only, across room/persona changes.
+    pub fn clear_discord_account(&self,guild:&str,speaker:&str)->Result<usize,ArchiveError>{
+        if !discord_id(guild)||!discord_id(speaker){return Err(ArchiveError::InvalidInput("Invalid Discord archive scope."));}
+        let tx=self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM transcript_opt_in WHERE route=1 AND guild=?1 AND speaker=?2",params![guild,speaker])?;
+        let n=tx.execute("DELETE FROM transcript_caption WHERE route=1 AND guild=?1 AND speaker=?2",params![guild,speaker])?;
+        tx.commit()?;Ok(n)
+    }
     pub fn clear(&self, scope: &ArchiveScope) -> Result<usize, ArchiveError> {
         let s = Scope::try_from(scope)?;
         Ok(self.db.execute("DELETE FROM transcript_caption WHERE persona=? AND route=? AND guild=? AND channel=? AND speaker=?",
@@ -508,6 +517,16 @@ mod tests {
             text: text.into(),
             timestamp_ms: ms,
         }
+    }
+    #[test]
+    fn discord_erase_is_account_and_guild_scoped(){
+        let fixture=Fixture::new();let archive=TranscriptArchive::open(&fixture.archive_path()).unwrap();
+        let scopes=[discord("10","100","3","one"),discord("10","101","3","two"),
+            discord("11","101","3","two"),discord("10","101","4","two"),desktop("3","one")];
+        for scope in &scopes{archive.set_consent(scope,true).unwrap();assert!(archive.archive_final(scope,&caption("entry","authorized only",1)).unwrap());}
+        assert_eq!(archive.clear_discord_account("10","3").unwrap(),2);
+        for scope in &scopes[..2]{assert!(!archive.has_consent(scope).unwrap());assert!(archive.list(scope,20).unwrap().is_empty());}
+        for scope in &scopes[2..]{assert!(archive.has_consent(scope).unwrap());assert_eq!(archive.list(scope,20).unwrap().len(),1);}
     }
     #[test]
     fn archive_is_opt_in_persistent_duplicate_safe_and_revocation_stops_future_writes() {

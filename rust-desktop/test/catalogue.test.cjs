@@ -178,3 +178,19 @@ test('three package tabs retain independent searches; downloads remain discovera
   search.value='';search.dispatchEvent(new Event('input'));
   assert.ok(rows.every(row=>!row.hidden));
 });
+
+test('Ollama external setup is visible and only a detected local model is selectable',async()=>{
+  const requested=[];
+  const shell=setup({models:async()=>[
+      {id:'ollama-engine',kind:'llm',title:'Ollama · local engine',status:'external'},
+      {id:'ollama:qwen3:4b',kind:'llm',title:'Ollama · qwen3:4b',status:'installed'}
+    ],downloadModel:async({id})=>{requested.push(id);}});
+  await tick();shell.buttons[2].click();await tick();
+  const card=shell.el.get('packages-llm').children[0];assert.match(card.textContent,/Ollama setup/);
+  card.children[1].click();await tick();assert.deepEqual(requested,['ollama-engine']);
+  shell.buttons[1].click();await tick();
+  assert.deepEqual(shell.el.get('character-model').children.map(o=>o.value),['','ollama:qwen3:4b']);
+  shell.el.get('character-model').value='ollama:qwen3:4b';
+  shell.el.get('character-form').dispatchEvent(new Event('submit',{cancelable:true}));await tick();
+  assert.equal(shell.calls.find(([key])=>key==='save')[1].modelId,'ollama:qwen3:4b');
+});

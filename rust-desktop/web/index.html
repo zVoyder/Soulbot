@@ -463,7 +463,7 @@
       <ul class="history-entries" id="history-entries" aria-label="Saved captions"></ul>
       <div class="card history-controls" id="discord-live-history" hidden>
         <h3>Discord live transcript</h3>
-        <p class="detail">Only speech from people who opt in with /voice-consent appears here. This panel is temporary; it does not save to History.</p>
+        <p class="detail">Only speech from people who opt in with /consent appears here. Every speaker can revoke with /consent off or revoke and erase their local voice archive with /consent erase.</p>
         <ul class="history-entries" id="discord-captions" aria-label="Recent consented Discord captions"></ul>
       </div>
     </section>
@@ -487,7 +487,7 @@
           <button id="discord-host" class="button button-primary" type="button" disabled>Start hosting</button>
         </div>
         <p class="feedback" id="discord-status" role="status">Offline. Start hosting before using the bot in Discord.</p>
-        <p class="device-note">When the bot is online, enter a voice channel and use /join. Each speaker chooses /voice-consent → Live transcription only. Use /leave to disconnect. Soulbot must stay running on this PC.</p>
+        <p class="device-note">When the bot is online, enter a voice channel and use /join. Each new participant receives one consent prompt in the voice chat. Accept or use /consent to grant transcription, local conversation memory/archive and configured cloud text; /consent off revokes. Use /leave to disconnect. Soulbot must stay running on this PC.</p>
         <details id="discord-transport" class="privacy-controls" hidden>
           <summary>Voice connection diagnostics</summary>
           <p class="device-note">Aggregate transport counters only. No account IDs, audio or transcripts are stored here.</p>

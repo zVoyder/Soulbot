@@ -3,7 +3,8 @@
 use soulbot_core::discord::{Snowflake,VoiceRoute};
 use std::{collections::{BTreeMap,BTreeSet},time::{Duration,Instant}};
 
-const MAX_HUMANS:usize=3;
+const MAX_HUMANS:usize=16;
+const MAX_GREETING_HUMANS:usize=3;
 const MAX_KNOWN:usize=256;
 const QUIET:Duration=Duration::from_millis(800);
 const JOIN_WINDOW:Duration=Duration::from_secs(35);
@@ -70,8 +71,13 @@ impl SocialState {
                 room.pending.extend(set.iter().filter(|id|!room.greeted.contains(id)).copied());
             }
         }else{room.pending.clear();}
+        // Unconsented changes within an already-verified group do not
+        // invalidate the consenting participants' conversation. Session
+        // consent changes explicitly invalidate scopes. Any unknown or
+        // solo/group boundary still changes the epoch.
+        let both_groups=previous.as_ref().is_some_and(|set|set.len()>=2)&&members.as_ref().is_some_and(|set|set.len()>=2);
         room.members=members;room.changed=now;room.activity=now;
-        room.epoch=room.epoch.saturating_add(1);
+        if !both_groups{room.epoch=room.epoch.saturating_add(1);}
     }
     // Uses speaking/activity metadata only; no unconsented audio is inspected.
     pub fn activity(&mut self,route:VoiceRoute,now:Instant){
@@ -129,7 +135,11 @@ impl SocialState {
     pub fn consented_group_epoch(&self,route:VoiceRoute,account:Snowflake,consented:&BTreeSet<Snowflake>)->Option<u64>{
         let room=self.room.as_ref()?;
         let epoch=self.group_epoch(route,account)?;
-        (room.members.as_ref()==Some(consented)).then_some(epoch)
+        (consented.contains(&account)&&room.members.as_ref().is_some_and(|members|members.is_superset(consented))).then_some(epoch)
+    }
+    pub fn group_ticket(&self,route:VoiceRoute,account:Snowflake,consented:&BTreeSet<Snowflake>)->Option<QuietGroup>{
+        let epoch=self.consented_group_epoch(route,account,consented)?;
+        Some(QuietGroup{epoch,activity:self.room.as_ref()?.activity})
     }
     pub fn quiet_group(&self, route: VoiceRoute, account: Snowflake,
         consented: &BTreeSet<Snowflake>, now: Instant) -> Option<QuietGroup> {
@@ -153,7 +163,7 @@ impl SocialState {
         if room.greeted.len().saturating_add(room.pending.len())>MAX_KNOWN{
             room.pending.clear();return None;
         }
-        if room.pending.is_empty()||members!=consented||
+        if members.len()>MAX_GREETING_HUMANS||room.pending.is_empty()||members!=consented||
             now.saturating_duration_since(room.activity)<QUIET||
             now.saturating_duration_since(room.changed)<QUIET||
             self.last_greeting.is_some_and(|t|now.saturating_duration_since(t)<ROOM_COOLDOWN){
@@ -183,6 +193,20 @@ fn tokens(value:&str)->Vec<String>{
     value.split(|c:char|!c.is_alphanumeric()).filter(|s|!s.is_empty()).map(str::to_lowercase).collect()
 }
 
+pub(crate) fn exact_address(name:&str,phrase:&str)->bool{
+    let wanted=tokens(name);let words=tokens(phrase);
+    if wanted.is_empty(){return false;}
+    let offset=usize::from(words.first().is_some_and(|s|matches!(s.as_str(),"hey"|"hi"|"hello"|"ciao"|"ehi"|"ok"|"salve")));
+    words.get(offset..).is_some_and(|tail|tail.starts_with(&wanted))
+}
+fn near_name(wanted:&str,heard:&str)->bool{
+    let a=wanted.chars().collect::<Vec<_>>();let b=heard.chars().collect::<Vec<_>>();
+    if a.len()<4||b.len()<3||a.len().abs_diff(b.len())>1||a.first()!=b.first(){return false;}
+    if a.len()==b.len(){return a.iter().zip(&b).filter(|(x,y)|x!=y).count()==1;}
+    let (long,short)=if a.len()>b.len(){(&a,&b)}else{(&b,&a)};
+    (0..long.len()).any(|skip|long.iter().enumerate().filter(|(i,_)|*i!=skip).map(|(_,x)|x).eq(short.iter()))
+}
+
 /// A bare name is a wake word. A name in reported speech is not. Accept a
 /// greeting prefix, explicit vocative punctuation, or a direct question after
 /// the exact full name, not a substring or incidental third-person reference.
@@ -192,18 +216,34 @@ pub(crate) fn addressed(name:&str,phrase:&str)->bool{
     let words=tokens(phrase);
     let greeting=words.first().is_some_and(|s|matches!(s.as_str(),"hey"|"hi"|"hello"|"ciao"|"ehi"|"ok"|"salve"));
     let offset=usize::from(greeting);
-    if !words.get(offset..).is_some_and(|tail|tail.starts_with(&wanted)){return false;}
+    let exact=words.get(offset..).is_some_and(|tail|tail.starts_with(&wanted));
+    // Allow one transcription substitution/insertion/deletion only alongside
+    // an explicit request; a near-name alone never wakes the bot.
+    let near=!exact&&wanted.len()==1&&words.get(offset).is_some_and(|heard|
+        near_name(&wanted[0],heard))&&words.len()>offset+1;
+    if !exact&&!near{return false;}
     let remaining=&words[offset+wanted.len()..];
-    if remaining.is_empty(){return true;}
+    if remaining.is_empty(){return exact;}
     // Placing the name first (optionally after a greeting) with punctuation
     // is the usual vocative. "Hey Mario is here" is not a request.
     let normalized=phrase.trim_start().to_lowercase();
     let lowercase_name=name.to_lowercase();
-    if normalized.find(&lowercase_name).and_then(|index|normalized.get(index+lowercase_name.len()..)).is_some_and(|tail|
+    if exact&&normalized.find(&lowercase_name).and_then(|index|normalized.get(index+lowercase_name.len()..)).is_some_and(|tail|
         tail.starts_with([',',':','!','?','.'])){return true;}
     matches!(remaining[0].as_str(),"can"|"could"|"would"|"what"|"how"|"why"|"where"|"when"|"please"|"tell"|
-        "puoi"|"potresti"|"come"|"cosa"|"perché"|"perche"|"dove"|"quando"|"dimmi")||
+        "puoi"|"potresti"|"come"|"cosa"|"che"|"perché"|"perche"|"dove"|"quando"|"dimmi"|"scrivi"|"manda"|"rispondi"|"ascolta")||
         (remaining[0]=="mi"&&remaining.get(1).is_some_and(|word|matches!(word.as_str(),"senti"|"ascolti"|"dici"|"aiuti"|"puoi"|"potresti"|"spieghi")))
+}
+
+/// A configured full display name can also be addressed using its first
+/// name, but a real consenting participant's exact name takes precedence.
+pub(crate) fn addressed_with_labels(name:&str,phrase:&str,humans:&[String])->bool{
+    let names=tokens(name);
+    let known=addressed(name,phrase)||names.len()>1&&names[0].chars().count()>=3&&addressed(&names[0],phrase);
+    known&&!humans.iter().any(|label|exact_address(label,phrase)||{
+        let aliases=tokens(label);
+        aliases.len()>1&&exact_address(&aliases[0],phrase)
+    })
 }
 
 /// Only use this in an already established same-speaker reciprocal exchange
@@ -237,6 +277,13 @@ mod tests {
         assert!(!addressed("Mario","Mario ha risposto"));
         assert!(!addressed("Mario","Mario mi ha risposto ieri"));
         assert!(addressed("Mario","Mario mi senti?"));
+        assert!(addressed("Souly","Souli mi senti?"));
+        assert!(addressed_with_labels("Souly Rossi","Souli mi senti?",&["Denis".into(),"Luca".into()]));
+        assert!(!addressed_with_labels("Souly Rossi","Souli mi senti?",&["Souli".into(),"Luca".into()]));
+        assert!(!addressed_with_labels("Souly Rossi","Luca mi senti?",&["Luca".into()]));
+        assert!(addressed_with_labels("Mario Rossi","Mario, come va?",&["Denis".into()]));
+        assert!(!addressed("Souly","Souli"));
+        assert!(!addressed("Mario","Marion ha detto qualcosa"));
         assert!(!addressed("Mario","Hey Mario is here"));
         assert!(!addressed("Mario","Marion is going home"));
         assert!(!addressed("Mario","Non ti ho chiamato, Mario"));
