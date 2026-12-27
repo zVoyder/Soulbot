@@ -20,8 +20,8 @@ class FakeProvider:
     def warm(self):
         self.calls.append(("warm",))
 
-    def transcribe(self, audio, language):
-        self.calls.append(("transcribe", len(audio), language))
+    def transcribe(self, audio, language, context=""):
+        self.calls.append(("transcribe", len(audio), language, context) if context else ("transcribe", len(audio), language))
         return "Ciao!"
 
     def synthesize(self, text, language, speaker, instruct):
@@ -71,6 +71,13 @@ class SpeechWorkerTests(unittest.TestCase):
         self.assertEqual(provider.calls, [("warm",), ("transcribe", 1600, "Italian")])
         self.assertIsNone(worker.read_frame(out))
 
+    def test_name_context_is_optional_bounded_and_forwarded(self):
+        provider=FakeProvider("asr")
+        self.assertTrue(worker.dispatch(self.request("warm"),provider)["asr_context"])
+        self.assertTrue(worker.dispatch(self.request("transcribe",audio=fixture(),language="Italian",context="Souly Rossi, Denis"),provider)["ok"])
+        self.assertEqual(provider.calls[-1],("transcribe",1600,"Italian","Souly Rossi, Denis"))
+        for bad in ["@everyone","<script>","a"*341, "line\nbreak"]:
+            self.assertFalse(worker.dispatch(self.request("transcribe",audio=fixture(),language="Italian",context=bad),provider)["ok"])
     def test_asr_rejects_bad_audio_or_unknown_request_keys(self):
         provider = FakeProvider("asr")
         for bad in ["not base64", fixture(rate=8000), fixture(frames=10), fixture(frames=480001)]:

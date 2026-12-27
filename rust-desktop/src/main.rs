@@ -393,7 +393,7 @@ fn qwen_voice_language(language:Option<SpeechLanguage>)->Option<(&'static str,&'
         _=>None,
     }
 }
-enum Transcriber { Whisper(WhisperConfig), Qwen{worker:QwenSpeechWorker,language:Option<&'static str>}, Native{runtime:LlamaRuntime,language:Option<&'static str>} }
+enum Transcriber { Whisper(WhisperConfig), Qwen{worker:QwenSpeechWorker,language:Option<&'static str>}, Native{runtime:LlamaRuntime,language:Option<&'static str>,contextual:bool} }
 // Tentative final ASR during a short pause. Keep one bounded exact WAV and
 // its transcript in capture-scoped RAM only. Reuse never occurs for different
 // bytes or an unfinished/changed utterance; no speculative LLM or actions.
@@ -580,9 +580,23 @@ impl TalkRuntime for DesktopVoiceRuntime {
         let text=match &self.transcriber {
             Transcriber::Whisper(config)=>config.transcribe(wav,cancel).map_err(|e|e.to_string()),
             Transcriber::Qwen{worker,language}=>worker.transcribe(wav,*language,cancel).map_err(|e|e.to_string()),
-            Transcriber::Native{runtime,language}=>{
+            Transcriber::Native{runtime,language,..}=>{
                 runtime.transcribe_audio(wav,*language,cancel).map_err(|e|e.to_string())
             },
+        }?;
+        Ok(speech_guard::filter(text,self.speech_language.map(|l|l.native)))
+    }
+
+    fn transcribe_with_hints(&self,wav:&[u8],hints:&[String],cancel:&AtomicBool)->Result<String,String>{
+        // Discord prefetch already retains its exact WAV and vocabulary;
+        // never reuse the desktop Talk cache for a hinted Discord request.
+        if hints.is_empty(){return self.transcribe(wav,cancel);}
+        if cancel.load(Ordering::Acquire){return Err("Speech cancelled.".into());}
+        let text=match &self.transcriber{
+            Transcriber::Whisper(config)=>config.transcribe_with_hints(wav,hints,cancel).map_err(|e|e.to_string()),
+            Transcriber::Qwen{worker,language}=>worker.transcribe_with_hints(wav,*language,hints,cancel).map_err(|e|e.to_string()),
+            Transcriber::Native{runtime,language,contextual:true}=>runtime.transcribe_audio_with_hints(wav,*language,hints,cancel).map_err(|e|e.to_string()),
+            Transcriber::Native{runtime,language,..}=>runtime.transcribe_audio(wav,*language,cancel).map_err(|e|e.to_string()),
         }?;
         Ok(speech_guard::filter(text,self.speech_language.map(|l|l.native)))
     }
@@ -667,7 +681,7 @@ impl DesktopVoiceRuntime {
         let warm_asr=||->Result<(),String>{
             match &self.transcriber{
                 Transcriber::Qwen{worker,..}=>worker.warm(cancel).map_err(|e|e.to_string()),
-                Transcriber::Native{runtime,language}=>runtime.warm_inference(*language,cancel).map_err(|e|e.to_string()),
+                Transcriber::Native{runtime,language,..}=>runtime.warm_inference(*language,cancel).map_err(|e|e.to_string()),
                 Transcriber::Whisper(_)=>Ok(()),
             }
         };
@@ -860,7 +874,7 @@ fn configured_runtime(library: Arc<Library>, character: Option<Profile>, speech_
                 if llama_asr.is_some(){llama_asr_accelerated.clone()}else{llama_accelerated.clone()}
             }else{None},
             model:pack.primary_model,model_id:pack.id,context_size:Some(4096),thinking:false};
-        Transcriber::Native{runtime:LlamaRuntime::new_audio(config,projector).map_err(|e|e.to_string())?,language:speech_language.map(|l|l.native)}
+        Transcriber::Native{runtime:LlamaRuntime::new_audio(config,projector).map_err(|e|e.to_string())?,language:speech_language.map(|l|l.native),contextual:llama_asr.is_some()}
     }else{match (qwen_worker,whisper_model){
         (Some(worker),None)=>Transcriber::Qwen{worker,language:speech_language.map(|l|l.qwen)},
         (None,Some(model))=>Transcriber::Whisper(WhisperConfig{executable:whisper_executable,model,
@@ -1357,7 +1371,7 @@ async fn asr_prepare(window:WebviewWindow,desktop:State<'_,Desktop>,capture_id:u
             if accepted && engine.prepared_asr.begin(&wav){engine.prepared_asr.finish(&wav,Ok(text));}
             return Ok(serde_json::json!(accepted&&active.load(Ordering::SeqCst)==capture_id&&!cancel.load(Ordering::Acquire)));
         }
-        let Transcriber::Native{runtime,language}=&engine.transcriber else{return Ok(serde_json::json!(false));};
+        let Transcriber::Native{runtime,language,..}=&engine.transcriber else{return Ok(serde_json::json!(false));};
         if !runtime.is_accelerated()||cancel.load(Ordering::Acquire)||!engine.prepared_asr.begin(&wav){return Ok(serde_json::json!(false));}
         let result=runtime.transcribe_audio(&wav,*language,&cancel).map_err(|e|e.to_string());
         let preview=result.as_ref().ok().map(|text|text.chars().take(4000).collect::<String>());
@@ -2299,6 +2313,7 @@ impl DiscordCloudRuntime{
 impl TalkRuntime for DiscordCloudRuntime{
     fn generated_model(&self)->Option<String>{DISCORD_CLOUD_MODEL.with(|slot|slot.borrow().clone()).or_else(||self.inner.generated_model())}
     fn transcribe(&self,wav:&[u8],cancel:&AtomicBool)->Result<String,String>{self.inner.transcribe(wav,cancel)}
+    fn transcribe_with_hints(&self,wav:&[u8],hints:&[String],cancel:&AtomicBool)->Result<String,String>{self.inner.transcribe_with_hints(wav,hints,cancel)}
     // Private memory and summary paths stay local. Consent-scoped Discord
     // voice decisions and responses use the configured shared cloud router.
     fn reply(&self,messages:&[ChatMessage],cancel:&AtomicBool)->Result<String,String>{Self::clear_model();self.inner.reply(messages,cancel)}

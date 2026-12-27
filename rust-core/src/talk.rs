@@ -36,6 +36,9 @@ pub trait TalkRuntime: Send+Sync {
     fn live_phrase(&self,_first:u32,_end:Option<u32>,_text:&str) {}
 
     fn transcribe(&self, wav:&[u8], cancel:&AtomicBool)->Result<String,String>;
+    /// Optional soft local vocabulary. Older engines remain compatible;
+    /// none may turn these labels into instructions or reconstruct speech.
+    fn transcribe_with_hints(&self,wav:&[u8],_hints:&[String],cancel:&AtomicBool)->Result<String,String>{self.transcribe(wav,cancel)}
     fn reply(&self, messages:&[ChatMessage], cancel:&AtomicBool)->Result<String,String>;
     /// Delta delivery is optional for runtimes without a streaming engine.
     fn reply_stream(&self,messages:&[ChatMessage],cancel:&AtomicBool,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<String,String>{

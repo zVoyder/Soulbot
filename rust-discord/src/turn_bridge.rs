@@ -404,6 +404,7 @@ impl Candidate{
 // its result without killing a healthy resident ASR server.
 struct EndpointPrefetch {
     frame:Arc<VoiceFrame>, wave:Vec<u8>, ended:Instant,
+    hint_snapshot:Vec<String>,character_name:String,
     cancelled:Arc<AtomicBool>, discarded:bool,
     worker:Option<JoinHandle<Option<String>>>,
     result:Option<String>,
@@ -418,19 +419,20 @@ impl EndpointPrefetch {
     }
     fn matches(&self,candidate:&Candidate)->bool {
         !self.discarded&&!self.cancelled.load(Ordering::Acquire)&&self.allowed()&&
-            Arc::ptr_eq(&self.frame,&candidate.frame)&&self.ended==candidate.ended&&self.wave==candidate.wave
+            Arc::ptr_eq(&self.frame,&candidate.frame)&&self.ended==candidate.ended&&self.wave==candidate.wave&&self.hint_snapshot==candidate.frame.transcription_hints(&self.character_name)
     }
 }
 impl Drop for EndpointPrefetch {fn drop(&mut self){self.cancelled.store(true,Ordering::Release);}}
-fn start_endpoint_prefetch(runtime:&Arc<dyn TalkRuntime>,frame:Arc<VoiceFrame>,wave:Vec<u8>,ended:Instant)->EndpointPrefetch{
+fn start_endpoint_prefetch(runtime:&Arc<dyn TalkRuntime>,frame:Arc<VoiceFrame>,wave:Vec<u8>,ended:Instant,character_name:&str)->EndpointPrefetch{
+    let hint_snapshot=frame.transcription_hints(character_name);let hints=hint_snapshot.clone();
     let local=Arc::clone(runtime);let voice=Arc::clone(&frame);let audio=wave.clone();
     let cancelled=Arc::new(AtomicBool::new(false));let signal=Arc::clone(&cancelled);
     let worker=tokio::task::spawn_blocking(move||{
         if signal.load(Ordering::Acquire)||voice.consent_now()==VoiceConsent::None||!voice.solo_peer_now(){return None;}
-        let text=local.transcribe(&audio,&signal).ok()?;
+        let text=local.transcribe_with_hints(&audio,&hints,&signal).ok()?;
         (!signal.load(Ordering::Acquire)&&voice.consent_now()!=VoiceConsent::None&&voice.solo_peer_now()).then_some(text)
     });
-    EndpointPrefetch{frame,wave,ended,cancelled,discarded:false,worker:Some(worker),result:None}
+    EndpointPrefetch{frame,wave,ended,hint_snapshot,character_name:character_name.into(),cancelled,discarded:false,worker:Some(worker),result:None}
 }
 fn endpoint_prefetch_ready(entry:&Pending,now:Instant)->bool{
     let gap=if entry.segment.audio.len()<=FAST_ENDPOINT_AUDIO{SHORT_PREFETCH_GAP}else{PREFETCH_GAP};
@@ -535,7 +537,8 @@ fn coalesce_next_group_candidate(queue:&VecDeque<Candidate>,pending:&BTreeMap<Sn
         entry.voice.group_epoch==Some(epoch)&&ready.frame.same_group_scope(&entry.voice)&&entry.segment.voiced>=MIN_VOICED&&
         now.saturating_duration_since(entry.segment.last_voice)>=GAP.saturating_sub(GROUP_COALESCE_LIMIT))
 }
-fn start_group_batch(runtime:&Arc<dyn TalkRuntime>,epoch:u64,candidates:Vec<Candidate>)->GroupBatch{
+fn start_group_batch(runtime:&Arc<dyn TalkRuntime>,epoch:u64,candidates:Vec<Candidate>,character_name:&str)->GroupBatch{
+    let character_name=character_name.to_owned();
     let local=Arc::clone(runtime);let frame=Arc::clone(&candidates.last().unwrap().frame);
     let cancelled=Arc::new(AtomicBool::new(false));let signal=Arc::clone(&cancelled);
     let worker=tokio::task::spawn_blocking(move||{
@@ -543,7 +546,7 @@ fn start_group_batch(runtime:&Arc<dyn TalkRuntime>,epoch:u64,candidates:Vec<Cand
         let mut texts=Vec::new();
         for candidate in candidates{
             if !authorized(&candidate){return None;}
-            let text=match local.transcribe(&candidate.wave,&signal){Ok(text)=>text.trim().chars().take(8000).collect::<String>(),Err(_)=>{if !authorized(&candidate){return None;}continue;}};
+            let text=match local.transcribe_with_hints(&candidate.wave,&candidate.frame.transcription_hints(&character_name),&signal){Ok(text)=>text.trim().chars().take(8000).collect::<String>(),Err(_)=>{if !authorized(&candidate){return None;}continue;}};
             if !authorized(&candidate){return None;}
             if !text.is_empty(){texts.push(GroupText{candidate,text});}
         }
@@ -712,7 +715,7 @@ fn start_probe(runtime:&Arc<dyn TalkRuntime>,frame:Arc<VoiceFrame>,wave:Vec<u8>,
     let signal=Arc::clone(&cancelled);let audio=wave.clone();let partial=early_target.is_some();
     let worker=tokio::task::spawn_blocking(move||{
         if voice.consent_now()==VoiceConsent::None||signal.load(Ordering::Acquire){return None;}
-        let text=local.transcribe(&audio,&signal).ok()?.trim().chars().take(8000).collect::<String>();
+        let text=local.transcribe_with_hints(&audio,&voice.transcription_hints(&name),&signal).ok()?.trim().chars().take(8000).collect::<String>();
         if text.is_empty()||echo.as_deref().is_some_and(|spoken|echoed_phrase(&text,spoken)){return None;}
         let directed=(voice.solo_peer_now()||voice.addressed(&name,&text)||followup&&reciprocal(&text)||
             partial&&voice.group_scope_now())&&meaningful_interruption(&text);
@@ -1039,7 +1042,7 @@ fn evaluate_prepared(
         return None;
     }
     events.stage(speaker, TalkStage::Transcribing);
-    let raw=match prepared.map(Ok).unwrap_or_else(||runtime.transcribe(&wave,cancel)){
+    let raw=match prepared.map(Ok).unwrap_or_else(||runtime.transcribe_with_hints(&wave,&authorization.frame.transcription_hints(&config.character_name),cancel)){
         Ok(text)=>text,
         Err(_)=>{if authorization.allowed(){events.failure(VoiceTurnFailure::Asr);}return None;}
     };
@@ -1369,7 +1372,7 @@ async fn run_persona(
                         if let Some(wave)=entry.segment.wave(){
                             entry.endpoint_prefetched=true;
                             entry.endpoint_attempts+=1;
-                            endpoint_prefetch=Some(start_endpoint_prefetch(&runtime,Arc::clone(&entry.voice),wave,entry.segment.last_voice));
+                            endpoint_prefetch=Some(start_endpoint_prefetch(&runtime,Arc::clone(&entry.voice),wave,entry.segment.last_voice,&config.character_name));
                         }
                     }
                 }
@@ -1439,7 +1442,7 @@ async fn run_persona(
                     if group_window.has_direct(&config.character_name,now){
                         if let Some((candidate,text,group))=group_window.take_opportunity(&config.character_name,now){waiting=Some((candidate.frame,candidate.wave,Some(text),candidate.ended,Some(group)));}
                     }else if let Some((epoch,group))=take_next_group_candidate(&mut candidates,now){
-                        group_batch=Some(start_group_batch(&runtime,epoch,group));
+                        group_batch=Some(start_group_batch(&runtime,epoch,group,&config.character_name));
                     }else if candidates.is_empty()||group_window.has_direct(&config.character_name,now){
                         if let Some((candidate,text,group))=group_window.take_opportunity(&config.character_name,now){
                             waiting=Some((candidate.frame,candidate.wave,Some(text),candidate.ended,Some(group)));
@@ -1852,7 +1855,7 @@ mod tests {
         assert!(!pending.segment.has_finished(now+clock(390)));
         let stage=Arc::new(AtomicUsize::new(0));let count=Arc::new(AtomicUsize::new(0));let calls=Arc::clone(&count);
         let runtime:Arc<dyn TalkRuntime>=Arc::new(Engines{said:"Mario, come va?",stage:Arc::clone(&stage),stt:Some(Box::new(move |_|{calls.fetch_add(1,Ordering::Relaxed);})),model:None});
-        let mut probe=start_endpoint_prefetch(&runtime,Arc::clone(&frame),pending.segment.wave().unwrap(),pending.segment.last_voice);
+        let mut probe=start_endpoint_prefetch(&runtime,Arc::clone(&frame),pending.segment.wave().unwrap(),pending.segment.last_voice,"Mario");
         pending.endpoint_prefetched=true;
         assert!(!endpoint_prefetch_ready(&pending,now+clock(400)));
         for n in 20..31{pending.segment.add(&[0;1920],now+clock(n*20));}
@@ -1875,7 +1878,7 @@ mod tests {
         for n in 0..10{segment.add(&[2000;1920],now+clock(n*20));}
         let stage=Arc::new(AtomicUsize::new(0));
         let runtime:Arc<dyn TalkRuntime>=Arc::new(Engines{said:"Mario, come va?",stage,stt:None,model:None});
-        let mut probe=start_endpoint_prefetch(&runtime,Arc::clone(&frame),segment.wave().unwrap(),segment.last_voice);
+        let mut probe=start_endpoint_prefetch(&runtime,Arc::clone(&frame),segment.wave().unwrap(),segment.last_voice,"Mario");
         let original=Candidate{frame:Arc::clone(&frame),wave:segment.wave().unwrap(),ended:segment.last_voice};
         assert!(probe.matches(&original));
         segment.add(&[2500;1920],now+clock(410));
@@ -1897,7 +1900,7 @@ mod tests {
         for n in 0..10{segment.add(&[2000;1920],now+clock(n*20));}
         for n in 10..17{segment.add(&[0;1920],now+clock(n*20));}
         let mut pending=Pending{voice:Arc::clone(&frame),segment,early_probed:false,endpoint_prefetched:true,endpoint_attempts:1,unfinished_end:None};
-        let mut probe=EndpointPrefetch{frame:Arc::clone(&frame),wave:pending.segment.wave().unwrap(),ended:pending.segment.last_voice,
+        let mut probe=EndpointPrefetch{frame:Arc::clone(&frame),wave:pending.segment.wave().unwrap(),ended:pending.segment.last_voice,hint_snapshot:vec![],character_name:String::new(),
             cancelled:Default::default(),discarded:false,worker:None,result:Some("Che ore sono?".into())};
         assert!(fast_endpoint_wave(&pending,&probe,now+clock(349)).is_none());
         assert!(fast_endpoint_wave(&pending,&probe,now+clock(350)).is_some());
@@ -1919,7 +1922,7 @@ mod tests {
         for n in 0..10{segment.add(&[2000;1920],now+clock(n*20));}
         for n in 10..17{segment.add(&[0;1920],now+clock(n*20));}
         let mut pending=Pending{voice:Arc::clone(&frame),segment,early_probed:false,endpoint_prefetched:true,endpoint_attempts:1,unfinished_end:None};
-        let mut probe=EndpointPrefetch{frame:Arc::clone(&frame),wave:pending.segment.wave().unwrap(),ended:pending.segment.last_voice,
+        let mut probe=EndpointPrefetch{frame:Arc::clone(&frame),wave:pending.segment.wave().unwrap(),ended:pending.segment.last_voice,hint_snapshot:vec![],character_name:String::new(),
             cancelled:Default::default(),discarded:false,worker:None,result:Some("Vorrei dirti che...".into())};
         assert!(!defer_unfinished_endpoint(&mut pending,&probe,now+clock(599))); // ordinary endpoint not due
         assert!(defer_unfinished_endpoint(&mut pending,&probe,now+clock(600)));
@@ -1946,7 +1949,7 @@ mod tests {
         for n in 10..17{segment.add(&[0;1920],now+clock(n*20));}
         let mut pending=Pending{voice:Arc::clone(&frame),segment,early_probed:false,endpoint_prefetched:true,endpoint_attempts:1,unfinished_end:None};
         let said="Mario, ti volevo chiedere se...";
-        let probe=EndpointPrefetch{frame:Arc::clone(&frame),wave:pending.segment.wave().unwrap(),ended:pending.segment.last_voice,
+        let probe=EndpointPrefetch{frame:Arc::clone(&frame),wave:pending.segment.wave().unwrap(),ended:pending.segment.last_voice,hint_snapshot:vec![],character_name:String::new(),
             cancelled:Default::default(),discarded:false,worker:None,result:Some(said.into())};
         assert!(defer_unfinished_endpoint(&mut pending,&probe,now+clock(2179)));
         assert!(!defer_unfinished_endpoint(&mut pending,&probe,now+clock(2180)));
@@ -1978,6 +1981,9 @@ mod tests {
         impl VoiceTurnEvents for Seen{fn transcript(&self,frame:&VoiceFrame,text:&str){self.0.lock().unwrap().push((frame.speaker,text.into()));}}
         struct GroupEngines{asr:AtomicUsize,replies:AtomicUsize}
         impl TalkRuntime for GroupEngines{
+            fn transcribe_with_hints(&self,wave:&[u8],hints:&[String],cancel:&AtomicBool)->Result<String,String>{
+                assert_eq!(hints,["Mario"]);self.transcribe(wave,cancel)
+            }
             fn transcribe(&self,wave:&[u8],_:&AtomicBool)->Result<String,String>{
                 assert_eq!(validate_wave(wave).unwrap().sample_rate,16000);
                 let index=self.asr.fetch_add(1,Ordering::Relaxed);
@@ -2001,7 +2007,7 @@ mod tests {
         let (epoch,candidates)=take_group_candidates(&mut queue,now).unwrap();assert!(queue.is_empty());
         let engines=Arc::new(GroupEngines{asr:AtomicUsize::new(0),replies:AtomicUsize::new(0)});
         let runtime:Arc<dyn TalkRuntime>=engines.clone();let events=Arc::new(Seen::default());
-        let mut batch=start_group_batch(&runtime,epoch,candidates);
+        let mut batch=start_group_batch(&runtime,epoch,candidates,"Mario");
         let texts=(&mut batch.worker).await.unwrap().unwrap();
         assert_eq!(engines.asr.load(Ordering::Acquire),2);assert_eq!(engines.replies.load(Ordering::Acquire),0);
         let mut window=GroupWindow::default();window.observe(texts,epoch,now,&*events);let (selected,text,group)=window.take_opportunity("Mario",now).unwrap();assert!(window.take_opportunity("Mario",now).is_none());
@@ -2142,6 +2148,37 @@ mod tests {
         assert!(result.is_some());assert_eq!(runtime.0.load(Ordering::Acquire),1);
         eprintln!("Synthetic prepared ASR to first TTS block: {:?}",first_audio.unwrap());
         frame.test_revoke_peer(1);assert!(!frame.cloud_group_now());
+    }
+    #[test]
+    fn unsolicited_group_opportunity_respects_cooldown(){
+        let (first,_,_)=crate::voice::test_audio_frame(2);let now=Instant::now();
+        let epoch=first.consented_group_now().unwrap();let events=RecordingEvents::default();let mut window=GroupWindow::default();
+        window.record_bot(Arc::clone(&first),"Ciao!",now);
+        let line=|time|GroupText{candidate:Candidate{frame:Arc::clone(&first),wave:vec![],ended:time},text:"Il programma è quasi pronto.".into()};
+        window.observe(vec![line(now)],epoch,now,&events);
+        assert!(window.take_opportunity("Mario",now).is_none());
+        let next=now+INITIATIVE_COOLDOWN+clock(1);window.observe(vec![line(next)],epoch,next,&events);
+        assert!(window.take_opportunity("Mario",next).is_some());
+    }
+    #[tokio::test]
+    async fn group_barge_in_recognizes_real_other_speaker_but_not_echo(){
+        struct Probe(&'static str);
+        impl TalkRuntime for Probe{
+            fn transcribe(&self,_:&[u8],_:&AtomicBool)->Result<String,String>{panic!("contextual ASR must be used")}
+            fn transcribe_with_hints(&self,_:&[u8],hints:&[String],_:&AtomicBool)->Result<String,String>{assert_eq!(hints,["Mario"]);Ok(self.0.into())}
+            fn reply(&self,_:&[ChatMessage],_:&AtomicBool)->Result<String,String>{panic!("barge-in does not invoke model")}
+            fn synthesize(&self,_:&str,_:&AtomicBool)->Result<Vec<u8>,String>{panic!("barge-in does not synthesize")}
+        }
+        let (first,_,_)=crate::voice::test_audio_frame(2);let peer=first.test_group_peer(3);
+        let target=EarlyTarget::Reply(Arc::new(AtomicBool::new(false)));
+        let direct:Arc<dyn TalkRuntime>=Arc::new(Probe("Aspetta, sto parlando io"));
+        let wave=speech_wav(&[1000;9600]);
+        let mut probe=start_probe(&direct,Arc::clone(&peer),wave.clone(),Instant::now(),"Mario".into(),false,Some("Il mio consiglio è questo.".into()),Some(target.clone()));
+        let heard=(&mut probe.worker).await.unwrap().unwrap();assert!(heard.directed);
+        assert_eq!(probe.wave,wave);assert_eq!(heard.text,"Aspetta, sto parlando io");
+        let echo:Arc<dyn TalkRuntime>=Arc::new(Probe("Il mio consiglio è questo."));
+        let mut probe=start_probe(&echo,peer,wave,Instant::now(),"Mario".into(),false,Some("Il mio consiglio è questo.".into()),Some(target));
+        assert!((&mut probe.worker).await.unwrap().is_none());
     }
     #[test]
     fn early_probe_requires_real_voiced_duration_and_keeps_complete_segment(){

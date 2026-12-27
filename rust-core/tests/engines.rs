@@ -47,11 +47,16 @@ test "$5" = -l
 test "$6" = it
 test "$7" = -otxt
 test "$8" = -of
+if test "$#" -gt 11; then
+ test "${12}" = --prompt
+ test "${13}" = 'Souly Rossi, Denis'
+fi
 printf 'Ciao Soulbot!\n' > "$9.txt"
 "#);
  let cancel=AtomicBool::new(false);
  let config=WhisperConfig{executable:whisper,model,language:Some("it".into())};
  assert_eq!(config.transcribe(&wave(),&cancel).unwrap(),"Ciao Soulbot!");
+ assert_eq!(config.transcribe_with_hints(&wave(),&["Souly Rossi".into(),"Denis".into(),"@everyone".into()],&cancel).unwrap(),"Ciao Soulbot!");
 
  let model=f.write("voice model.onnx",wave());
  f.write("voice model.onnx.json",b"{}");
@@ -317,6 +322,35 @@ http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
  }).unwrap();
  assert_eq!(pcm,vec![0x11;9600]);
  assert!(!runtime.is_accelerated());
+}
+
+#[cfg(feature="native-http")]
+#[test]
+fn native_asr_name_context_is_local_multipart_and_language_unchanged(){
+    use soulbot_core::engines::{LlamaRuntime,LlamaConfig};
+    let f=Fixture::new();let model=f.write("asr.gguf",b"fixture");let projector=f.write("asr-mmproj.gguf",b"fixture");
+    let executable=f.executable("fake-asr-hints",r#"#!/usr/bin/env python3
+import http.server,json,sys
+args=sys.argv[1:]
+def arg(k): return args[args.index(k)+1]
+with open(arg('--api-key-file')) as f: token=f.read().strip()
+class H(http.server.BaseHTTPRequestHandler):
+ def out(self,d):
+  raw=json.dumps(d).encode();self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+ def do_GET(self):self.out({'data':[{'id':arg('--alias')}]})
+ def do_POST(self):
+  assert self.path=='/v1/audio/transcriptions'
+  assert self.headers['Authorization']=='Bearer '+token
+  payload=self.rfile.read(int(self.headers['Content-Length']))
+  assert b'name="language"\r\n\r\nit' in payload
+  assert b'name="prompt"\r\n\r\nSouly Rossi, Denis' in payload
+  assert b'@everyone' not in payload
+  self.out({'text':'language Italian<asr_text>Souly, mi senti?'})
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),H).serve_forever()
+"#);
+    let runtime=LlamaRuntime::new_audio(LlamaConfig{executable,accelerated_executable:None,model,model_id:"asr-fixture".into(),context_size:None,thinking:false},projector).unwrap();
+    let result=runtime.transcribe_audio_with_hints(&wave(),Some("it"),&["Souly Rossi".into(),"Denis".into(),"@everyone".into()],&AtomicBool::new(false)).unwrap();
+    assert_eq!(result,"Souly, mi senti?");
 }
 
 #[cfg(feature="native-http")]

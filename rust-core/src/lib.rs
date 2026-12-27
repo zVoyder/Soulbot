@@ -1,4 +1,5 @@
 pub mod engines;
+pub mod asr_context;
 #[cfg(feature="native-http")]
 pub mod ollama;
 #[cfg(feature="catalogue")]

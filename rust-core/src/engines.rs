@@ -378,7 +378,10 @@ pub struct WhisperConfig {
     pub language: Option<String>,
 }
 impl WhisperConfig {
-    pub fn transcribe(&self, wav: &[u8], cancel: &AtomicBool) -> Result<String, EngineError> {
+    pub fn transcribe(&self,wav:&[u8],cancel:&AtomicBool)->Result<String,EngineError>{
+        self.transcribe_with_hints(wav,&[],cancel)
+    }
+    pub fn transcribe_with_hints(&self, wav: &[u8], hints:&[String], cancel: &AtomicBool) -> Result<String, EngineError> {
         check_cancel(cancel)?;
         verify_wav(wav)?;
         let language = self.language.as_deref().unwrap_or("auto");
@@ -395,6 +398,7 @@ impl WhisperConfig {
         let mut cmd = command(&executable,&scratch.0);
         cmd.arg("-m").arg(model).arg("-f").arg(audio).args(["-l",language,"-otxt","-of"]).arg(text_prefix)
             .args(["-nt","-np"]);
+        if let Some(prompt)=crate::asr_context::prompt(hints){cmd.arg("--prompt").arg(prompt);}
         run_engine("whisper-cli",cmd,None,WHISPER_TIMEOUT,cancel)?;
         check_cancel(cancel)?;
         let result=read_limited(&scratch.0.join("transcription.txt"),MAX_TRANSCRIPT,"Could not read the Whisper response")?;
@@ -919,6 +923,10 @@ impl LlamaRuntime {
         self.warm(cancel)
     }
     pub fn transcribe_audio(&self,wav:&[u8],language:Option<&str>,cancel:&AtomicBool)->Result<String,EngineError>{
+        self.transcribe_audio_with_hints(wav,language,&[],cancel)
+    }
+    pub fn transcribe_audio_with_hints(&self,wav:&[u8],language:Option<&str>,hints:&[String],cancel:&AtomicBool)->Result<String,EngineError>{
+        let context=crate::asr_context::prompt(hints);
         check_cancel(cancel)?;
         if self.audio_projector.is_none(){return Err(EngineError::Configuration("Local audio model is not configured."));}
         let format=crate::validate_wave(wav).map_err(|_|EngineError::InvalidInput("Invalid local speech WAV."))?;
@@ -937,7 +945,7 @@ impl LlamaRuntime {
             let mut nonce=[0u8;16];getrandom::fill(&mut nonce).map_err(|_|EngineError::Configuration("Could not create a local audio request."))?;
             let boundary=format!("soulbot-{}",nonce.iter().map(|b|format!("{b:02x}")).collect::<String>());
             let mut body=Vec::with_capacity(wav.len()+512);
-            for (name,value) in [("model",Some(self.config.model_id.as_str())),("response_format",Some("json")),("language",language)]{
+            for (name,value) in [("model",Some(self.config.model_id.as_str())),("response_format",Some("json")),("language",language),("prompt",context.as_deref())]{
                 if let Some(value)=value{
                     body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
                 }
