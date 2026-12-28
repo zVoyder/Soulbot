@@ -23,7 +23,7 @@ Provider terms, rate limits and possible charges depend on the provider and your
 
 ## Windows preview status
 
-**0.1.8** uses Rust and Tauri. The preview has undergone Windows and synthetic voice/Discord testing, but remains preview software: hardware, model quality, latency, microphone conditions and Discord group behavior can vary.
+**0.1.9 preview** uses Rust and Tauri. Discord context decisions use a strict binary gate, a bounded consented room episode archive, and interruption-aware reply drafts. Source is qualified through synthetic voice/Discord and local HTTP tests; Windows packaging and live group behavior require separate qualification.
 
 Public distribution requires the exact verified installer, corresponding release metadata, integrity checks and appropriate notices. No public download is claimed here until those artifacts are verified and published. See [the release checklist](docs/release-checklist.md).
 

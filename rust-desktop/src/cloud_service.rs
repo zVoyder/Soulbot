@@ -46,7 +46,7 @@ impl CloudService{
         if settings.preferred_provider.is_some(){settings.preferred_provider=None;settings.cloud_automatic=false;settings.cloud_mode_approved=false;}
         Self{path,settings:Mutex::new(settings),router:CloudRouter::default(),last_route:Mutex::new("Local".into()),first_text_ms:AtomicU64::new(u64::MAX),attempt_ms:AtomicU64::new(u64::MAX),dialog_busy:AtomicBool::new(false)}
     }
-    fn current(&self)->Result<CloudSettings,String>{self.settings.lock().map(|s|s.clone()).map_err(|_|"Cloud settings are unavailable.".into())}
+    pub(crate) fn current(&self)->Result<CloudSettings,String>{self.settings.lock().map(|s|s.clone()).map_err(|_|"Cloud settings are unavailable.".into())}
     pub(crate) fn snapshot(&self)->Result<CloudState,String>{
         let settings=self.current()?;
         let providers=settings.providers.iter().map(|p|{

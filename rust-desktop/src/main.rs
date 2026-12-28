@@ -2326,6 +2326,9 @@ impl TalkRuntime for DiscordCloudRuntime{
             Self::record_cloud_model(&label);return Ok(text);
         }
         if !allow_cloud(){return Err("Discord cloud authorization changed.".into());}
+        if self.cloud.current()?.cloud_automatic && messages.first().is_some_and(|m|m.content.starts_with("You are a silent conversational turn-taking classifier")) {
+            return Err("Configured cloud context decision unavailable; not falling back to local.".into());
+        }
         self.inner.reply_stream(messages,cancel,emit)
     }
     fn discord_opening_reply(&self,messages:&[ChatMessage],cancel:&AtomicBool,allow_cloud:&dyn Fn()->bool)->Result<String,String>{

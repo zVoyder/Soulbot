@@ -157,22 +157,9 @@ impl VoiceFrame {
     pub(crate) fn transcription_hints(&self,character_name:&str)->Vec<String>{
         let Ok(session)=self.sessions.lock()else{return Vec::new();};
         if !session.summary_authorized(self){return Vec::new();}
-        let mut names=vec![character_name.to_owned()];
-        let consent=session.current_consent(self.route,Instant::now());
-        if let Some((cache,_))=session.room_cache.as_ref(){
-            if let Some(guild)=cache.guild(GuildId::new(self.source.guild)){
-                // The current speaker's name must not disappear merely
-                // because more consenting users have lower account IDs.
-                for id in std::iter::once(self.speaker).chain(consent.into_iter().filter(|id|*id!=self.speaker)){
-                    let user=UserId::new(id);
-                    let Some(state)=guild.voice_states.get(&user).filter(|state|state.channel_id==Some(ChannelId::new(self.source.channel)))else{continue;};
-                    let Some(member)=state.member.as_ref().or_else(||guild.members.get(&user))else{continue;};
-                    if member.user.bot{continue;}
-                    if let Some(label)=display_label(member.nick.as_deref().unwrap_or(&member.user.name)){names.push(label);}
-                }
-            }
-        }
-        soulbot_core::asr_context::name_hints(names)
+        // A roster prompt is not acoustic evidence. Whisper can echo it in
+        // silence; speaker identity is separate metadata, not transcript text.
+        soulbot_core::asr_context::name_hints([character_name.to_owned()])
     }
     /// Suppress fuzzy wake words that exactly name an opted-in human in
     /// the verified room. Display labels are consulted only locally.

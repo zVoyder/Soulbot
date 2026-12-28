@@ -254,10 +254,12 @@ fn cloud_http()->Result<&'static CloudHttp,Failure>{
 }
 /// One cancellable HTTP stream, shared keep-alive client/runtime. Credentials
 /// are used only for the endpoint configured for this exact provider.
-pub fn start_stream_completion(config:&ProviderConfig,key:&str,messages:&[ChatMessage],max_tokens:usize,events:mpsc::Sender<CloudEvent>)->Result<CloudAttempt,Failure>{
-    let http=cloud_http()?;let client=&http.client;let url=config.endpoint().map_err(|_|Failure::Unavailable)?;
+fn binary_context_request(messages:&[ChatMessage])->bool{
+    messages.first().is_some_and(|m|m.role=="system"&&m.content.starts_with("You are a silent conversational turn-taking classifier"))
+}
+fn completion_body(config:&ProviderConfig,messages:&[ChatMessage],max_tokens:usize)->Value{
     let mut scoped=messages.to_vec();
-    if let Some(first)=scoped.first_mut().filter(|m|m.role=="system"){
+    if let Some(first)=scoped.first_mut().filter(|m|m.role=="system"&&!binary_context_request(messages)){
         first.content.push_str(&format!("\nCurrent reply is generated using {} model {} for text only. Mention this only when asked. Start with a brief complete spoken sentence containing the useful point; expand naturally when the request warrants detail.",config.provider.name(),config.model));
     }
     let rows=scoped.iter().map(|m|json!({"role":m.role,"content":m.content})).collect::<Vec<_>>();
@@ -268,8 +270,6 @@ pub fn start_stream_completion(config:&ProviderConfig,key:&str,messages:&[ChatMe
         body["system"]=json!(system);
         body["messages"]=json!(scoped.iter().filter(|m|matches!(m.role,"user"|"assistant")).map(|m|json!({"role":m.role,"content":m.content})).collect::<Vec<_>>());
     }
-    let request=client.post(url);
-    let request=if config.provider==Provider::Anthropic{request.header("x-api-key",key).header("anthropic-version","2026-10-21")}else{request.bearer_auth(key)};
     // Gemini fast text modes should not use high thinking by default.
     if config.provider==Provider::Gemini&&(config.model.starts_with("gemini-3")||config.model.starts_with("gemini-4"))&&!config.model.contains("lite"){
         body["reasoning_effort"]=json!("low");
@@ -279,10 +279,20 @@ pub fn start_stream_completion(config:&ProviderConfig,key:&str,messages:&[ChatMe
     if config.provider==Provider::Cloudflare&&config.model=="@cf/google/gemma-4-26b-a4b-it"{
         body["chat_template_kwargs"]=json!({"enable_thinking":false});
     }
-    let request=request.json(&body);let provider=config.provider;let spoken=crate::voice_reply::spoken_request(messages);
-    Ok(launch_stream(http,request,provider,spoken,events))
+    body
 }
+pub fn start_stream_completion(config:&ProviderConfig,key:&str,messages:&[ChatMessage],max_tokens:usize,events:mpsc::Sender<CloudEvent>)->Result<CloudAttempt,Failure>{
+    let http=cloud_http()?;let client=&http.client;let url=config.endpoint().map_err(|_|Failure::Unavailable)?;
+    let request=client.post(url);
+    let request=if config.provider==Provider::Anthropic{request.header("x-api-key",key).header("anthropic-version","2026-10-21")}else{request.bearer_auth(key)};
+    let request=request.json(&completion_body(config,messages,max_tokens));let provider=config.provider;let spoken=crate::voice_reply::spoken_request(messages);
+    Ok(launch_stream_for(http,request,provider,spoken,binary_context_request(messages),events))
+}
+#[cfg(test)]
 fn launch_stream(http:&CloudHttp,request:reqwest::RequestBuilder,provider:Provider,spoken:bool,events:mpsc::Sender<CloudEvent>)->CloudAttempt{
+    launch_stream_for(http,request,provider,spoken,false,events)
+}
+fn launch_stream_for(http:&CloudHttp,request:reqwest::RequestBuilder,provider:Provider,spoken:bool,binary:bool,events:mpsc::Sender<CloudEvent>)->CloudAttempt{
     let task=http.runtime.spawn(async move{
         let result=async {
             let mut response=request.send().await.map_err(|_|Failure::Unavailable)?;
@@ -293,7 +303,7 @@ fn launch_stream(http:&CloudHttp,request:reqwest::RequestBuilder,provider:Provid
                 return Err(http_failure(response.status().as_u16()));
             }
             let mut decoder=SseDecoder::new(provider,spoken);let mut pending=Vec::new();let mut total=0usize;let mut reported_model=false;
-            let mut emit=|part:&str|events.send(CloudEvent::Text(provider,part.to_owned())).map_err(|_|"Cloud attempt no longer active".to_owned());
+            let mut emit=|part:&str|if binary{Ok(())}else{events.send(CloudEvent::Text(provider,part.to_owned())).map_err(|_|"Cloud attempt no longer active".to_owned())};
             while !decoder.done {
                 let Some(chunk)=response.chunk().await.map_err(|_|decoder.failure())?else{break;};
                 total=total.saturating_add(chunk.len());if total>4*1024*1024{return Err(decoder.failure());}
@@ -307,7 +317,15 @@ fn launch_stream(http:&CloudHttp,request:reqwest::RequestBuilder,provider:Provid
                 if pending.len()>262144&&!decoder.done{return Err(decoder.failure());}
             }
             if !decoder.done&&!pending.is_empty(){let line=std::str::from_utf8(&pending).map_err(|_|decoder.failure())?;if !reported_model{if let Some(model)=reported_sse_model(line){let _=events.send(CloudEvent::Model(provider,model));}}if decoder.line(line,&mut emit)?{let _=events.send(CloudEvent::Progress(provider));}}
-            decoder.finish(&mut emit)
+            let truncated=decoder.truncated;
+            let result=decoder.finish(&mut emit)?;
+            if binary{
+                // A disconnected or unfinished SSE stream must never authorize
+                // speech on the basis of an initial digit alone.
+                if truncated||!matches!(result.trim(),"0"|"1"){return Err(Failure::Unavailable);}
+                events.send(CloudEvent::Text(provider,result.trim().into())).map_err(|_|Failure::Cancelled)?;
+            }
+            Ok(result)
         }.await;
         let _=events.send(CloudEvent::Finished(provider,result));
     });
@@ -319,9 +337,9 @@ fn reported_sse_model(line:&str)->Option<String>{
     if raw.is_empty()||raw.len()>160||raw.chars().any(|c|c.is_control())||raw=="openrouter/free"{return None;}
     Some(raw.to_owned())
 }
-struct SseDecoder{provider:Provider,spoken:bool,result:String,done:bool,tail:crate::voice_reply::SpokenTail,raw_prefix:String}
+struct SseDecoder{provider:Provider,spoken:bool,result:String,done:bool,truncated:bool,tail:crate::voice_reply::SpokenTail,raw_prefix:String}
 impl SseDecoder{
-    fn new(provider:Provider,spoken:bool)->Self{Self{provider,spoken,result:String::new(),done:false,tail:Default::default(),raw_prefix:String::new()}}
+    fn new(provider:Provider,spoken:bool)->Self{Self{provider,spoken,result:String::new(),done:false,truncated:false,tail:Default::default(),raw_prefix:String::new()}}
     fn failure(&self)->Failure{if self.result.is_empty(){Failure::Unavailable}else{Failure::Interrupted}}
     fn push(&mut self,part:String,emit:&mut dyn FnMut(&str)->Result<(),String>)->Result<(),Failure>{
         if !part.is_empty(){emit(&part).map_err(|_|Failure::Interrupted)?;self.result.push_str(&part);}Ok(())
@@ -344,6 +362,7 @@ impl SseDecoder{
         let progress=!reserved_prefix&&useful_spoken(&self.raw_prefix)&&delta.chars().any(|c|c.is_alphanumeric());
         if !delta.is_empty(){let part=if self.spoken{self.tail.push(delta)}else{delta.to_owned()};self.push(part,emit)?;}
         if let Some(reason)=finish{
+            self.truncated=matches!(reason,"length"|"MAX_TOKENS"|"max_tokens");
             let part=if self.spoken{std::mem::take(&mut self.tail).finish(matches!(reason,"length"|"MAX_TOKENS"|"max_tokens"))}else{String::new()};self.push(part,emit)?;self.done=true;
         }Ok(progress)
     }
@@ -381,6 +400,34 @@ mod tests{
             let url=if p.provider==Provider::Gemini{&slow}else{&fast};Ok(Some(launch_stream(http,http.client.get(url),p.provider,true,tx)))
         },&mut |part|{output.push_str(part);Ok(())}).unwrap().unwrap();
         assert_eq!(reply,(Provider::Groq,"Fast reply.".into()));assert_eq!(output,"Fast reply.");slow_job.join().unwrap();fast_job.join().unwrap();
+    }
+    #[test]fn binary_context_request_preserves_history_and_never_uses_spoken_policy(){
+        use std::{io::{Read,Write},net::TcpListener,thread};
+        let messages=vec![ChatMessage{role:"system",content:"You are a silent conversational turn-taking classifier. Output exactly 0 or 1.".into()},ChatMessage{role:"user",content:"Earlier excerpt: Fenice uses Vulkan. CURRENT participant 2 said: Continue.".into()}];
+        let plan=crate::voice_reply::voice_reply_plan(&messages,"Continue");
+        let p=ProviderConfig::default_for(Provider::Groq,1);
+        let body=completion_body(&p,&plan.messages,plan.max_tokens);
+        assert_eq!(body["model"],p.model);assert_eq!(body["max_tokens"],6);
+        assert_eq!(body["messages"][0]["content"],messages[0].content);
+        assert!(body["messages"][1]["content"].as_str().unwrap().contains("Fenice uses Vulkan"));
+        for (digit,finish,expected) in [("0",true,Some("0")),("1",true,Some("1")),("1.0",true,None),("1",false,None)]{
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();let address=listener.local_addr().unwrap();let expected_body=body.clone();
+            let server=thread::spawn(move||{
+                let (mut conn,_)=listener.accept().unwrap();conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut raw=Vec::new();let mut buf=[0u8;4096];
+                loop{let n=conn.read(&mut buf).unwrap();assert!(n>0);raw.extend_from_slice(&buf[..n]);if let Some(split)=raw.windows(4).position(|w|w==b"\r\n\r\n"){
+                    let header=String::from_utf8_lossy(&raw[..split]);let len=header.lines().find_map(|line|line.to_ascii_lowercase().strip_prefix("content-length: ").and_then(|v|v.parse::<usize>().ok())).unwrap();
+                    if raw.len()>=split+4+len{let received:Value=serde_json::from_slice(&raw[split+4..split+4+len]).unwrap();assert_eq!(received,expected_body);break;}
+                }}
+                let mut data=format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{digit}\"}}}}]}}\n\n");
+                if finish{data.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n");}
+                let header=format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len());
+                conn.write_all(header.as_bytes()).unwrap();conn.write_all(data.as_bytes()).unwrap();
+            });
+            let http=cloud_http().unwrap();let (tx,rx)=mpsc::channel();let _attempt=launch_stream_for(http,http.client.post(format!("http://{address}/synthetic")).json(&body),Provider::Groq,false,true,tx);
+            let mut heard=String::new();loop{match rx.recv_timeout(Duration::from_secs(4)).unwrap(){CloudEvent::Text(_,part)=>heard.push_str(&part),CloudEvent::Finished(_,result)=>{assert_eq!(result.ok().as_deref(),expected);break;},_=>{}}}
+            assert_eq!(heard,expected.unwrap_or(""));server.join().unwrap();
+        }
     }
     #[test]fn attribution_belongs_to_winner_and_uses_reported_model(){
         let settings=race_settings();let router=CloudRouter::default();let mut output=String::new();
