@@ -23,15 +23,15 @@ Provider terms, rate limits and possible charges depend on the provider and your
 
 ## Windows preview status
 
-The approved 0.1.8 QA implementation is tracked on the private `fix/ai-provider-settings` branch; `main` remains the earlier development baseline until release qualification is complete. Public release information is on the [Soulbot portal](https://zvoyder.github.io/Soulbot/).
+The currently distributed Windows beta is 0.1.8. The source on this main branch retains that older development baseline while the 0.1.12 source, featuring contextual transcription, sequential provider fallback and optional desktop-only Sign in with ChatGPT, undergoes integration and qualification. Public download information is on the [Soulbot portal](https://zvoyder.github.io/Soulbot/).
 
 **0.1.8** uses Rust and Tauri. The preview has undergone Windows and synthetic voice/Discord testing, but remains preview software: hardware, model quality, latency, microphone conditions and Discord group behavior can vary.
 
-Public distribution requires the exact verified installer, corresponding release metadata, integrity checks and appropriate notices. No public download is claimed here until those artifacts are verified and published. See [the release checklist](docs/release-checklist.md).
+Public distribution requires the exact verified installer, corresponding release metadata, integrity checks and appropriate notices. The previously distributed 0.1.8 unsigned installer remains available through the portal; the historical 0.1.0 owner-testing preview is not a public release candidate. No newer public installer is claimed until its exact artifacts are qualified. See [the release checklist](docs/release-checklist.md).
 
 ## Getting started
 
-1. Install the verified Windows x64 package when available.
+1. Use the current Windows x64 beta from the portal, reviewing the unsigned-installer and checksum information first.
 2. Open Packages. Download one compatible language model, transcription pack and voice.
 3. Choose Souly or create a companion, wait until it is ready and start Talk.
 
@@ -45,3 +45,16 @@ A microphone, speakers or headphones, and sufficient RAM and storage for the sel
 - Engine tests need licensed local assets from the [pinned catalogue](models/catalog.json) and trusted upstream binaries. Keep API keys, Discord bot tokens, personal memories and recordings out of the repository.
 
 See [architecture and acceptance checks](docs/architecture.md), the [portal source](portal/index.html), the [Windows engine staging notes](tools/WINDOWS-CPU-ENGINES.md), and the [release checklist](docs/release-checklist.md).
+
+## License and privacy
+
+Soulbot's original project source is released under the [MIT License](LICENSE).
+Independent engines, models, media and service marks remain subject to their
+respective licenses and terms; see [third-party notices](THIRD_PARTY_NOTICES.md).
+Publishing the source does not constitute a qualification of any Windows
+installer or approval to redistribute unrelated model/engine binaries.
+
+Sign in with ChatGPT is being prepared for 0.1.12; it is not part of the current 0.1.8 public beta. The forthcoming integration is for eligible users' own local desktop
+sessions, using their own accounts. It is not enabled for Discord inference
+or shared account use. Read [privacy and optional cloud services](PRIVACY.md)
+before enabling cloud providers; each provider also has its own terms.
