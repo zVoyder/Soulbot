@@ -6,8 +6,8 @@ use crate::voice_actions::{SummaryRequest,bounded_summary,PostRequest,PostDestin
 use crate::voice_consent::{self, Key as ConsentKey};
 use crate::memory::{ContactIdentity,ContactMarker,MemoryGateway};
 use serenity::all::{
-    Cache, Http, ChannelId, ChannelType, CommandDataOptionValue, CommandInteraction, CommandOptionType,
-    Context, CreateCommand, CreateCommandOption, CreateInteractionResponse,
+    Cache, Http, ChannelId, ChannelType, CommandDataOptionValue, CommandInteraction,
+    Context, CreateCommand, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, GuildId, Permissions,
     UserId, VoiceState, ComponentInteraction, CreateActionRow, CreateButton, ButtonStyle, CreateAllowedMentions,
 };
@@ -1029,6 +1029,11 @@ struct Control {
 }
 
 const CONSENT_PROMPT_PREFIX:&str="soulbot-consent:";
+const PRIVACY_PANEL_PREFIX:&str="soulbot-privacy:";
+const CONSENT_DISCLOSURE:&str="Accept allows your voice transcription, local transcript archive, private account memory, Discord display name and familiarity. Private account memory may be recalled across enabled servers; cross-surface memory is available only to the explicitly linked owner in private desktop or consented solo voice, never group replies. In this server, if the host enables cloud, directed text, transcript text and consented context may go to the configured cloud model (not raw audio). You can turn consent off any time. Turning it off stops future processing and private memory use. Use /memory clear to erase your retained memory and archive in this server.";
+#[derive(Clone,Copy,Debug)]
+struct PrivacyPanel{guild:GuildId,channel:ChannelId,actor:Snowflake,bot:Snowflake,nonce:u64,route:Option<VoiceRoute>,revision:u64,on:bool,clear_only:bool,created:Instant}
+
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct ConsentPrompt{route:VoiceRoute,bot:Snowflake,actor:Snowflake,revision:u64,nonce:u64}
 impl ConsentPrompt{
@@ -1038,7 +1043,7 @@ impl ConsentPrompt{
 }
 
 #[derive(Default)]
-struct PromptBook{sent:BTreeMap<(Snowflake,Snowflake),ConsentPrompt>,suppressed:BTreeSet<(Snowflake,Snowflake)>}
+struct PromptBook{sent:BTreeMap<(Snowflake,Snowflake),ConsentPrompt>,suppressed:BTreeSet<(Snowflake,Snowflake)>,panels:BTreeMap<(Snowflake,Snowflake),PrivacyPanel>}
 impl PromptBook{
     fn reserve(&mut self,route:VoiceRoute,bot:Snowflake,actor:Snowflake,revision:u64,nonce:u64)->Option<ConsentPrompt>{
         let key=(route.channel.guild,actor);
@@ -1138,16 +1143,6 @@ impl VoiceRuntime {
     pub(crate) fn set_contact_store(&self,store:Option<Arc<dyn MemoryGateway>>){
         if let Ok(mut session)=self.sessions.lock(){session.contact_store=store;}
     }
-    /// A private portable-memory revoke also drops any cached public marker
-    /// before the asynchronous store operation. The store revokes atomically.
-    pub(crate) async fn contact_revocation_guard(&self,account:Snowflake)->tokio::sync::MutexGuard<'_,()>{
-        // Serialize private portable consent revocation with asynchronous
-        // voice familiarity reads. Keep this until the private DB request
-        // returns, so a concurrent consent cannot reload a stale marker.
-        let guard=self.contact_ops.lock().await;
-        if let Ok(mut session)=self.sessions.lock(){session.revoke_contact_cache(account);}
-        guard
-    }
     async fn load_familiarity(&self,account:Snowflake){
         let prepared={
             let Ok(session)=self.sessions.lock() else{return};
@@ -1161,35 +1156,6 @@ impl VoiceRuntime {
         let marker=store.contact_marker(identity).await;
         if let Ok(mut session)=self.sessions.lock(){session.apply_marker(account,route,stamp,epoch,marker);}
     }
-    async fn familiarity(&self,ctx:&Context,guild:GuildId,channel:ChannelId,account:Snowflake,enable:bool)->&'static str{
-        let prepared={
-            let Ok(mut session)=self.sessions.lock() else{return "Familiarity is unavailable."};
-            let Some(identity)=ContactIdentity::new(account,guild.get(),channel.get()) else{return "Familiarity is unavailable."};
-            let Some(store)=session.contact_store.clone() else{
-                if !enable {session.revoke_contact_cache(account);}
-                return "Durable familiarity is unavailable; recognition only lasts while this host runs.";
-            };
-            if enable{
-                let Some(route)=session.route.filter(|r|r.channel.guild==guild.get()) else{return "Join Soulbot's voice room and opt in to live speech first."};
-                if !account_in_channel(&ctx.cache,route.channel,account)||session.consent(route,account)==VoiceConsent::None{
-                    return "Join Soulbot's voice room and opt in to live speech first.";
-                }
-            }else{session.revoke_contact_cache(account);}
-            (identity,store)
-        };
-        let (identity,store)=prepared;
-        let result=store.set_contact_enabled(identity,enable).await;
-        if enable{
-            if result.is_some_and(|m|m.enabled){
-                // Reload rather than trusting a stale enable result. The
-                // portable consent may have been revoked concurrently.
-                self.load_familiarity(account).await;
-                "Durable familiarity enabled. Only the fact that you have directly conversed is remembered; no notes are spoken."
-            }else{"Enable portable personal /memory first, then try /voice-familiarity remember again."}
-        }else if result.is_some(){"Durable familiarity forgotten. Private Memory notes are unchanged."}
-        else{"Current-session familiarity forgotten; durable storage could not be verified."}
-    }
-
     /// Only known membership of the active voice room qualifies for a
     /// one targeted room prompt. Failed delivery is not retried during this route.
     fn prompt_consent(&self,ctx:&Context,route:VoiceRoute,bot:Snowflake,account:Snowflake){
@@ -1213,9 +1179,7 @@ impl VoiceRuntime {
             let controls=CreateActionRow::Buttons(vec![
                 CreateButton::new(format!("{CONSENT_PROMPT_PREFIX}{}:accept",prompt.nonce)).label("Accept / Accetta").style(ButtonStyle::Success),
                 CreateButton::new(format!("{CONSENT_PROMPT_PREFIX}{}:decline",prompt.nonce)).label("Decline / Rifiuta").style(ButtonStyle::Secondary)]);
-            let message=CreateMessage::new().content(format!("<@{}> Soulbot is in your current voice channel. Accept only if you allow your own speech to be transcribed, saved in the host's local conversation archive and used for conversation memory. If enabled by the host, your directed text messages, transcript text and consenting context may be sent to the configured cloud LLM (no raw audio). This permission applies in this server, including future calls. Decline means no processing. Use /consent off to revoke, or /consent erase to revoke and erase your own stored voice transcripts here.
-
-Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memoria conversazionale e l'archivio locale sul PC host; se attivo, i tuoi messaggi diretti, il testo trascritto e il contesto autorizzato possono essere inviati al modello Cloud configurato (non l'audio). Il consenso vale solo in questo server, anche nelle chiamate future. Rifiutando non registreremo le tue parole. /consent off revoca; /consent erase revoca e cancella il tuo archivio vocale qui.",prompt.actor))
+            let message=CreateMessage::new().content(format!("<@{}> Soulbot is in your current voice channel. {} Decline stops processing in this server and disables use of your private account memory. Manage permissions with /consent or erase your data with /memory clear.\n\nSoulbot è nel tuo canale vocale. Accettando autorizzi trascrizione, archivio locale, memoria privata del tuo account, nome Discord e riconoscimento; se attivo, testo e contesto autorizzato possono essere inviati al modello Cloud (non l’audio) in questo server. Usa /consent per revocare e /memory clear per cancellare i tuoi dati.",prompt.actor,CONSENT_DISCLOSURE))
                 .allowed_mentions(CreateAllowedMentions::new().users([UserId::new(prompt.actor)]))
                 .components(vec![controls]);
             // No alternate channel or broader mention if this fails.
@@ -1223,8 +1187,117 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
         });
     }
 
+    fn privacy_on(&self,guild:GuildId,bot:Snowflake,actor:Snowflake)->bool{
+        let Some(key)=ConsentKey::new(bot,guild.get(),actor)else{return false};
+        self.sessions.lock().is_ok_and(|session|{
+            session.route.is_some_and(|route|route.channel.guild==guild.get()&&session.consent(route,actor)!=VoiceConsent::None)||
+            session.voice_consent_store.as_ref().is_some_and(|path|voice_consent::load(path,key).ok().flatten().is_some())
+        })
+    }
+
+    async fn private_memory_consent(&self,guild:GuildId,channel:ChannelId,actor:Snowflake,enabled:bool,observed:Option<String>)->bool{
+        let Some(identity)=ContactIdentity::new(actor,guild.get(),channel.get())else{return false};
+        let store=self.sessions.lock().ok().and_then(|session|session.contact_store.clone());
+        let Some(store)=store else{return !enabled};
+        store.conversation_consent(identity,enabled,observed).await
+    }
+
+    async fn disable_combined(&self,guild:GuildId,channel:ChannelId,bot:Snowflake,actor:Snowflake)->String{
+        let status=self.revoke_voice(guild,bot,actor);
+        let store=self.sessions.lock().ok().and_then(|s|s.contact_store.clone());
+        let private=self.private_memory_consent(guild,channel,actor,false,None).await;
+        let linked=match &store{Some(s)=>s.revoke_linked_voice_memory(guild.get(),actor).await,None=>true};
+        if private&&linked{format!("{status} Private memory and names are no longer in use. Use /memory clear to erase retained data.")}
+        else{format!("{status} Complete memory revocation could not be verified. Open /consent again and retry.")}
+    }
+
+    async fn enable_combined(&self,ctx:&Context,guild:GuildId,channel:ChannelId,bot:Snowflake,actor:Snowflake,requested:(VoiceRoute,u64),observed:Option<String>)->String{
+        let status=self.consent(ctx,guild,bot,actor,Some(VoiceConsent::All),Some(requested));
+        if !self.sessions.lock().is_ok_and(|s|s.consent(requested.0,actor)==VoiceConsent::All){return status.into();}
+        if !self.private_memory_consent(guild,channel,actor,true,observed).await{
+            self.revoke_voice(guild,bot,actor);
+            return "Consent is off: the combined private memory/name permission could not be saved. Try /consent again.".into()
+        }
+        if let Ok(mut book)=self.prompts.lock(){book.suppress(guild.get(),actor);}
+        self.load_familiarity(actor).await;
+        "Consent enabled: transcription, local archive, private account memory, Discord display name, familiarity and any configured cloud text in this server. Use /consent to turn it off; use /memory clear to erase your data.".into()
+    }
+
+    async fn privacy_panel(&self,ctx:&Context,command:CommandInteraction,bot:Snowflake,clear_only:bool){
+        let Some(guild)=command.guild_id else{return};
+        let actor=command.user.id.get();
+        let on=self.privacy_on(guild,bot,actor);
+        let (route,revision)=match self.sessions.lock(){Ok(s)=>(s.route.filter(|r|r.channel.guild==guild.get()),s.consent_revisions.get(&actor).copied().unwrap_or(0)),Err(_)=>return};
+        static NEXT:AtomicU64=AtomicU64::new(1);
+        let nonce=(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64)^NEXT.fetch_add(1,Ordering::Relaxed);
+        let panel=PrivacyPanel{guild,channel:command.channel_id,actor,bot,nonce,route,revision,on,clear_only,created:Instant::now()};
+        if let Ok(mut book)=self.prompts.lock(){
+            book.panels.retain(|_,p|p.created.elapsed()<Duration::from_secs(300));
+            if book.panels.len()>=1024{return;}
+            book.panels.insert((guild.get(),actor),panel);
+        }else{return;}
+        let primary=if clear_only{CreateButton::new(format!("{PRIVACY_PANEL_PREFIX}{nonce}:clear")).label("Clear my memory / Cancella memoria").style(ButtonStyle::Danger)}else if on{CreateButton::new(format!("{PRIVACY_PANEL_PREFIX}{nonce}:off")).label("Disable / Disattiva").style(ButtonStyle::Danger)}
+            else{CreateButton::new(format!("{PRIVACY_PANEL_PREFIX}{nonce}:accept")).label("Accept / Accetta").style(ButtonStyle::Success)};
+        let content=if clear_only{"Erase your own private companion memory across Discord servers, saved names, familiarity and any linked Discord-origin memory extracts? This also removes your raw voice archive in the current server. Your permission, other users’ memories and desktop-origin memory are unchanged.".into()}else if on{format!("Consent is ON. Disabling turns off future processing and private memory use. Use /memory clear to erase retained notes and your archive.\n\n{CONSENT_DISCLOSURE}")}
+            else{format!("Consent is OFF. {CONSENT_DISCLOSURE}")};
+        let _=command.create_response(&ctx.http,CreateInteractionResponse::Message(
+            CreateInteractionResponseMessage::new().ephemeral(true).content(content)
+                .components(vec![CreateActionRow::Buttons(vec![primary])]).allowed_mentions(CreateAllowedMentions::new()))).await;
+    }
+
+    async fn privacy_component(&self,ctx:&Context,component:&ComponentInteraction,bot:Snowflake,value:&str){
+        let Some((id,choice))=value.split_once(':')else{return};
+        let Ok(nonce)=id.parse::<u64>()else{return};
+        let Some(guild)=component.guild_id else{return};
+        let actor=component.user.id.get();
+        let _guard=self.contact_ops.lock().await;
+        let panel=self.prompts.lock().ok().and_then(|mut book|{
+            let p=book.panels.get(&(guild.get(),actor)).copied()?;
+            if p.actor!=actor||p.bot!=bot||p.nonce!=nonce||p.guild!=guild||p.channel!=component.channel_id||p.created.elapsed()>=Duration::from_secs(300){return None}
+            book.panels.remove(&(guild.get(),actor));Some(p)
+        });
+        let result=if let Some(panel)=panel{
+            match choice{
+                "off" if panel.on&&!panel.clear_only=>self.disable_combined(guild,component.channel_id,bot,actor).await,
+                "clear" if panel.clear_only=>{
+                    // Fence in-flight captions/results while clearing, without changing
+                    // the persistent permission. New turns may begin afterwards.
+                    let suspended=self.sessions.lock().ok().and_then(|mut session|{
+                        session.revoke_contact_cache(actor);
+                        let route=session.route.filter(|r|r.channel.guild==guild.get())?;
+                        let grant=session.consent(route,actor);
+                        if grant==VoiceConsent::None{return None}
+                        session.set_consent(route,actor,VoiceConsent::None).then_some((route,grant))
+                    });
+                    let store=self.sessions.lock().ok().and_then(|s|s.contact_store.clone());
+                    let result=match (store,ContactIdentity::new(actor,guild.get(),component.channel_id.get())){
+                        (Some(s),Some(id))=>{let notes=s.clear_personal_memory(id).await;let archive=s.clear_voice_archive(guild.get(),actor).await;notes&&archive},_=>false
+                    };
+                    if let Some((route,grant))=suspended{
+                        if let Ok(mut session)=self.sessions.lock(){
+                            if session.route==Some(route)&&!session.closing{session.set_consent(route,actor,grant);}
+                        }
+                    }
+                    if result{"Your Discord companion memory, names and voice archive in this server were cleared. Consent is unchanged.".into()}else{"Memory clearing could not be verified.".into()}
+                }
+                "accept" if !panel.on&&!panel.clear_only&&!self.privacy_on(guild,bot,actor)=>{
+                    let name=component.member.as_ref().and_then(|m|m.nick.as_deref()).and_then(crate::memory::observed_name)
+                        .or_else(||component.user.global_name.as_deref().and_then(crate::memory::observed_name))
+                        .or_else(||crate::memory::observed_name(&component.user.name));
+                    match panel.route{Some(route)=>self.enable_combined(ctx,guild,component.channel_id,bot,actor,(route,panel.revision),name).await,
+                        None=>"Join Soulbot's voice room, then use /consent again.".into()}
+                }
+                _=>"Consent changed. Open /consent again.".into(),
+            }
+        }else{"Consent request expired. Open /consent again.".into()};
+        let _=component.create_response(&ctx.http,CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().ephemeral(true).content(result).allowed_mentions(CreateAllowedMentions::new()))).await;
+    }
+
     pub(crate) async fn consent_component(&self,ctx:&Context,component:ComponentInteraction,bot:Snowflake){
         if component.user.bot{return;}
+        if let Some(value)=component.data.custom_id.strip_prefix(PRIVACY_PANEL_PREFIX){
+            self.privacy_component(ctx,&component,bot,value).await;return;
+        }
         let Some(value)=component.data.custom_id.strip_prefix(CONSENT_PROMPT_PREFIX)else{return;};
         let Some((id,choice))=value.split_once(':')else{return;};
         let Ok(nonce)=id.parse::<u64>()else{return;};
@@ -1236,17 +1309,15 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
             let current=self.sessions.lock().is_ok_and(|s|prompt.current(s.route,s.consent_revisions.get(&actor).copied().unwrap_or(0),s.closing));
             if current {
                 let guild=GuildId::new(prompt.route.channel.guild);
-                if choice=="decline"{self.revoke_voice(guild,bot,actor)}
+                if choice=="decline"{self.disable_combined(guild,component.channel_id,bot,actor).await}
                 else{
-                    let status=self.consent(ctx,guild,bot,actor,Some(VoiceConsent::All),Some((prompt.route,prompt.revision)));
-                    if self.sessions.lock().is_ok_and(|s|s.consent(prompt.route,actor)==VoiceConsent::All){
-                        if let Ok(mut book)=self.prompts.lock(){book.suppress(guild.get(),actor);}
-                        self.load_familiarity(actor).await;
-                    }
-                    status
+                    let name=component.member.as_ref().and_then(|m|m.nick.as_deref()).and_then(crate::memory::observed_name)
+                        .or_else(||component.user.global_name.as_deref().and_then(crate::memory::observed_name))
+                        .or_else(||crate::memory::observed_name(&component.user.name));
+                    self.enable_combined(ctx,guild,component.channel_id,bot,actor,(prompt.route,prompt.revision),name).await
                 }
-            }else{"Consent request expired. Use /consent in the current server."}
-        }else{"Consent request expired. Use /consent in the current server."};
+            }else{"Consent request expired. Use /consent in the current server.".into()}
+        }else{"Consent request expired. Use /consent in the current server.".into()};
         let _=component.create_response(&ctx.http,CreateInteractionResponse::Message(
             CreateInteractionResponseMessage::new().ephemeral(true).content(status).allowed_mentions(CreateAllowedMentions::new()))).await;
     }
@@ -1272,20 +1343,12 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
             CreateCommand::new("leave").description("Stop voice and stop following the host"),
             CreateCommand::new("follow")
                 .description("Follow the host across permitted channels in this server"),
-            CreateCommand::new("voice-familiarity")
-                .description("Choose whether this character may recognize you in future calls")
-                .add_option(CreateCommandOption::new(CommandOptionType::String,"mode","Optional first-contact marker only; needs portable personal Memory")
-                    .required(true).add_string_choice("Remember prior direct conversations","remember").add_string_choice("Forget familiarity","forget")),
-            CreateCommand::new("consent")
-                .description("Allow your transcription, local memory/archive and configured cloud text; /consent off revokes")
-                .add_option(CreateCommandOption::new(CommandOptionType::String,"mode","Your permission in this server only; default all")
-                    .required(false).add_string_choice("Allow all disclosed uses","all").add_string_choice("Revoke permission","off").add_string_choice("Revoke and erase my voice archive here","erase")),
-
+            CreateCommand::new("consent").description("Enable or disable your speech, memory and name permissions"),
         ]
     }
 
     pub(crate) fn matches(name: &str) -> bool {
-        matches!(name, "join" | "leave" | "follow" | "consent" | "voice-consent" | "voice-familiarity")
+        matches!(name, "join" | "leave" | "follow" | "consent" | "memory")
     }
 
     pub(crate) async fn dispatch(
@@ -1300,26 +1363,18 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
         if command.user.bot{return;}
         let requester = command.user.id.get();
         let name = command.data.name.as_str();
-        let erase=name=="consent"&&command.data.options.iter().any(|option|option.name=="mode"&&matches!(&option.value,CommandDataOptionValue::String(value) if value=="erase"));
-        let mode = (name == "voice-consent" || name == "consent").then(|| command.data.options.iter()
-            .find(|item| item.name == "mode")
-            .and_then(|item| match &item.value {
-                CommandDataOptionValue::String(value) => parse_consent(value),
-                _ => None,
-            })).flatten().or_else(||erase.then_some(VoiceConsent::None)).or_else(|| (name=="consent"&&command.data.options.is_empty()).then_some(VoiceConsent::All));
-        // Clear current frames, generation, playback and durable grant before Discord HTTP.
-        let revoked = (mode == Some(VoiceConsent::None))
-            .then(|| self.revoke_voice(guild, bot_id, requester));
-        // A restrictive, authenticated voice revocation cannot depend on
-        // successful Discord HTTP acknowledgement. Erase only the linked
-        // owner voice extracts; private slash notes have a separate scope.
-        let linked_memory_erased=if mode==Some(VoiceConsent::None){
-            let store=self.sessions.lock().ok().and_then(|session|session.contact_store.clone());
-            match store{Some(store)=>store.revoke_linked_voice_memory(guild.get(),requester).await,None=>true}
-        }else{true};
-        // A grant pending on Discord HTTP must not override a newer revoke or room change.
-        let requested = self.sessions.lock().ok().and_then(|session|
-            session.route.map(|route| (route,session.consent_revisions.get(&requester).copied().unwrap_or(0))));
+        if name=="consent"{
+            self.privacy_panel(ctx,command,bot_id,false).await;return;
+        }
+        if name=="memory"{
+            if matches!(command.data.options.as_slice(),[option] if option.name=="clear"&&matches!(&option.value,CommandDataOptionValue::SubCommand(values) if values.is_empty())){
+                self.privacy_panel(ctx,command,bot_id,true).await;
+            }else{
+                let _=command.create_response(&ctx.http,CreateInteractionResponse::Message(
+                    CreateInteractionResponseMessage::new().ephemeral(true).content("Only /memory clear is available. Use /consent to manage permissions."))).await;
+            }
+            return;
+        }
         if command
             .create_response(
                 &ctx.http,
@@ -1332,29 +1387,7 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
         {
             return;
         }
-        let status = if name == "voice-consent" || name == "consent" {
-            let _contact=self.contact_ops.lock().await;
-            let status = revoked.unwrap_or_else(|| self.consent(ctx,guild,bot_id,requester,mode,requested));
-            if erase{
-                let store=self.sessions.lock().ok().and_then(|session|session.contact_store.clone());
-                let erased=match store{Some(store)=>store.clear_voice_archive(guild.get(),requester).await,None=>false};
-                let reply=if erased&&linked_memory_erased{"Your voice permission is off. Your locally archived voice transcripts and linked memory extracts in this server were erased."}else{"Your voice permission is off, but complete archive and linked-memory erasure could not be verified. Review local Memory or try erasing again."};
-                let _=command.edit_response(&ctx.http,serenity::all::EditInteractionResponse::new().content(reply)).await;
-                return;
-            }
-            if mode.is_some_and(|value|value!=VoiceConsent::None)&&self.sessions.lock().is_ok_and(|s|
-                s.route.is_some_and(|r|r.channel.guild==guild.get()&&s.consent(r,requester)!=VoiceConsent::None)){
-                self.load_familiarity(requester).await;
-            }
-            status
-        } else if name=="voice-familiarity"{
-            let _contact=self.contact_ops.lock().await;
-            let enabled=command.data.options.iter().find(|item|item.name=="mode").and_then(|item|match &item.value{
-                CommandDataOptionValue::String(value) if value=="remember"=>Some(true),
-                CommandDataOptionValue::String(value) if value=="forget"=>Some(false),_=>None,
-            });
-            match enabled{Some(enabled)=>self.familiarity(ctx,guild,command.channel_id,requester,enabled).await,None=>"Choose remember or forget."}
-        } else if requester != self.owner || bot_id == 0 {
+        let status = if requester != self.owner || bot_id == 0 {
             "Only the Soulbot host can manage its voice connection."
         } else {
             let mut ctrl = self.ctrl.lock().await;
@@ -1373,7 +1406,7 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
                         if name == "follow" {
                             "Following the host in permitted channels. Saved speaker permissions can resume after the room notice."
                         } else {
-                            "Joined the voice channel. Use /consent to allow your transcription, local memory/archive, and configured cloud text, or /consent off to revoke."
+                            "Joined the voice channel. Use /consent to allow your transcription, local memory/archive, and configured cloud text, or /consent to revoke."
                         }
                     } else {
                         "Couldn't join. Be in an available voice channel and check the bot's View, Connect, Speak and Send Messages permissions."
@@ -1382,7 +1415,7 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
                 _ => return,
             }
         };
-        let status=if !linked_memory_erased{format!("{status} Linked memory erasure could not be verified. Review local Memory and retry revoking.")}else{status.to_owned()};
+        let status=status.to_owned();
         let _ = command
             .edit_response(&ctx.http, EditInteractionResponse::new().content(status))
             .await;
@@ -1405,7 +1438,7 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
             }
         }
         if let Ok(mut book)=self.prompts.lock(){book.suppress(guild.get(),requester);}
-        "Transcription is off for you now and in future calls in this server. Existing archives and durable familiarity are not erased. Use /consent erase to remove your voice archive in this server."
+        "Transcription is off for you now and in future calls in this server. Existing archives are retained. Use /memory clear to remove them in this server."
     }
 
     fn consent(
@@ -1442,10 +1475,10 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
             return "Consent could not be updated.";
         }
         match (mode, remembered) {
-            (VoiceConsent::All, true) => "Transcription, local conversation memory/archive and configured cloud text are allowed for you in this server, now and in future calls. /consent off revokes future processing. Use /consent erase to revoke and remove your local voice archive in this server.",
-            (VoiceConsent::All, false) => "Transcription, local conversation memory/archive and configured cloud text are allowed for you in this call only. /consent off revokes future processing.",
-            (VoiceConsent::LiveOnly, true) => "Live transcription allowed now and in future calls in this server. No local transcript archive. Use /consent off to revoke.",
-            (VoiceConsent::LiveAndArchive, true) => "Live transcription and local archiving permitted now and in future calls in this server. Use /consent off to revoke.",
+            (VoiceConsent::All, true) => "Transcription, local conversation memory/archive and configured cloud text are allowed for you in this server, now and in future calls. /consent revokes future processing. Use /consent to revoke and remove your local voice archive in this server.",
+            (VoiceConsent::All, false) => "Transcription, local conversation memory/archive and configured cloud text are allowed for you in this call only. /consent revokes future processing.",
+            (VoiceConsent::LiveOnly, true) => "Live transcription allowed now and in future calls in this server. No local transcript archive. Use /consent to revoke.",
+            (VoiceConsent::LiveAndArchive, true) => "Live transcription and local archiving permitted now and in future calls in this server. Use /consent to revoke.",
             (VoiceConsent::LiveOnly, false) => "Live transcription is on for this call only. This host does not save voice permissions.",
             (VoiceConsent::LiveAndArchive, false) => "Live transcription and local archiving are allowed for this call only. This host does not save voice permissions.",
             _ => "Consent could not be updated.",
@@ -1526,7 +1559,7 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
         // Notify the room before joining. If an announcement cannot be posted,
         // refuse to start a potentially surprising capture session.
         if room.send_message(&ctx.http, CreateMessage::new().content(
-            "Soulbot is joining. Only speakers who explicitly opted in can be transcribed. Your saved consent for this bot and server can resume after this notice. /consent grants transcription, local memory/archive, and configured cloud text for you only. Use /consent off at any time to revoke. Leaving stops capture; it does not remove a saved choice. In a quiet room, Soulbot may briefly introduce itself to consenting newcomers or greet a consenting acquaintance; other members do not need to grant consent. Private cross-surface memory is available only to the explicitly linked owner in a consented solo room; group voice never receives private memories. It keeps a session-only contact marker for greetings. Optional future recognition requires portable personal /memory and /voice-familiarity remember. Use /voice-familiarity forget to erase recognition, or opt out of live speech to stop greetings.",
+            "Soulbot is joining. Only speakers who explicitly opted in can be transcribed. Your saved consent for this bot and server can resume after this notice. /consent grants transcription, local memory/archive, and configured cloud text for you only. Use /consent at any time to revoke. Leaving stops capture; it does not remove a saved choice. In a quiet room, Soulbot may briefly introduce itself to consenting newcomers or greet a consenting acquaintance; other members do not need to grant consent. Private cross-surface memory is available only to the explicitly linked owner in a consented solo room; group voice never receives private memories. It keeps a session-only contact marker for greetings. Future recognition and names are included in the disclosed consent. Use /consent to manage permissions or /memory clear to erase your data.",
         )).await.is_err() || self.permitted_route(ctx, guild, bot) != Some(channel) {
             return false;
         }
@@ -1689,7 +1722,7 @@ Soulbot è nel tuo canale vocale. Accettando autorizzi la trascrizione, la memor
             });
             if let Some((route,stamp)) = pending {
                 let notice = CreateMessage::new().content(
-                    "Soulbot voice is active. Only explicitly opted-in speakers may be transcribed. A saved choice after rejoining may allow live transcription or also a local archive. Use /consent off at any time to revoke.",
+                    "Soulbot voice is active. Only explicitly opted-in speakers may be transcribed. A saved choice after rejoining may allow live transcription or also a local archive. Use /consent at any time to revoke.",
                 );
                 if ChannelId::new(route.channel.channel).send_message(&ctx.http,notice).await.is_ok() {
                     let restored=self.restore_voice(ctx,route,bot,[user],Some((user,stamp)));
@@ -1748,6 +1781,23 @@ fn parse_consent(value: &str) -> Option<VoiceConsent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn command_surface_only_contains_consent_connection_and_clear(){
+        let commands=VoiceRuntime::commands();
+        assert_eq!(commands.len(),4);
+        for (command,name) in commands.iter().zip(["join","leave","follow","consent"]){
+            let details=format!("{command:?}");
+            assert!(details.contains(&format!("name: \"{name}\"")));
+            assert!(details.contains("options: []"));
+        }
+        let memory=format!("{:?}",crate::memory::registration());
+        assert!(memory.contains("name: \"memory\"")&&memory.contains("name: \"clear\""));
+        for retired in ["ask","disable","enable","forget","names-enable","names-disable","names-review","save","review"]{
+            assert!(!memory.contains(&format!("name: \"{retired}\"")));
+        }
+        for name in ["join","leave","follow","consent","memory"]{assert!(VoiceRuntime::matches(name));}
+        for name in ["ask","voice","voice-consent","voice-familiarity","memory-ask","names"]{assert!(!VoiceRuntime::matches(name));}
+    }
     const CHANNEL: Channel = Channel {
         guild: 10,
         channel: 100,

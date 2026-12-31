@@ -1,4 +1,4 @@
-# ChatGPT plan (0.1.12 local Windows source candidate)
+# ChatGPT plan (0.1.13 local Windows source candidate)
 
 Soulbot implements OpenAI's documented **Sign in with ChatGPT** flow for
 eligible locally running personal apps. This provider is independent of the
@@ -6,7 +6,7 @@ OpenAI API-key provider, needs no API key or Codex credentials, and cannot
 access existing ChatGPT chats or memories. The provider uses the signed-in
 owner's allowance subject to account eligibility, plan limits and applicable
 OpenAI terms. The currently distributed 0.1.8 beta does not include this
-integration; the 0.1.12 Windows candidate is not distributed publicly.
+integration; the 0.1.13 Windows candidate is not distributed publicly.
 
 ## Personal desktop only
 

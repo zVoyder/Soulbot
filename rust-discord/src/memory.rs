@@ -1,16 +1,10 @@
-//! Private notes are a separate ephemeral Discord slash flow. Public mentions,
-//! ordinary /ask and voice cannot read private notes. The distinct optional
-//! familiarity methods expose only a consent-fenced first-contact boolean.
+//! Private notes are scoped to authenticated accounts. Public mentions and
+//! group voice cannot read private notes. The single memory slash action
+//! clears the invoker's data after an ephemeral confirmation.
 use serenity::all::{
-    CommandDataOption, CommandDataOptionValue, CommandInteraction, CommandOptionType, Context,
-    CreateCommand, CreateCommandOption, CreateInteractionResponse, CreateInteractionResponseMessage,
-    EditInteractionResponse,
+    CommandOptionType, CreateCommand, CreateCommandOption,
 };
 use serenity::async_trait;
-use std::time::Duration;
-use tokio::sync::Semaphore;
-
-const MEMORY_TIME_LIMIT: Duration = Duration::from_secs(60);
 pub(crate) const COMMAND_NAME: &str = "memory";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,6 +101,10 @@ pub trait MemoryGateway: Send + Sync + 'static {
     async fn execute(&self, context: PrivateContext, request: MemoryRequest) -> MemoryReply;
     // Optional separate durable contact adapter; unsupported hosts safely
     // retain only the transient contact indicator.
+    /// Combined explicit Discord permission. Private account memory remains
+    /// separate from public/group replies; the platform label is authenticated.
+    async fn conversation_consent(&self,_identity:ContactIdentity,_enabled:bool,_observed:Option<String>)->bool{false}
+    async fn clear_personal_memory(&self,_identity:ContactIdentity)->bool{false}
     async fn contact_marker(&self,_identity:ContactIdentity)->Option<ContactMarker>{None}
     async fn set_contact_enabled(&self,_identity:ContactIdentity,_enabled:bool)->Option<ContactMarker>{None}
     async fn remember_contact(&self,_identity:ContactIdentity,_revision:i64)->bool{false}
@@ -115,122 +113,17 @@ pub trait MemoryGateway: Send + Sync + 'static {
 }
 
 pub(crate) fn registration() -> CreateCommand {
-    let scope = || CreateCommandOption::new(
-        CommandOptionType::String, "scope", "Where these notes may be used in private replies",
-    ).required(true)
-        .add_string_choice("Portable personal (your account across enabled servers)", "portable")
-        .add_string_choice("This exact server and room only", "room");
-    let sub = |name, description| CreateCommandOption::new(CommandOptionType::SubCommand,name,description).add_sub_option(scope());
-    let label = || CreateCommandOption::new(CommandOptionType::String,"label","Short label: letters, digits, hyphens or underscores")
-        .required(true).max_length(80);
-    CreateCommand::new(COMMAND_NAME).description("Private character notes, never included in public chat or voice")
-        .add_option(sub("enable","Opt in to memory with this exact scope"))
-        .add_option(sub("names-enable","Opt in to saving observed display names from these private name commands"))
-        .add_option(sub("names-disable","Disable and erase all observed names in this exact scope"))
-        .add_option(sub("names-review","Privately review observed names and refresh your current display label"))
-        .add_option(sub("disable","Turn off memory and delete all notes in this exact scope"))
-        .add_option(sub("save","Save one short note you are approving, not a transcript")
-            .add_sub_option(label())
-            .add_sub_option(CreateCommandOption::new(CommandOptionType::String,"summary","Short fact or preference that may be remembered")
-                .required(true).max_length(480)))
-        .add_option(sub("forget","Delete one memory note by label").add_sub_option(label()))
-        .add_option(sub("review","Review a page of your own character notes privately")
-            .add_sub_option(CreateCommandOption::new(CommandOptionType::Integer,"page","Page number").min_int_value(1).max_int_value(16)))
-        .add_option(sub("ask","Ask privately using your consented notes from this scope")
-            .add_sub_option(CreateCommandOption::new(CommandOptionType::String,"question","Question to ask in a private reply").required(true).max_length(1800)))
-}
-
-fn arg<'a>(options: &'a [CommandDataOption], title: &str) -> Option<&'a CommandDataOptionValue> {
-    let mut items = options.iter().filter(|option| option.name == title);
-    let value = &items.next()?.value;
-    items.next().is_none().then_some(value)
-}
-
-fn parse(options: &[CommandDataOption]) -> Option<MemoryRequest> {
-    let [subcommand] = options else { return None };
-    let CommandDataOptionValue::SubCommand(options) = &subcommand.value else { return None };
-    let text = |name, max| match arg(options,name)? {
-        CommandDataOptionValue::String(value) if !value.trim().is_empty() && value.len() <= max => Some(value.trim().to_owned()),
-        _ => None,
-    };
-    let scope = match text("scope",8)?.as_str() {
-        "portable" => MemoryScope::PortablePersonal,
-        "room" => MemoryScope::ExactRoom,
-        _ => return None,
-    };
-    let action = match subcommand.name.as_str() {
-        "enable" if options.len()==1 => MemoryAction::Enable,
-        "names-enable" if options.len()==1 => MemoryAction::NamesEnable{observed:None},
-        "names-disable" if options.len()==1 => MemoryAction::NamesDisable,
-        "names-review" if options.len()==1 => MemoryAction::NamesReview{observed:None},
-        "disable" if options.len()==1 => MemoryAction::DisableAndErase,
-        "save" if options.len()==3 => MemoryAction::Save{label:text("label",80)?,summary:text("summary",480)?},
-        "forget" if options.len()==2 => MemoryAction::Forget{label:text("label",80)?},
-        "review" if options.len()==1 => MemoryAction::Review{page:1},
-        "review" if options.len()==2 => match arg(options,"page")? {
-            CommandDataOptionValue::Integer(page) if (1..=16).contains(page) => MemoryAction::Review{page:*page as usize},
-            _ => return None,
-        },
-        "ask" if options.len()==2 => MemoryAction::Ask{question:text("question",1800)?},
-        _ => return None,
-    };
-    Some(MemoryRequest {scope,action})
-}
-
-#[cfg(feature="voice")]
-pub(crate) fn revokes_portable_contact(command:&CommandInteraction)->bool{
-    !command.user.bot&&matches!(parse(&command.data.options),
-        Some(MemoryRequest{scope:MemoryScope::PortablePersonal,action:MemoryAction::DisableAndErase}))
+    CreateCommand::new(COMMAND_NAME).description("Erase your own private companion memory")
+        .add_option(CreateCommandOption::new(CommandOptionType::SubCommand,"clear","Confirm deletion of your own memory"))
 }
 
 // A name is obtained from the authenticated interaction's own account, not
 // command arguments, a model, a mentioned user, or a voice transcript.
-fn observed_name(raw:&str)->Option<String>{
+pub(crate) fn observed_name(raw:&str)->Option<String>{
     let raw=raw.trim();
     if raw.is_empty()||raw.len()>160||raw.contains('@')||raw.chars().any(|c|c.is_control()||matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')){return None;}
     Some(raw.to_owned())
 }
-/// Never call the memory adapter until Discord accepts an ephemeral response.
-/// There is intentionally no fallback to sending a normal channel message.
-pub(crate) async fn dispatch(
-    ctx:&Context,
-    command:CommandInteraction,
-    service:&dyn MemoryGateway,
-    capacity:&Semaphore,
-) {
-    let Some(guild)=command.guild_id else {return};
-    if command.user.bot {return;}
-    let identity=PrivateContext {
-        account:command.user.id.get(),guild:guild.get(),channel:command.channel_id.get(),
-    };
-    if command.create_response(&ctx.http,CreateInteractionResponse::Defer(
-        CreateInteractionResponseMessage::new().ephemeral(true).allowed_mentions(crate::gateway::allowed_mentions()),
-    )).await.is_err(){return;}
-
-    let response=match parse(&command.data.options) {
-        Some(mut request)=>{
-            if let MemoryAction::NamesEnable{observed}|MemoryAction::NamesReview{observed}=&mut request.action{
-                *observed=command.member.as_deref().and_then(|member|member.nick.as_deref()).and_then(observed_name)
-                    .or_else(||command.user.global_name.as_deref().and_then(observed_name))
-                    .or_else(||observed_name(&command.user.name));
-            }
-            let model=matches!(request.action,MemoryAction::Ask{..});
-            let reveal=model||matches!(request.action,MemoryAction::Review{..}|MemoryAction::NamesReview{..});
-            let permit=if model{capacity.try_acquire().ok()}else{None};
-            if model&&permit.is_none(){
-                "Soulbot is busy. Try again in a moment.".into()
-            } else {
-                tokio::time::timeout(MEMORY_TIME_LIMIT,async{
-                    service.execute(identity,request).await.authorized_content(reveal).await
-                }).await.unwrap_or_else(|_|"The private request timed out.".into())
-            }
-        }
-        None=>"Select a valid private memory action and scope.".into(),
-    };
-    let _=command.edit_response(&ctx.http,EditInteractionResponse::new()
-        .content(crate::gateway::capped_reply(&response)).allowed_mentions(crate::gateway::allowed_mentions())).await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -248,6 +248,62 @@ impl CharacterMemory {
         Ok(())
     }
 
+    /// Combined disclosure covers private account memory and authenticated
+    /// display labels; voice/cloud grants remain independently server-fenced.
+    /// On revocation fence private reads and writes while retaining records;
+    /// /memory clear is the explicit destructive operation.
+    pub fn set_discord_conversation_consent(&mut self,persona:&str,delivery:Delivery,enabled:bool,observed:Option<&str>)->Result<(),MemoryError>{
+        let Delivery::DiscordEphemeral{account,guild,..}=delivery else{return Err(MemoryError::Unavailable)};
+        let key=access(persona,delivery,Scope::PortablePersonal)?;
+        if enabled{
+            self.set_consent(persona,delivery,Scope::PortablePersonal,true)?;
+            if let Err(error)=self.set_discord_names(persona,delivery,Scope::PortablePersonal,true,observed){
+                let _=self.set_consent(persona,delivery,Scope::PortablePersonal,false);
+                return Err(error)
+            }
+            if let Err(error)=self.set_familiarity(persona,delivery,true){
+                let _=self.set_consent(persona,delivery,Scope::PortablePersonal,false);
+                return Err(error)
+            }
+        }else{
+            // This is a permission toggle, not the destructive /memory clear.
+            // Retain data but fence every previously authorized private reply.
+            let tx=self.db.transaction()?;
+            tx.execute("INSERT INTO consent(persona,principal,bucket,enabled,revision) VALUES(?1,?2,?3,0,1) ON CONFLICT(persona,principal,bucket) DO UPDATE SET enabled=0,revision=consent.revision+1",params![key.persona,key.principal,key.bucket])?;
+            let pattern=format!("location:{guild}:%");
+            tx.execute("UPDATE consent SET enabled=0,revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket LIKE ?3",params![key.persona,key.principal,pattern])?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Clear the invoking Discord account's memory for this persona without
+    /// revoking its consent or touching another account, the desktop owner
+    /// principal, or raw conversation archives.
+    pub fn clear_discord_account_memory(&mut self,persona:&str,delivery:Delivery)->Result<(),MemoryError>{
+        let Delivery::DiscordEphemeral{account,..}=delivery else{return Err(MemoryError::Unavailable)};
+        let key=access(persona,delivery,Scope::PortablePersonal)?;
+        let tx=self.db.transaction()?;
+        let keys={
+            let mut stmt=tx.prepare("SELECT bucket FROM consent WHERE persona=?1 AND principal=?2")?;
+            let rows=stmt.query_map(params![key.persona,key.principal],|r|r.get::<_,String>(0))?;
+            rows.collect::<Result<Vec<_>,_>>()?
+        };
+        for bucket in keys{
+            let k=Key{persona:key.persona.clone(),principal:key.principal.clone(),bucket};
+            tx.execute("DELETE FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?;
+            tx.execute("DELETE FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?;
+            hierarchy::clear_archive(&tx,&k)?;
+            tx.execute("DELETE FROM discord_observed_aliases WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?;
+            tx.execute("UPDATE consent SET revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?;
+            tx.execute("UPDATE discord_alias_preferences SET revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?;
+            tx.execute("UPDATE discord_voice_familiarity SET known=0,revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?;
+        }
+        tx.execute("DELETE FROM linked_voice_memory WHERE persona=?1 AND account=?2",params![persona,account.to_string()])?;
+        tx.execute("UPDATE owner_discord_memory_link SET revision=revision+1 WHERE persona=?1 AND account=?2",params![persona,account.to_string()])?;
+        tx.commit()?;Ok(())
+    }
+
     /// Separate, specific opt-in for remembered labels. Existing private note
     /// consent alone is insufficient. Disabling purges names and bumps the
     /// revision fence even if no names were currently stored.
@@ -533,6 +589,33 @@ mod tests{
     fn db()->CharacterMemory{CharacterMemory::initialize(Connection::open_in_memory().unwrap()).unwrap()}
     fn private(account:u64,guild:u64,channel:u64)->Delivery{Delivery::DiscordEphemeral{account,guild,channel}}
     fn note(text:&str)->ApprovedSummary<'_>{ApprovedSummary{label:"style",summary:text}}
+
+    #[test]
+    fn combined_discord_consent_and_clear_are_person_scoped(){
+        let mut store=db();
+        let a=private(10,1,2);let away=private(10,3,4);let other=private(11,1,2);
+        let scope=Scope::PortablePersonal;let room=Scope::ExactDiscordLocation;
+        for (person,name) in [(a,"Alice"),(other,"Bob")]{
+            store.set_discord_conversation_consent("souly",person,true,Some(name)).unwrap();
+            store.save("souly",person,scope,note(name)).unwrap();
+            assert!(store.familiarity("souly",person).unwrap().unwrap().enabled);
+        }
+        store.set_consent("souly",away,room,true).unwrap();
+        store.save("souly",away,room,note("Legacy room")).unwrap();
+        let prior=store.recall("souly",a,scope,true).unwrap();
+        store.set_discord_conversation_consent("souly",a,false,None).unwrap();
+        assert!(!store.still_authorized(&prior,"souly",a,scope).unwrap());
+        assert!(store.discord_names("souly",a,scope,None).unwrap().is_none());
+        assert!(!store.recall("souly",other,scope,true).unwrap().notes().is_empty());
+        store.set_discord_conversation_consent("souly",a,true,Some("Alice")).unwrap();
+        assert!(!store.recall("souly",a,scope,true).unwrap().notes().is_empty());
+        store.clear_discord_account_memory("souly",a).unwrap();
+        assert!(store.recall("souly",a,scope,true).unwrap().notes().is_empty());
+        assert!(store.recall("souly",away,room,true).unwrap().notes().is_empty());
+        assert!(store.discord_names("souly",a,scope,None).unwrap().unwrap().names().is_empty());
+        assert!(!store.recall("souly",other,scope,true).unwrap().notes().is_empty());
+        assert_eq!(store.discord_names("souly",other,scope,None).unwrap().unwrap().names()[0].value,"Bob");
+    }
 
     #[test]
     fn discord_observed_aliases_require_explicit_private_scope_and_purge_on_revocation(){

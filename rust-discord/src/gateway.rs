@@ -1,9 +1,8 @@
 #[cfg(feature = "voice")]
 use crate::voice::{VoiceConfig, VoiceEndpoint, VoiceFrame, VoiceRuntime};
 use serenity::all::{
-    CommandDataOptionValue, CommandOptionType, Context, CreateAllowedMentions, CreateCommand,
-    CreateCommandOption, CreateInteractionResponse, CreateInteractionResponseMessage,
-    CreateMessage, EditInteractionResponse, EventHandler, GatewayIntents, GuildId, Interaction,
+    Context, CreateAllowedMentions, CreateCommand, CreateInteractionResponse, CreateInteractionResponseMessage,
+    CreateMessage, EventHandler, GatewayIntents, GuildId, Interaction,
     Message, Ready,
 };
 use serenity::{async_trait, Client};
@@ -188,20 +187,6 @@ pub(crate) fn capped_reply(input: &str) -> String {
         .collect()
 }
 
-fn ask_command() -> CreateCommand {
-    CreateCommand::new("ask")
-        .description("Ask this Soulbot character a question")
-        .add_option(
-            CreateCommandOption::new(
-                CommandOptionType::String,
-                "question",
-                "What would you like to ask?",
-            )
-            .required(true)
-            .max_length(MAX_CONTENT_UNITS as u16),
-        )
-}
-
 impl Handler {
     fn new(config: GatewayConfig, engine: Arc<dyn ReplyEngine>) -> Self {
         Self {
@@ -217,13 +202,11 @@ impl Handler {
     }
 
     async fn register(&self, ctx: &Context, guild: GuildId) {
-        let mut commands=vec![ask_command()];
-        if self.memory.is_some(){commands.push(crate::memory::registration());}
+        let mut commands:Vec<CreateCommand>=Vec::new();
         #[cfg(feature="voice")]
-        if self.voice.is_some(){commands.extend(VoiceRuntime::commands());}
+        if self.voice.is_some(){commands.extend(VoiceRuntime::commands());if self.memory.is_some(){commands.push(crate::memory::registration());}}
         // Replace this application's guild command catalogue atomically.
-        // Old /voice-consent registrations are retired, but their narrowly
-        // scoped handler remains for stale clients during propagation.
+        // Retired slash commands are removed; stale interactions cannot execute.
         if guild.set_commands(&ctx.http,commands).await.is_err(){
             eprintln!("Soulbot Discord command registration failed; check application commands scope and guild permissions.");
         }
@@ -364,16 +347,6 @@ impl EventHandler for Handler {
             )).await;
             return;
         }
-        if command.data.name == crate::memory::COMMAND_NAME {
-            #[cfg(feature="voice")]
-            let _contact_guard=if crate::memory::revokes_portable_contact(&command){
-                if let Some(voice)=&self.voice{Some(voice.contact_revocation_guard(command.user.id.get()).await)}else{None}
-            }else{None};
-            if let Some(memory) = &self.memory {
-                crate::memory::dispatch(&ctx, command, memory.as_ref(), &self.capacity).await;
-            }
-            return;
-        }
         #[cfg(feature = "voice")]
         if let Some(voice) = self
             .voice
@@ -385,50 +358,11 @@ impl EventHandler for Handler {
                 .await;
             return;
         }
-        if command.data.name != "ask" {
-            return;
-        }
-        let Some(CommandDataOptionValue::String(question)) = command
-            .data
-            .options
-            .iter()
-            .find(|option| option.name == "question")
-            .map(|option| &option.value)
-        else {
-            return;
-        };
-        let Ok(ask) = self.policy(0, guild).ask(
-            Channel {
-                guild: guild.get(),
-                channel: command.channel_id.get(),
-            },
-            command.user.id.get(),
-            question,
-            !self.discovered || command.app_permissions.is_some_and(|p| p.contains(serenity::all::Permissions::VIEW_CHANNEL)),
-        ) else {
-            return;
-        };
-        if command
-            .create_response(
-                &ctx.http,
-                CreateInteractionResponse::Defer(
-                    CreateInteractionResponseMessage::new().allowed_mentions(allowed_mentions()),
-                ),
-            )
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let output = self.response(ask).await;
-        let _ = command
-            .edit_response(
-                &ctx.http,
-                EditInteractionResponse::new()
-                    .content(output)
-                    .allowed_mentions(allowed_mentions()),
-            )
-            .await;
+        // A stale local Discord command cache must never restore a retired path.
+        let _=command.create_response(&ctx.http,CreateInteractionResponse::Message(
+            CreateInteractionResponseMessage::new().ephemeral(true)
+                .content("This command was retired. Mention Soulbot to talk, or use /consent to manage privacy.")
+                .allowed_mentions(allowed_mentions()))).await;
     }
 
     #[cfg(feature = "voice")]

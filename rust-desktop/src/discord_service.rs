@@ -353,6 +353,15 @@ impl ReplyEngine for LocalText {
 struct LocalMemory(SharedPersona,Option<PathBuf>);
 #[async_trait::async_trait]
 impl MemoryGateway for LocalMemory {
+    async fn clear_personal_memory(&self,id:ContactIdentity)->bool{
+        let Some(host)=current(&self.0)else{return false;};
+        host.memory.clear_personal_memory(id).await&&host.voice.live.load(Ordering::Acquire)
+    }
+
+    async fn conversation_consent(&self,id:ContactIdentity,enabled:bool,observed:Option<String>)->bool{
+        let Some(host)=current(&self.0)else{return false;};
+        host.memory.conversation_consent(id,enabled,observed).await&&host.voice.live.load(Ordering::Acquire)
+    }
     async fn execute(&self,c:PrivateContext,r:MemoryRequest)->MemoryReply {
         let Some(host)=current(&self.0) else{return MemoryReply::notice("Soulbot is switching companion. Try again shortly.");};
         let reply=host.memory.execute(c,r).await;

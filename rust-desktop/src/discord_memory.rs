@@ -183,6 +183,27 @@ impl DiscordMemory {
 
 #[async_trait]
 impl MemoryGateway for DiscordMemory {
+    async fn clear_personal_memory(&self,id:ContactIdentity)->bool{
+        let service=self.clone();
+        tokio::task::spawn_blocking(move||{
+            if !service.live.load(Ordering::Acquire){return false;}
+            match service.store.with(false,|db|db.clear_discord_account_memory(&service.persona,contact_delivery(id))){
+                Ok(())|Err(MemoryError::Unavailable)=>true,_=>false
+            }
+        }).await.unwrap_or(false)
+    }
+
+    async fn conversation_consent(&self,id:ContactIdentity,enabled:bool,observed:Option<String>)->bool{
+        let service=self.clone();
+        tokio::task::spawn_blocking(move||{
+            if !service.live.load(Ordering::Acquire){return false;}
+            let result=service.store.with(enabled,|db|{
+                db.set_discord_conversation_consent(&service.persona,contact_delivery(id),enabled,observed.as_deref())
+            });
+            match result{Ok(())=>true,Err(MemoryError::Unavailable) if !enabled=>true,_=>false}
+        }).await.unwrap_or(false)
+    }
+
     async fn clear_voice_archive(&self,guild:u64,speaker:u64)->bool{
         let Some(parent)=self.store.path.parent()else{return false;};
         let path=parent.join("transcripts.sqlite3");

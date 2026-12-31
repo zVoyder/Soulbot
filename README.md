@@ -17,13 +17,13 @@ Soulbot lets you create companions with distinct personalities, voices and memor
 
 **Local Only** is the default: downloaded AI, speech recognition and voice synthesis models run on compatible hardware. No cloud AI account or key is required. Internet access is needed to obtain installation and model packages.
 
-**Cloud Automatic** in the 0.1.12 source tries configured eligible cloud providers in priority order, then uses eligible fallback. Optional Sign in with ChatGPT is strictly limited to a signed-in user's own local desktop session and requires explicit data-processing consent. It cannot be used for Discord requests. Other API-key providers may receive only authorized context. Local speech transcription and synthesis remain separate; Discord audio travels through Discord, and processing depends on permission and speaker consent.
+**Cloud Automatic** in the 0.1.13 source tries configured eligible cloud providers in priority order, then uses eligible fallback. Optional Sign in with ChatGPT is strictly limited to a signed-in user's own local desktop session and requires explicit data-processing consent. It cannot be used for Discord requests. Other API-key providers may receive only authorized context. Local speech transcription and synthesis remain separate; Discord audio travels through Discord, and processing depends on permission and speaker consent.
 
 Provider terms, rate limits and possible charges depend on the provider and your account. The Free Models Only option does not establish a provider's billing status. Check provider terms and billing settings before enabling cloud intelligence.
 
 ## Windows preview status
 
-The currently distributed Windows beta is 0.1.8. This repository contains the consolidated 0.1.12 source candidate, including contextual transcription, sequential provider fallback and optional desktop-only Sign in with ChatGPT. The 0.1.12 Windows installer is not publicly available; qualification and owner testing continue. Public download information is on the [Soulbot portal](https://zvoyder.github.io/Soulbot/).
+The currently distributed Windows beta is 0.1.8. This repository contains the consolidated 0.1.13 source candidate, including contextual transcription, sequential provider fallback, optional desktop-only Sign in with ChatGPT and simplified Discord consent and memory commands. The 0.1.13 Windows installer is not publicly available; qualification and owner testing continue. Public download information is on the [Soulbot portal](https://zvoyder.github.io/Soulbot/).
 
 Soulbot uses Rust and Tauri. This is preview software: hardware, model quality, latency, microphone conditions and Discord group behavior can vary. The current source candidate includes native regression coverage; live account eligibility and real-world Discord behavior still require owner testing.
 
@@ -54,7 +54,7 @@ respective licenses and terms; see [third-party notices](THIRD_PARTY_NOTICES.md)
 Publishing the source does not constitute a qualification of any Windows
 installer or approval to redistribute unrelated model/engine binaries.
 
-Sign in with ChatGPT is implemented in the 0.1.12 source candidate; it is not part of the current 0.1.8 public beta. The integration is for eligible users' own local desktop
+Sign in with ChatGPT is implemented in the 0.1.13 source candidate; it is not part of the current 0.1.8 public beta. The integration is for eligible users' own local desktop
 sessions, using their own accounts. It is not enabled for Discord inference
 or shared account use. Read [privacy and optional cloud services](PRIVACY.md)
 before enabling cloud providers; each provider also has its own terms.
