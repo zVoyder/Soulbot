@@ -17,6 +17,10 @@ ARCHIVES = (
      "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef",
      "llama-server.exe"),
 )
+ASR_CPU_ARCHIVE = ("llama-asr", "llama.cpp", "b13638", "llama-b13638-bin-win-cpu-x64.zip",
+     "a95433848762a7c73f20f34df741c4b537e4b4b64b7807c09fd927f0ff731079", "llama-server.exe")
+ASR_VULKAN_ARCHIVE = ("llama-asr-vulkan", "llama.cpp", "b13638", "llama-b13638-bin-win-vulkan-x64.zip",
+     "3fcf65cb3fcf67e4d8f5aef195891af0b5f789bd2da34deddda16f36cd773b05", "llama-server.exe")
 VULKAN_ARCHIVE = ("llama-vulkan", "llama.cpp", "b13171", "llama-b13171-bin-win-vulkan-x64.zip",
      "71436f810fce3195ce5f90603184cc14da31f5401c60d1624ef8c723ff74a0cd", "llama-server.exe")
 MAX_ZIP = 160 * 1024**2
@@ -85,7 +89,7 @@ def main():
         work = Path(tmp)
         staged = work / "staged"
         paths = []
-        for slug, project, tag, asset, expected, binary in ARCHIVES + ((VULKAN_ARCHIVE,) if args.vulkan else ()):
+        for slug, project, tag, asset, expected, binary in ARCHIVES + (ASR_CPU_ARCHIVE,) + ((VULKAN_ARCHIVE,ASR_VULKAN_ARCHIVE) if args.vulkan else ()):
             source = f"https://github.com/ggml-org/{project}/releases/download/{tag}/{asset}"
             archive = work / asset
             fetch(source, archive, expected)

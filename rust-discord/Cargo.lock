@@ -3197,6 +3197,8 @@ name = "soulbot-discord"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "discortp",
+ "opus2",
  "serenity",
  "songbird",
  "soulbot-core",

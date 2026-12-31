@@ -17,27 +17,35 @@
       return app.core.invoke('companion_prepare',typeof speechLanguage==='string'&&/^[a-z]{2,3}$/.test(speechLanguage)?{nonce,speechLanguage}:{nonce});
     },
     companionCancel({nonce}) { return app.core.invoke('companion_cancel',{nonce}); },
-    async armCapture(speechLanguage=null) {
+    async armCapture(speechLanguage=null,noiseFilter=false) {
       const current = ++version;
       const nonce = 'capture-' + current;
       pendingNonce = nonce;
-      let id;
-      try { id = await app.core.invoke('capture_begin',typeof speechLanguage==='string'&&/^[a-z]{2,3}$/.test(speechLanguage)?{nonce,speechLanguage}:{nonce}); }
+      let id,result;
+      try { const payload=typeof speechLanguage==='string'&&/^[a-z]{2,3}$/.test(speechLanguage)?{nonce,speechLanguage}:{nonce};if(noiseFilter===true)payload.noiseFilter=true;result=await app.core.invoke('capture_begin',payload);id=typeof result==='number'?result:result?.captureId; }
       finally { if (pendingNonce === nonce) pendingNonce=null; }
       if (current !== version) {
         await app.core.invoke('capture_end',{captureId:id});
         throw new Error('Talk was stopped.');
       }
-      captureId = id;
+      captureId = id;return {denoiseReady:result?.denoiseReady===true};
     },
-    async disarmCapture() {
+    async denoiseCapture(samples,reset=false){
+      if(!captureId)throw new Error("Talk is not active.");
+      if(!Array.isArray(samples)||samples.length>1920||(!reset&&(!samples.length||samples.length%480!==0))||(reset&&samples.length))throw new Error("Invalid denoiser frame.");
+      return app.core.invoke("denoise_capture",{captureId,samples,reset});
+    },
+    async disarmCapture({requestId,playedThrough,completed}={}) {
       version += 1;
       const id = captureId;
       captureId = 0;
       const nonce=pendingNonce;
       pendingNonce=null;
       if (nonce) await app.core.invoke('capture_cancel_pending',{nonce});
-      if (id) await app.core.invoke('capture_end',{captureId:id});
+      if (id) {
+        if(requestId){try{if(completed)await app.core.invoke('talk_output_finished',{captureId:id,requestId});else await app.core.invoke('talk_interrupt',{captureId:id,requestId,...(Number.isSafeInteger(playedThrough)&&playedThrough>0?{playedThrough}:{})});}catch{/* Still release this exact capture. */}}
+        await app.core.invoke('capture_end',{captureId:id});
+      }
     },
     async companionGreet({requestId}) {
       if(!captureId)throw new Error('Start Talk in the workspace first.');
@@ -105,9 +113,10 @@
       return app.core.invoke('caption_preview',{captureId,requestId,wav:Array.from(data)});
     },
     async cancelCaptionPreview(){if(captureId)await app.core.invoke('caption_cancel_preview',{captureId});},
-    async stop({requestId}) { if(captureId) await app.core.invoke('talk_interrupt',{captureId,requestId}); },
+    async stop({requestId,playedThrough}) { if(captureId) await app.core.invoke('talk_interrupt',{captureId,requestId,...(Number.isSafeInteger(playedThrough)&&playedThrough>0?{playedThrough}: {})}); },
     async outputFinished({requestId}) { if(captureId) await app.core.invoke('talk_output_finished',{captureId,requestId}); },
     onStatus(callback) { return listen('soulbot:status',callback); },
+    onReplyPhrase(callback) { return listen('soulbot:reply-phrase',callback); },
     onSpeechEngine(callback) { return listen('soulbot:speech-engine',callback); },
     onVoiceEngine(callback) { return listen('soulbot:voice-engine',callback); },
     onAudioChunk(callback) { return listen('soulbot:audio-chunk',event=>callback({...event,wav:Array.isArray(event.wav)?Uint8Array.from(event.wav):undefined})); },
@@ -132,6 +141,7 @@
     removeAvatar({id}) { return app.core.invoke('remove_avatar',{id}); },
     memorySnapshot(input={}) { return app.core.invoke('memory_snapshot',input); },
     memoryOpenView({personaId,section}) { return app.core.invoke('memory_open_view',{personaId,section}); },
+    memoryLinkDiscord({personaId,linked}) { return app.core.invoke('memory_link_discord',{personaId,linked}); },
     exportCharacter(input) { return app.core.invoke('export_character',input); },
     importCharacter(input) { return app.core.invoke('import_character',input); },
     memoryConsent({personaId,enabled}) { return app.core.invoke('memory_set_consent',{personaId,enabled}); },

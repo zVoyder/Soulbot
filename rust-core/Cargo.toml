@@ -11,17 +11,20 @@ path = "src/lib.rs"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"], optional = true }
 serde_json = { version = "1", optional = true }
 getrandom = { version = "0.3", optional = true }
+ring = { version = "0.17.14", optional = true }
+subtle = { version = "2.6", optional = true }
+zeroize = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 tempfile = { version = "3", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
 base64 = { version = "0.22", optional = true }
-tokio = { version = "1", features = ["rt", "net", "time"], optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time"], optional = true }
 
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 
 [features]
 native-http = ["dep:reqwest", "dep:serde_json", "dep:getrandom", "dep:base64"]
-catalogue = ["native-http", "dep:sha2", "dep:serde", "dep:tokio", "reqwest/native-tls", "reqwest/system-proxy"]
+catalogue = ["native-http", "dep:sha2", "dep:serde", "dep:tokio", "dep:ring", "dep:subtle", "dep:zeroize", "reqwest/native-tls", "reqwest/system-proxy"]
 profiles = ["dep:serde", "dep:serde_json", "dep:getrandom", "dep:tempfile", "dep:image", "dep:base64"]
 archive = ["dep:rusqlite"]

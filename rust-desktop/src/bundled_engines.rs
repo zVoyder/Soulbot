@@ -17,6 +17,8 @@ pub struct EnginePaths {
     pub whisper: PathBuf,
     pub llama: PathBuf,
     pub llama_accelerated: Option<PathBuf>,
+    pub llama_asr: Option<PathBuf>,
+    pub llama_asr_accelerated: Option<PathBuf>,
     pub native_tts:Option<PathBuf>,
     pub native_tts_accelerated:Option<PathBuf>,
     pub piper: PathBuf,
@@ -81,13 +83,17 @@ impl EnginePaths {
         // Optional isolated official Vulkan asset. A missing or malformed
         // acceleration tree must never block the known CPU engine.
         let llama_accelerated=engine(&engines,"llama-vulkan","llama-server.exe","llama-server Vulkan").ok();
+        // ASR language prefill is fixed in b13638. Keep this runtime isolated
+        // from the already-qualified conversation and cloned voice engines.
+        let llama_asr=engine(&engines,"llama-asr","llama-server.exe","Qwen ASR CPU").ok();
+        let llama_asr_accelerated=if llama_asr.is_some(){engine(&engines,"llama-asr-vulkan","llama-server.exe","Qwen ASR Vulkan").ok()}else{None};
         let native_tts=engine(&engines,"qwentts","soulbot-qwentts-sidecar.exe","Native Qwen speech").ok();
         // Keep native CPU and Vulkan dependencies isolated: an absent Vulkan
         // loader must not make the CPU-only DLL tree unloadable.
         let native_tts_accelerated=engine(&engines,"qwentts-vulkan","soulbot-qwentts-sidecar.exe","Native Qwen speech Vulkan").ok();
         let linnet=standalone_engine(&engines,"linnet","soulbot-linnet.exe","Linnet speech").ok();
         let pocket=standalone_engine(&engines,"pocket-tts","pocket-tts.exe","Pocket TTS").ok();
-        Ok(Self { whisper, llama, llama_accelerated, native_tts,native_tts_accelerated,piper,linnet,pocket })
+        Ok(Self { whisper, llama, llama_accelerated, llama_asr,llama_asr_accelerated, native_tts,native_tts_accelerated,piper,linnet,pocket })
     }
 }
 
@@ -271,6 +277,21 @@ mod tests {
         assert_eq!(paths.whisper, f.0.join("engines/whisper/whisper-cli.exe"));
         assert_eq!(paths.llama, f.0.join("engines/llama/llama-server.exe"));
         assert_eq!(paths.piper, f.0.join("engines/piper/piper_exe.exe"));
+    }
+
+    #[test]
+    fn dedicated_asr_runtime_is_isolated_and_requires_cpu_fallback(){
+        let f=Fixture::new();f.complete();
+        f.put("engines/llama-asr-vulkan/llama-server.exe",&fixture_image(false));
+        f.put("engines/llama-asr-vulkan/llama.dll",&fixture_image(true));
+        assert!(EnginePaths::from_resources(&f.0).unwrap().llama_asr_accelerated.is_none());
+        f.put("engines/llama-asr/llama-server.exe",&fixture_image(false));
+        f.put("engines/llama-asr/llama.dll",&fixture_image(true));
+        let both=EnginePaths::from_resources(&f.0).unwrap();
+        assert_ne!(both.llama_asr.as_ref(),Some(&both.llama));
+        assert_ne!(both.llama_asr,both.llama_asr_accelerated);
+        f.put("engines/llama-asr-vulkan/llama.dll",b"broken");
+        assert!(EnginePaths::from_resources(&f.0).unwrap().llama_asr_accelerated.is_none());
     }
 
     #[test]

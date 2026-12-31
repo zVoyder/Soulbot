@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="./memory-views.css">
   <script defer src="./tauri-bridge.js"></script>
   <script defer src="./renderer.js"></script>
+  <script defer src="./voice-aura.js"></script>
   <script defer src="./library.js"></script>
   <script defer src="./archive.js"></script>
   <script defer src="./discord.js"></script>
@@ -76,9 +77,10 @@
           <button type="button" class="button button-secondary" id="mic-test-toggle">Test microphone</button>
           <p class="device-note">The test does not record, transcribe, save or send audio. It stops automatically when you leave Settings.</p>
           <label class="setting-check"><input id="noise-suppression" type="checkbox" checked> Local noise suppression</label>
-          <p id="noise-suppression-status" class="device-note">Uses the device's WebRTC noise reduction and echo cancellation when supported. No external service.</p>
+          <label class="setting-check"><input id="deepfilter-noise" type="checkbox" checked> Prefer DeepFilterNet3 (local)</label>
+          <p id="noise-suppression-status" class="device-note">Uses certified DeepFilterNet3 when bundled and available, otherwise WebRTC noise reduction. Echo cancellation stays active. No external service.</p>
         </div>
-        <label class="call-sounds-setting"><input id="call-sounds" type="checkbox" checked> Play start and end call sounds</label>
+        <label class="call-sounds-setting"><input id="call-sounds" type="checkbox" checked> Play call, start and end sounds</label>
         <div class="devices">
           <label for="microphone">Microphone
             <select id="microphone"><option value="default">System default</option></select>
@@ -90,19 +92,22 @@
       </div>
       <section id="cloud-settings" class="card settings-card" aria-labelledby="cloud-settings-title" hidden>
         <h3 id="cloud-settings-title">AI providers</h3>
-        <p class="detail">Choose where your companion generates text. Voice recognition and synthesis stay local. Cloud Automatic tries enabled providers in priority order, then switches to the local model if unavailable.</p>
+        <p class="detail">Choose where your companion generates text. Voice recognition and synthesis stay local. Cloud Automatic tries enabled and eligible providers in the order shown below. If a provider fails or times out, the next is tried; if none can answer, the local model takes over. Providers are attempted one at a time.</p>
         <p class="detail" id="cloud-mode">Mode: Local · Free models only</p>
-        <div class="button-group">
-          <button id="cloud-mode-local" class="button button-secondary" type="button">Local</button>
-          <button id="cloud-mode-auto" class="button button-primary" type="button">Cloud Automatic</button>
-          <button id="cloud-free-only" class="button button-secondary" type="button">Free models only</button>
-          <button id="cloud-allow-paid" class="button button-secondary" type="button">Allow configured paid models…</button>
+        <div class="cloud-mode-row">
+          <div class="cloud-mode-control"><span class="detail">AI Mode</span><div class="cloud-mode-buttons" role="group" aria-label="AI mode"><button id="cloud-mode-local" class="button cloud-mode-choice is-active" type="button" aria-pressed="true">Local Only</button><button id="cloud-mode-auto" class="button cloud-mode-choice" type="button" aria-pressed="false">Cloud Automatic</button></div></div>
+          <label class="cloud-free-toggle"><input id="cloud-billing-select" type="checkbox" checked> Free API models only</label>
         </div>
-        <p class="device-note">Cloud mode sends your Talk transcript, relevant memories and companion context to your enabled providers. Discord voice and memory consolidation remain local. Verify billing and disable auto-recharge in your provider account; an API key alone does not establish a free plan.</p>
+        <p class="device-note">Cloud mode sends your Talk transcript, relevant memories and companion context to your enabled providers. Discord cloud text uses only consent-authorized context. Voice recognition, synthesis and memory consolidation remain local. Verify billing and disable auto-recharge in your provider account; an API key alone does not establish a free plan.</p>
         <p class="detail" id="cloud-last-route">Last used: Local</p>
         <div id="cloud-provider-list" class="cloud-provider-list"></div>
-        <p class="device-note">Use Configure to choose a model, priority, and enter the key in the protected native Windows dialog. A lower priority number is tried first.</p>
+        <p class="device-note">Configure providers directly here. Keys are masked while editing and saved in Windows Credential Manager, never displayed again. Move any provider up or down to change the saved order. For personal desktop requests only (not Discord), ChatGPT plan uses your existing allowance and any credits explicitly permitted in ChatGPT settings; it does not use a paid API key.</p>
         <p id="cloud-status" class="feedback" role="status"></p>
+        <dialog id="chatgpt-plan-welcome" class="card" aria-labelledby="chatgpt-plan-welcome-title">
+          <h3 id="chatgpt-plan-welcome-title">Your ChatGPT plan is connected</h3>
+          <p>When you enable the ChatGPT plan provider and select Cloud Automatic, eligible personal desktop requests use your existing ChatGPT plan in its chosen priority order. Discord uses other authorized providers, never your ChatGPT subscription. You can manage app usage and any optional credit use in ChatGPT settings. Your previous ChatGPT chats and memories are not shared.</p>
+          <button type="button" class="button button-primary" id="chatgpt-plan-welcome-dismiss">Got it</button>
+        </dialog>
       </section>
     </section>
 
@@ -117,7 +122,7 @@
       <div class="talk-presence">
         <div class="voice-orb" id="voice-orb" aria-hidden="true">
           <span class="aura-ring aura-ring-outer"></span><span class="aura-ring aura-ring-inner"></span>
-          <span class="voice-glow"></span>
+          <span class="voice-glow"></span><canvas id="voice-aura-canvas" class="voice-aura-canvas" aria-hidden="true"></canvas>
           <span id="talk-avatar" class="avatar talk-avatar"><svg class="initial-mascot" aria-hidden="true" viewBox="0 0 256 256">
           <title id="souly-presence-title">Souly</title>
           <desc id="souly-presence-description">A single mint-colored upward flame with two dark eyes on a transparent background.</desc>
@@ -158,7 +163,8 @@
           <span id="talk-control-label">Start call</span>
         </button>
         <button id="mute-mic" class="talk-control" type="button" aria-label="Mute microphone" aria-pressed="false" disabled>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 16 16M9 9V6a3 3 0 0 1 6 0v6m-6 0a3 3 0 0 0 4 3M5 11v1a7 7 0 0 0 10 6m4-6v-1M12 19v3m-4 0h8"/></svg>
+          <svg class="mic-icon-live" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3m-4 0h8"/></svg>
+          <svg class="mic-icon-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 4 16 16M9 9V6a3 3 0 0 1 6 0v6m-6 0a3 3 0 0 0 4 3M5 11v1a7 7 0 0 0 10 6m4-6v-1M12 19v3m-4 0h8"/></svg>
           <span id="mute-control-label">Mute</span>
         </button>
         <p id="talk-discord-state" class="device-note" role="status" hidden></p>
@@ -169,6 +175,7 @@
         <p id="speech-engine-label" class="device-note">Speech recognition: automatic</p>
         <p id="voice-engine-label" class="device-note">Voice synthesis: waiting for audio</p>
         <p id="status-message" role="status" aria-live="polite">Microphone off.</p>
+        <p id="last-voice-error" class="device-note" data-error="true" hidden></p>
         <p id="latency-breakdown" class="device-note">Latency breakdown appears after a completed spoken turn.</p>
       </details>
       <p class="feedback" data-error="true" id="history-talk-warning" role="status" hidden></p>
@@ -460,7 +467,7 @@
       <ul class="history-entries" id="history-entries" aria-label="Saved captions"></ul>
       <div class="card history-controls" id="discord-live-history" hidden>
         <h3>Discord live transcript</h3>
-        <p class="detail">Only speech from people who opt in with /voice-consent appears here. This panel is temporary; it does not save to History.</p>
+        <p class="detail">Only speech from people who opt in with /consent appears here. Every speaker can revoke with /consent off or revoke and erase their local voice archive with /consent erase.</p>
         <ul class="history-entries" id="discord-captions" aria-label="Recent consented Discord captions"></ul>
       </div>
     </section>
@@ -484,7 +491,7 @@
           <button id="discord-host" class="button button-primary" type="button" disabled>Start hosting</button>
         </div>
         <p class="feedback" id="discord-status" role="status">Offline. Start hosting before using the bot in Discord.</p>
-        <p class="device-note">When the bot is online, enter a voice channel and use /join. Each speaker chooses /voice-consent → Live transcription only. Use /leave to disconnect. Soulbot must stay running on this PC.</p>
+        <p class="device-note">When the bot is online, enter a voice channel and use /join. Each new participant receives one consent prompt in the voice chat. Accept or use /consent to grant transcription, local conversation memory/archive and configured cloud text; /consent off revokes. Use /leave to disconnect. Soulbot must stay running on this PC.</p>
         <details id="discord-transport" class="privacy-controls" hidden>
           <summary>Voice connection diagnostics</summary>
           <p class="device-note">Aggregate transport counters only. No account IDs, audio or transcripts are stored here.</p>

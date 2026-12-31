@@ -331,14 +331,17 @@ struct LocalText(SharedPersona);
 #[async_trait::async_trait]
 impl ReplyEngine for LocalText {
     async fn respond(&self, ask: Ask) -> Option<String> {
+        self.respond_scoped(ask,Arc::new(||false)).await
+    }
+    async fn respond_scoped(&self,ask:Ask,allow_cloud:Arc<dyn Fn()->bool+Send+Sync>)->Option<String>{
         let host=current(&self.0)?;
         let live=Arc::clone(&host.voice.live);
         let cancel=Interrupt(Arc::new(AtomicBool::new(false)));
         let signal=Arc::clone(&cancel.0);
-        let reply=tokio::task::spawn_blocking(move||host.voice.runtime.reply(&[
+        let reply=tokio::task::spawn_blocking(move||host.voice.runtime.discord_reply_stream(&[
             ChatMessage {role:"system",content:host.voice.config.soul.chars().take(8000).collect()},
             ChatMessage {role:"user",content:ask.prompt.chars().take(8000).collect()},
-        ],&signal));
+        ],&signal,&||host.voice.live.load(Ordering::Acquire)&&allow_cloud(),&mut |_|Ok(())));
         let result=tokio::select!{
             biased;
             _=async{while live.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(20)).await;}}=>return None,
@@ -347,7 +350,7 @@ impl ReplyEngine for LocalText {
         if live.load(Ordering::Acquire){result}else{None}
     }
 }
-struct LocalMemory(SharedPersona);
+struct LocalMemory(SharedPersona,Option<PathBuf>);
 #[async_trait::async_trait]
 impl MemoryGateway for LocalMemory {
     async fn execute(&self,c:PrivateContext,r:MemoryRequest)->MemoryReply {
@@ -365,6 +368,17 @@ impl MemoryGateway for LocalMemory {
         let result=host.memory.set_contact_enabled(id,enabled).await;
         host.voice.live.load(Ordering::Acquire).then_some(result).flatten()
     }
+    async fn revoke_linked_voice_memory(&self,guild:u64,speaker:u64)->bool{
+        let Some(path)=self.1.clone()else{return false;};
+        tokio::task::spawn_blocking(move||{
+            if !path.exists(){return true;}
+            soulbot_core::character_memory::CharacterMemory::open(&path).and_then(|mut db|db.revoke_linked_voice(speaker,guild)).is_ok()
+        }).await.unwrap_or(false)
+    }
+    async fn clear_voice_archive(&self,guild:u64,speaker:u64)->bool{
+        let Some(host)=current(&self.0)else{return false;};
+        host.memory.clear_voice_archive(guild,speaker).await
+    }
     async fn remember_contact(&self,id:ContactIdentity,revision:i64)->bool{
         let Some(host)=current(&self.0) else{return false;};
         host.memory.remember_contact(id,revision).await&&host.voice.live.load(Ordering::Acquire)
@@ -379,7 +393,7 @@ async fn run(approved:HostScope,events:Arc<dyn VoiceTurnEvents>,mut stop:watch::
         result=tokio::task::spawn_blocking(native::read)=>result.map_err(|_|DiscordFailure::Internal)??,
     };
     let engine=Arc::new(LocalText(Arc::clone(&shared)));
-    let adapter=Arc::new(LocalMemory(shared));
+    let adapter=Arc::new(LocalMemory(shared,voice_consent_path.as_ref().and_then(|p|p.parent()).map(|p|p.join("character-memory.sqlite3"))));
     let (mut client,endpoint,frames)=tokio::select!{
         biased;
         _=stop.changed()=>return Ok(()),

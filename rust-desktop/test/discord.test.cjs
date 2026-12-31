@@ -116,12 +116,12 @@ test('safe Discord turn diagnostic appears without revealing raw engine text',as
 test('Talk uses joined voice, not gateway readiness; transfer drops prior captions and hides local call controls',()=>{
   const renderer=fs.readFileSync(path.join(__dirname,'..','web','renderer.js'),'utf8');
   const lifecycle=renderer.slice(renderer.indexOf('let prewarmSequence=0,discordStatus'),renderer.indexOf('function cancelCompanion()'));
-  const listeners=new Map(),output=[],stages=[];
+  const listeners=new Map(),output=[],stages=[],removed=[];
   let caption,clears=0;
   const window={addEventListener:(type,fn)=>listeners.set(type,fn)};
   const ctx=vm.createContext({window,workspaceTalk:true,api:{onDiscordCaption:fn=>{caption=fn;}},
-    clearTranscript:()=>clears++,cancelCompanion(){},prepareCompanion(){},
-    append:(...args)=>output.push(args),show:(_,stage)=>stages.push(stage)});
+    clearTranscript:()=>clears++,cancelCompanion(){},prepareCompanion(){},stopRingback(){},
+    append:(...args)=>{output.push(args);return {row:{dataset:{}},text:{textContent:args[1]}};},removeLiveEntry:entry=>removed.push(entry.text.textContent),show:(_,stage)=>stages.push(stage)});
   const status=detail=>listeners.get('soulbot:discord-status')({detail});
   vm.runInContext(lifecycle,ctx);
   const a={phase:'gatewayTaskRunning',hostingSelected:true,voiceJoined:false,personaRevision:'1'};
@@ -129,7 +129,15 @@ test('Talk uses joined voice, not gateway readiness; transfer drops prior captio
   caption({personaRevision:'1',speaker:'101',text:'not in voice'});assert.equal(output.length,0);
   status({...a,voiceJoined:true});assert.equal(stages.at(-1),'Online on Discord');
   caption({personaRevision:'1',speaker:'101',text:'Ciao'});assert.deepEqual(output.pop(),['discord','Ciao','Discord · Speaker 101']);
-  ctx.workspaceTalk=false;caption({personaRevision:'1',speaker:'101',text:'not on Talk'});assert.equal(output.length,0);
+  ctx.workspaceTalk=false;caption({personaRevision:'1',speaker:'101',text:'while away from Talk'});assert.deepEqual(output.pop(),['discord','while away from Talk','Discord · Speaker 101']);
+  caption({personaRevision:'1',speaker:'companion',role:'assistant',text:'Ciao, come va?',modelLabel:'Local · qwen'});assert.deepEqual(output.pop(),['soulbot','Ciao, come va?',undefined,'Local · qwen']);
+  const preview=(id,text,state='preview')=>caption({personaRevision:'1',speaker:'companion',role:'assistant',captionId:id,captionState:state,text,modelLabel:'Local · qwen'});
+  preview('1','Already spoken.');assert.equal(output.pop()[1],'Already spoken.');
+  preview('1','','complete');preview('1','','retract');assert.equal(removed.length,0);
+  preview('2','Not finished.');assert.equal(output.pop()[1],'Not finished.');
+  preview('2','Not finished.');assert.equal(output.length,0);
+  preview('2','','retract');assert.deepEqual(removed,['Not finished.']);
+  preview('2','','retract');assert.equal(removed.length,1);
   ctx.workspaceTalk=true;assert.equal(stages.at(-1),'Online on Discord');
   status({...a,voiceJoined:true,switchingCompanion:true,personaRevision:'2'});
   assert.equal(stages.at(-1),'Switching Companion…');
@@ -140,7 +148,7 @@ test('Talk uses joined voice, not gateway readiness; transfer drops prior captio
   status({...a,voiceJoined:false,personaRevision:'2'});assert.match(stages.at(-1),/use \/join/);assert.ok(clears>=4);
   assert.match(renderer,/ui\.talk\.hidden=!!discord;/);
   assert.match(renderer,/ui\['mute-mic'\]\.hidden=!!discord;/);
-  assert.match(renderer,/async function start\(\) \{\r?\n  if \(discordPresentation\(\)/);
+  assert.match(renderer,/async function start\(\) \{\n  if \(discordPresentation\(\)/);
 });
 test('native transfer is restricted to actual active selection, not profile edits or tab navigation',()=>{
   const main=fs.readFileSync(path.join(__dirname,'..','src','main.rs'),'utf8');

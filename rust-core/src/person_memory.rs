@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::{path::Path, time::Duration};
 
 const MAX_ALIASES: i64 = 16;
+const MAX_HOST_NAMES:i64=8;
 const MAX_FACTS: i64 = 4096;
 const PORTABLE_FACTS:usize=64;
 #[path="person_tiers.rs"] mod tiers;
@@ -66,6 +67,11 @@ impl AliasKind {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alias { pub kind: AliasKind, pub value: String }
+/// OS-provided identity metadata, not an owner-reviewed alias or legal name.
+/// Kept separately so it is never exported as portable aliases or silently
+/// included in normal model prompts.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct HostDisplayName {pub value:String,pub current:bool,pub observed_at_ms:i64}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FactKind { Preference, Project, CommunicationStyle, OtherReviewed }
@@ -143,11 +149,13 @@ pub struct PersonRecall {
     key: Key,
     revision:i64,
     aliases:Vec<Alias>,
+    host_names:Vec<HostDisplayName>,
     facts:Vec<Fact>,
 }
 impl PersonRecall {
     pub fn person(&self)->PersonId{self.key.person}
     pub fn aliases(&self)->&[Alias]{&self.aliases}
+    pub fn host_display_names(&self)->&[HostDisplayName]{&self.host_names}
     pub fn facts(&self)->&[Fact]{&self.facts}
 }
 
@@ -191,6 +199,18 @@ impl PersonMemory {
                 PRIMARY KEY(character,principal,scope,kind,alias),
                 FOREIGN KEY(character,principal,scope) REFERENCES person_memory_profiles(character,principal,scope) ON DELETE CASCADE
              ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS person_memory_alias_order(
+                character TEXT NOT NULL,principal TEXT NOT NULL,scope TEXT NOT NULL,kind TEXT NOT NULL,alias TEXT NOT NULL,
+                confirmed_revision INTEGER NOT NULL,
+                PRIMARY KEY(character,principal,scope,kind,alias),
+                FOREIGN KEY(character,principal,scope,kind,alias) REFERENCES person_memory_aliases(character,principal,scope,kind,alias) ON DELETE CASCADE
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS person_memory_host_names(
+                character TEXT NOT NULL, principal TEXT NOT NULL CHECK(principal='desktop-owner'), scope TEXT NOT NULL CHECK(scope='desktop'),
+                value TEXT NOT NULL,current INTEGER NOT NULL CHECK(current IN (0,1)),observed_at_ms INTEGER NOT NULL,observed_revision INTEGER NOT NULL,
+                PRIMARY KEY(character,principal,scope,value),
+                FOREIGN KEY(character,principal,scope) REFERENCES person_memory_profiles(character,principal,scope) ON DELETE CASCADE
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS person_memory_facts(
                 character TEXT NOT NULL, principal TEXT NOT NULL, scope TEXT NOT NULL,
                 kind TEXT NOT NULL CHECK(kind IN ('preference','project','communication','reviewed')),
@@ -224,6 +244,7 @@ impl PersonMemory {
             params![k.character,k.principal,k.scope,enabled])?;
         if !enabled{
             tx.execute("DELETE FROM person_memory_aliases WHERE character=?1 AND principal=?2 AND scope=?3",params![k.character,k.principal,k.scope])?;
+            tx.execute("DELETE FROM person_memory_host_names WHERE character=?1 AND principal=?2 AND scope=?3",params![k.character,k.principal,k.scope])?;
             tx.execute("DELETE FROM person_memory_facts WHERE character=?1 AND principal=?2 AND scope=?3",params![k.character,k.principal,k.scope])?;
         }
         tx.commit()?;Ok(())
@@ -243,6 +264,25 @@ impl PersonMemory {
         db.execute("UPDATE person_memory_profiles SET revision=revision+1 WHERE character=?1 AND principal=?2 AND scope=?3",
             params![k.character,k.principal,k.scope])?;Ok(())
     }
+    /// Native local OS observation only. No account lookup or merge by name.
+    /// A rename moves the old display label into bounded historical metadata;
+    /// repeated observation of an unchanged label does not invalidate recall.
+    /// Manual alias/export APIs do not include these host-derived labels.
+    pub fn observe_host_display_name(&mut self,character:&str,delivery:Delivery,scope:Scope,value:&str)->Result<bool,MemoryError>{
+        let k=key(character,delivery,scope)?;
+        if k.person!=PersonId::LocalOwner{return Err(MemoryError::Unavailable);}
+        if !valid_text(value,MAX_ALIAS_BYTES)||value.contains('@')||value.chars().any(|c|matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')){return Err(MemoryError::InvalidInput);}
+        let tx=self.db.transaction()?;let revision=Self::revision(&tx,&k)?;
+        let same:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM person_memory_host_names WHERE character=?1 AND principal=?2 AND scope=?3 AND value=?4 AND current=1)",params![k.character,k.principal,k.scope,value],|row|row.get(0))?;
+        if same{return Ok(false);}
+        // Keep real observation time and use the revision for order even if
+        // two observations share a second or the system clock changes.
+        let now:i64=tx.query_row("SELECT unixepoch()*1000",[],|row|row.get(0))?;
+        tx.execute("UPDATE person_memory_host_names SET current=0 WHERE character=?1 AND principal=?2 AND scope=?3 AND current=1",params![k.character,k.principal,k.scope])?;
+        tx.execute("INSERT INTO person_memory_host_names(character,principal,scope,value,current,observed_at_ms,observed_revision) VALUES(?1,?2,?3,?4,1,?5,?6) ON CONFLICT(character,principal,scope,value) DO UPDATE SET current=1,observed_at_ms=excluded.observed_at_ms,observed_revision=excluded.observed_revision",params![k.character,k.principal,k.scope,value,now,revision+1])?;
+        tx.execute("DELETE FROM person_memory_host_names WHERE character=?1 AND principal=?2 AND scope=?3 AND value IN (SELECT value FROM person_memory_host_names WHERE character=?1 AND principal=?2 AND scope=?3 ORDER BY current DESC,observed_revision DESC,value LIMIT -1 OFFSET ?4)",params![k.character,k.principal,k.scope,MAX_HOST_NAMES])?;
+        Self::bump(&tx,&k)?;tx.commit()?;Ok(true)
+    }
     /// Adds a reviewed alias without looking for matching labels elsewhere.
     /// Identical nicknames can belong to different accounts; no global lookup
     /// or auto-merge function exists.
@@ -250,7 +290,7 @@ impl PersonMemory {
         let k=key(character,delivery,scope)?;
         if !valid_text(value,MAX_ALIAS_BYTES){return Err(MemoryError::InvalidInput);}
         let tx=self.db.transaction()?;
-        Self::revision(&tx,&k)?;
+        let revision=Self::revision(&tx,&k)?;
         let exists:bool=tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM person_memory_aliases WHERE character=?1 AND principal=?2 AND scope=?3 AND kind=?4 AND alias=?5)",
             params![k.character,k.principal,k.scope,kind.db(),value],|r|r.get(0))?;
@@ -260,6 +300,10 @@ impl PersonMemory {
             if count>=MAX_ALIASES{return Err(MemoryError::Capacity);}
             tx.execute("INSERT INTO person_memory_aliases(character,principal,scope,kind,alias) VALUES(?1,?2,?3,?4,?5)",
                 params![k.character,k.principal,k.scope,kind.db(),value])?;
+        }
+        let current:Option<String>=tx.query_row("SELECT a.alias FROM person_memory_aliases a LEFT JOIN person_memory_alias_order o USING(character,principal,scope,kind,alias) WHERE a.character=?1 AND a.principal=?2 AND a.scope=?3 AND a.kind=?4 ORDER BY coalesce(o.confirmed_revision,0) DESC,a.alias LIMIT 1",params![k.character,k.principal,k.scope,kind.db()],|row|row.get(0)).optional()?;
+        if !exists||current.as_deref()!=Some(value){
+            tx.execute("INSERT INTO person_memory_alias_order(character,principal,scope,kind,alias,confirmed_revision) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(character,principal,scope,kind,alias) DO UPDATE SET confirmed_revision=excluded.confirmed_revision",params![k.character,k.principal,k.scope,kind.db(),value,revision+1])?;
             Self::bump(&tx,&k)?;
         }
         tx.commit()?;Ok(())
@@ -287,9 +331,12 @@ impl PersonMemory {
         let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if tx.execute("INSERT INTO person_memory_profiles(character,principal,scope,enabled,auto_learning,revision) VALUES(?1,?2,?3,1,1,1) ON CONFLICT DO NOTHING",
             params![k.character,k.principal,k.scope])?!=1{return Err(MemoryError::InvalidInput);}
-        for alias in aliases{
+        for (index,alias) in aliases.iter().enumerate(){
             tx.execute("INSERT INTO person_memory_aliases(character,principal,scope,kind,alias) VALUES(?1,?2,?3,?4,?5)",
                 params![k.character,k.principal,k.scope,alias.kind.db(),alias.value])?;
+            // Portable list ordering preserves the selected alias without
+            // fabricating a confirmation timestamp or outranking new edits.
+            tx.execute("INSERT INTO person_memory_alias_order(character,principal,scope,kind,alias,confirmed_revision) VALUES(?1,?2,?3,?4,?5,?6)",params![k.character,k.principal,k.scope,alias.kind.db(),alias.value,-(index as i64)])?;
         }
         for fact in facts{
             tx.execute("INSERT INTO person_memory_facts(character,principal,scope,kind,label,summary,source,evidence,confidence) VALUES(?1,?2,?3,?4,?5,?6,'subject-reviewed','reviewed',0)",
@@ -369,11 +416,9 @@ impl PersonMemory {
             params![k.character,k.principal,k.scope],|r|r.get(0))?;
         if !enabled{return Ok(false)}
         let Some((kind,value))=safe_direct_alias(statement)else{return Ok(false)};
-        let exists:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM person_memory_aliases WHERE character=?1 AND principal=?2 AND scope=?3 AND kind=?4 AND alias=?5)",
-            params![k.character,k.principal,k.scope,kind.db(),value],|r|r.get(0))?;
-        if exists{return Ok(false)}
+        let before=Self::revision(&self.db,&k)?;
         self.add_alias(character,delivery,Scope::DesktopOnly,kind,value)?;
-        Ok(true)
+        Ok(Self::revision(&self.db,&k)?!=before)
     }
     /// Model supplies only bounded category/label/summary, with no subject field.
     /// The trusted adapter must confirm this came from the local owner's own
@@ -407,6 +452,7 @@ impl PersonMemory {
         let tx=self.db.transaction()?;Self::revision(&tx,&k)?;
         tx.execute("DELETE FROM person_memory_aliases WHERE character=?1 AND principal=?2 AND scope=?3",
             params![k.character,k.principal,k.scope])?;
+        tx.execute("DELETE FROM person_memory_host_names WHERE character=?1 AND principal=?2 AND scope=?3",params![k.character,k.principal,k.scope])?;
         tx.execute("DELETE FROM person_memory_facts WHERE character=?1 AND principal=?2 AND scope=?3",
             params![k.character,k.principal,k.scope])?;
         Self::bump(&tx,&k)?;tx.commit()?;Ok(())
@@ -429,10 +475,15 @@ impl PersonMemory {
         let revision=Self::revision(&tx,&k)?;
         let now=tx.query_row("SELECT unixepoch()*1000",[],|r|r.get(0))?;tiers::compact(&tx,&k,now)?;
         let record={
-        let mut stmt=tx.prepare("SELECT kind,alias FROM person_memory_aliases WHERE character=?1 AND principal=?2 AND scope=?3 ORDER BY kind,alias LIMIT 16")?;
+        let mut stmt=tx.prepare("SELECT a.kind,a.alias FROM person_memory_aliases a LEFT JOIN person_memory_alias_order o USING(character,principal,scope,kind,alias) WHERE a.character=?1 AND a.principal=?2 AND a.scope=?3 ORDER BY CASE a.kind WHEN 'preferred' THEN 0 WHEN 'nickname' THEN 1 ELSE 2 END,coalesce(o.confirmed_revision,0) DESC,a.alias LIMIT 16")?;
         let mut aliases=Vec::new();
         for row in stmt.query_map(params![k.character,k.principal,k.scope],|r|Ok((r.get::<_,String>(0)?,r.get(1)?)))? {
             let (kind,value)=row?;aliases.push(Alias{kind:AliasKind::parse(&kind)?,value});
+        }
+        let mut host_names=Vec::new();
+        if k.person==PersonId::LocalOwner{
+            let mut names=tx.prepare("SELECT value,current,observed_at_ms FROM person_memory_host_names WHERE character=?1 AND principal=?2 AND scope=?3 ORDER BY current DESC,observed_revision DESC,value LIMIT ?4")?;
+            for row in names.query_map(params![k.character,k.principal,k.scope,MAX_HOST_NAMES],|r|Ok(HostDisplayName{value:r.get(0)?,current:r.get(1)?,observed_at_ms:r.get(2)?}))?{host_names.push(row?);}
         }
         let mut stmt=tx.prepare("SELECT f.kind,f.label,f.summary,f.source,f.evidence,f.confidence,
             EXISTS(SELECT 1 FROM person_memory_import_origins o WHERE o.character=f.character AND o.principal=f.principal AND o.scope=f.scope AND o.kind=f.kind AND o.label=f.label)
@@ -446,7 +497,7 @@ impl PersonMemory {
         }
         drop(stmt);
         if let Some(request)=request{facts=tiers::select(facts,request);tiers::promote(&tx,&k,&facts,now)?;}
-        PersonRecall{key:k,revision,aliases,facts}
+        PersonRecall{key:k,revision,aliases,host_names,facts}
         };tx.commit()?;Ok(record)
     }
     /// Recheck before delivering generated results. Shared delivery, changed
@@ -495,6 +546,36 @@ mod tests {
     fn store()->PersonMemory{PersonMemory::initialize(Connection::open_in_memory().unwrap()).unwrap()}
     fn discord(account:u64,guild:u64,channel:u64)->Delivery{Delivery::DiscordEphemeral{account,guild,channel}}
     fn preference<'a>(label:&'a str,summary:&'a str)->ApprovedFact<'a>{ApprovedFact{kind:FactKind::Preference,label,summary}}
+
+    #[test]
+    fn host_display_names_stay_local_bounded_and_keep_manual_aliases_and_latest_primary(){
+        let mut db=store();let owner=Delivery::DesktopPrivate;let scope=Scope::DesktopOnly;
+        assert!(db.observe_host_display_name("souly",owner,scope,"Denis Faraci").is_err());
+        db.set_enabled("souly",owner,scope,true).unwrap();
+        assert!(db.observe_host_display_name("souly",owner,scope,"Denis Faraci").unwrap());
+        let current=db.recall("souly",owner,scope).unwrap();assert_eq!(current.person(),PersonId::LocalOwner);
+        assert!(current.aliases().is_empty());assert_eq!(current.host_display_names()[0].value,"Denis Faraci");
+        assert!(!db.observe_host_display_name("souly",owner,scope,"Denis Faraci").unwrap());assert!(db.still_authorized(&current,"souly",owner,scope));
+        db.add_alias("souly",owner,scope,AliasKind::PreferredName,"Denis").unwrap();
+        db.add_alias("souly",owner,scope,AliasKind::PreferredName,"Zeno").unwrap();
+        db.add_alias("souly",owner,scope,AliasKind::Nickname,"Voyder").unwrap();
+        assert_eq!(db.recall("souly",owner,scope).unwrap().aliases()[0].value,"Zeno");
+        db.add_alias("souly",owner,scope,AliasKind::PreferredName,"Denis").unwrap();
+        assert_eq!(db.recall("souly",owner,scope).unwrap().aliases()[0].value,"Denis");
+        db.observe_host_display_name("souly",owner,scope,"New Display Name").unwrap();
+        let record=db.recall("souly",owner,scope).unwrap();assert_eq!(record.aliases().len(),3);assert_eq!(record.aliases()[0].value,"Denis");
+        assert_eq!(record.host_display_names().iter().map(|name|(name.value.as_str(),name.current)).collect::<Vec<_>>(),vec![("New Display Name",true),("Denis Faraci",false)]);
+        for name in ["Other A","Other B","Other C","Other D","Other E","Other F","Other G","Other H"]{db.observe_host_display_name("souly",owner,scope,name).unwrap();}
+        let record=db.recall("souly",owner,scope).unwrap();assert_eq!(record.host_display_names().len(),8);assert_eq!(record.host_display_names()[0].value,"Other H");
+        for user in [discord(7,1,1),discord(8,1,1)]{
+            db.set_enabled("souly",user,Scope::PortablePersonal,true).unwrap();db.add_alias("souly",user,Scope::PortablePersonal,AliasKind::DisplayName,"Denis").unwrap();
+            assert!(db.observe_host_display_name("souly",user,Scope::PortablePersonal,"Denis").is_err());
+            assert!(db.recall("souly",user,Scope::PortablePersonal).unwrap().host_display_names().is_empty());
+        }
+        db.clear("souly",owner,scope).unwrap();assert!(db.recall("souly",owner,scope).unwrap().host_display_names().is_empty());
+        db.observe_host_display_name("souly",owner,scope,"Denis Faraci").unwrap();db.set_enabled("souly",owner,scope,false).unwrap();
+        assert!(db.observe_host_display_name("souly",owner,scope,"Denis Faraci").is_err());db.set_enabled("souly",owner,scope,true).unwrap();assert!(db.recall("souly",owner,scope).unwrap().host_display_names().is_empty());
+    }
 
     #[test]
     fn person_tiers_keep_identity_aliases_manual_facts_and_recall_old_topics_only_relevantly(){

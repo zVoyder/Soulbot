@@ -13,6 +13,33 @@
   const openLinks=[['primary',byId('memory-open-primary')],['secondary',byId('memory-open-secondary')],['people',byId('memory-open-people')]];
   const manage=byId('memory-manage');
   let current=null, working=false, seq=0, editing=null, personCount=0;
+  let linkButton=null,linkDetail=null,linkReview=null,linkReviewText=null;
+  function renderLink(available,enabled){
+    if(!available||!Object.hasOwn(current,'linkedDiscord')||typeof api.memoryLinkDiscord!=='function'){
+      if(linkButton){linkButton.hidden=true;linkDetail.hidden=true;linkReview.hidden=true;linkReviewText.textContent="";}return;
+    }
+    if(!linkButton){
+      linkDetail=document.createElement('p');linkDetail.className='muted';
+      linkButton=document.createElement('button');linkButton.type='button';linkButton.className='button button-secondary button-small';
+      linkReview=document.createElement('details');
+      const heading=document.createElement('summary');heading.textContent='Review linked Discord recall';
+      linkReviewText=document.createElement('p');linkReviewText.style&&(linkReviewText.style.whiteSpace='pre-wrap');
+      linkReview.append(heading,linkReviewText);panel.append(linkDetail,linkButton,linkReview);
+      linkButton.addEventListener('click',()=>{
+        if(!current||linkButton.disabled)return;
+        const linked=!!current.linkedDiscord;
+        const prompt=linked?'Unlink Discord from this companion? Shared voice extracts will be erased, separate private Discord notes stay in their scope.':'Link the verified owner of your configured Discord bot to this companion? Relevant private Soulbot memories can be recalled in a private Discord request or consented one-person voice room. Your authorized portable Discord notes and solo voice extracts can also be recalled in desktop Talk. Relevant memory may go to the configured cloud LLM when enabled and consent permits. Room-only notes and other people’s memory are never shared; group chat never receives private memory.';
+        if(window.confirm?.(prompt)!==true)return;
+        void action(id=>api.memoryLinkDiscord({personaId:id,linked:!linked}),linked?'Discord unlinked.':'Verified Discord owner linked.');
+      });
+    }
+    linkButton.hidden=false;linkDetail.hidden=false;
+    linkButton.textContent=current.linkedDiscord?'Unlink Discord memory':'Link my Discord memory';
+    linkButton.disabled=working||(!enabled&&!current.linkedDiscord);
+    linkReview.hidden=!current.linkedDiscord;
+    linkReviewText.textContent=current.linkedContext||'No linked Discord memories yet.';
+    linkDetail.textContent=current.linkedDiscord?'Discord account linked. Shared recall is private; voice requires consent and a solo room.':'Link your verified bot owner to recall memories across Soulbot and Discord.';
+  }
   const validLabel=/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
   function notice(text, error=false){message.textContent=text;message.dataset.error=String(error);}
   function errorText(error){
@@ -48,6 +75,7 @@
     consent.textContent=enabled?'Disable Memory and delete saved memories':'Enable Memory';
     consent.disabled=!available||working;
     for(const [,button] of openLinks){if(button)button.disabled=!enabled||working||typeof api.memoryOpenView!=='function';}
+    renderLink(available,enabled);
     clear.disabled=!available||working||(legacyEditor?!notes.length&&!personCount&&!conversations.length:!enabled&&!notes.length&&!conversations.length)||typeof api.memoryClear!=='function';
     if(!legacyEditor)return;
     for(const field of [label,summary,save,cancel])field.disabled=!enabled||working;
@@ -130,7 +158,7 @@
   consent.addEventListener('click',()=>{
     if(!current)return;
     const enable=!current.enabled;
-    if(!enable&&window.confirm?.('Turn off Memory and permanently delete this companion’s local notes and conversation summaries?')!==true)return;
+    if(!enable&&window.confirm?.('Turn off Memory and permanently delete this companion’s local notes and conversation summaries? This also erases shared voice extracts and unlinks Discord.')!==true)return;
     void action(id=>api.memoryConsent({personaId:id,enabled:enable}),enable
       ?'Memory is enabled.'
       :'Memory is off and this companion’s local notes and summaries were deleted.');
@@ -146,7 +174,7 @@
   cancel?.addEventListener('click',()=>{cleanDraft();render();notice('');});
   clear.addEventListener('click',()=>{
     if(!current||clear.disabled)return;
-    if(window.confirm?.('Delete all Memory for this companion, including conversation summaries, manual notes, aliases and learned facts? History and other companions will not change.')!==true)return;
+    if(window.confirm?.('Delete all Memory for this companion, including conversation summaries, manual notes, aliases and learned facts, as well as any linked Discord portable notes and shared voice extracts? History, room-only notes and other people or companions will not change.')!==true)return;
     void action(id=>api.memoryClear({personaId:id}),'Memory cleared for this companion.');
   });
   window.addEventListener('soulbot:character-editor-changed',()=>{

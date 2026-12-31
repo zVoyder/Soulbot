@@ -110,6 +110,7 @@ impl Library {
                 if matches!(id.as_str(),NATIVE_TTS_PACK|NATIVE_BASE_PACK|LLAMA_CLONE_PACK|LINNET_PACK){return Err("Choose a voice preset instead of an engine package.".into())}
                 if id==NATIVE_ASR_PACK&&!self.native_asr_enabled(){return Err("This release has no verified native Qwen ASR engine.".into())}
         if id==LLAMA_CLONE_PACK&&!self.llama_clone_enabled(){return Err("This release has no qualified llama.cpp cloning engine.".into())}
+                if kind==ModelKind::Llm&&soulbot_core::ollama::selected_model(id).is_some(){continue;}
                 let qwen=match kind{
                     ModelKind::Stt=>Choice::lookup(id,SpeechKind::Asr).is_some(),
                     ModelKind::Tts=>Choice::lookup(id,SpeechKind::Tts).is_some(),
@@ -146,6 +147,7 @@ impl Library {
                     continue;
                 }
                 if id.as_str()==Choice::clone_base().id().as_str(){return Err("Create or choose an actual cloned voice in Voice Studio.".into())}
+                if kind==ModelKind::Llm&&soulbot_core::ollama::selected_model(id).is_some(){continue;}
                 let qwen = match kind {
                     ModelKind::Stt => Choice::lookup(id, SpeechKind::Asr),
                     ModelKind::Tts => Choice::lookup(id, SpeechKind::Tts),
@@ -180,6 +182,17 @@ impl Library {
                 items.extend(voices.into_iter().map(|v|ModelView{id:v.id,kind:"tts",title:format!("{} · Local cloned voice",v.name),
                     license:"Private local voice".into(),bytes:0,status:"installed",received_bytes:None,message:None,routing_preset:None,languages:Vec::new()}));
             }
+        }
+        let ollama=soulbot_core::ollama::models();
+        let info=match ollama.as_ref(){Ok(models) if !models.is_empty()=>"Local Ollama is connected. Select any installed Ollama model below.",
+            Ok(_)=>"Ollama connected. Add a local model in Ollama, then refresh Packages.",
+            Err(_)=>"Install/start Ollama from ollama.com/download, add a local model, then refresh Packages."};
+        items.push(ModelView{id:"ollama-engine".into(),kind:"llm",title:"Ollama · local engine".into(),
+            license:"Managed externally".into(),bytes:0,status:"external",received_bytes:None,message:Some(info.into()),routing_preset:None,languages:Vec::new()});
+        if let Ok(models)=ollama{
+            items.extend(models.into_iter().map(|model|ModelView{id:model.id(),kind:"llm",title:format!("Ollama · {}",model.name),
+                license:"Managed by local Ollama".into(),bytes:model.bytes,status:"installed",received_bytes:None,
+                message:Some("Local Ollama model; installation and removal are managed by Ollama.".into()),routing_preset:None,languages:Vec::new()}));
         }
         items
     }

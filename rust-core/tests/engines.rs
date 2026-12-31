@@ -47,11 +47,16 @@ test "$5" = -l
 test "$6" = it
 test "$7" = -otxt
 test "$8" = -of
+if test "$#" -gt 11; then
+ test "${12}" = --prompt
+ test "${13}" = 'Souly Rossi, Denis'
+fi
 printf 'Ciao Soulbot!\n' > "$9.txt"
 "#);
  let cancel=AtomicBool::new(false);
  let config=WhisperConfig{executable:whisper,model,language:Some("it".into())};
  assert_eq!(config.transcribe(&wave(),&cancel).unwrap(),"Ciao Soulbot!");
+ assert_eq!(config.transcribe_with_hints(&wave(),&["Souly Rossi".into(),"Denis".into(),"@everyone".into()],&cancel).unwrap(),"Ciao Soulbot!");
 
  let model=f.write("voice model.onnx",wave());
  f.write("voice model.onnx.json",b"{}");
@@ -317,4 +322,252 @@ http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),Handler).serve_forever()
  }).unwrap();
  assert_eq!(pcm,vec![0x11;9600]);
  assert!(!runtime.is_accelerated());
+}
+
+#[cfg(feature="native-http")]
+#[test]
+fn native_asr_name_context_is_local_multipart_and_language_unchanged(){
+    use soulbot_core::engines::{LlamaRuntime,LlamaConfig};
+    let f=Fixture::new();let model=f.write("asr.gguf",b"fixture");let projector=f.write("asr-mmproj.gguf",b"fixture");
+    let executable=f.executable("fake-asr-hints",r#"#!/usr/bin/env python3
+import http.server,json,sys
+args=sys.argv[1:]
+def arg(k): return args[args.index(k)+1]
+with open(arg('--api-key-file')) as f: token=f.read().strip()
+class H(http.server.BaseHTTPRequestHandler):
+ def out(self,d):
+  raw=json.dumps(d).encode();self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+ def do_GET(self):self.out({'data':[{'id':arg('--alias')}]})
+ def do_POST(self):
+  assert self.path=='/v1/audio/transcriptions'
+  assert self.headers['Authorization']=='Bearer '+token
+  payload=self.rfile.read(int(self.headers['Content-Length']))
+  assert b'name="language"\r\n\r\nit' in payload
+  assert b'name="prompt"\r\n\r\nSouly Rossi, Denis' in payload
+  assert b'@everyone' not in payload
+  self.out({'text':'language Italian<asr_text>Souly, mi senti?'})
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),H).serve_forever()
+"#);
+    let runtime=LlamaRuntime::new_audio(LlamaConfig{executable,accelerated_executable:None,model,model_id:"asr-fixture".into(),context_size:None,thinking:false},projector).unwrap();
+    let result=runtime.transcribe_audio_with_hints(&wave(),Some("it"),&["Souly Rossi".into(),"Denis".into(),"@everyone".into()],&AtomicBool::new(false)).unwrap();
+    assert_eq!(result,"Souly, mi senti?");
+}
+
+#[cfg(feature="native-http")]
+#[test]
+fn synthetic_gpu_warmup_is_bounded_and_once_per_resident_process(){
+    use soulbot_core::{ChatMessage,engines::{LlamaRuntime,LlamaConfig}};
+    let f=Fixture::new();
+    let model=f.write("prime.gguf",b"fixture");
+    let script=r#"#!/usr/bin/env python3
+import http.server,json,sys
+from pathlib import Path
+args=sys.argv[1:]
+def arg(k): return args[args.index(k)+1]
+marker=Path(arg('--model')).parent/'prime-count'
+class H(http.server.BaseHTTPRequestHandler):
+ def out(self,d):
+  raw=json.dumps(d).encode();self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+ def do_GET(self):self.out({'data':[{'id':arg('--alias')}]})
+ def do_POST(self):
+  assert self.path=='/v1/chat/completions'
+  p=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  if p['messages'][0]['content'].startswith('Local engine warm-up only.'):
+   assert '--n-gpu-layers' in args and p['max_tokens']==3 and p['stream'] is False
+   assert p['cache_prompt'] is False and p['chat_template_kwargs']['enable_thinking'] is False
+   assert len(p['messages'])==1 and len(p['messages'][0]['content'])<1200
+   with marker.open('a') as f:f.write('synthetic\n')
+   self.out({'choices':[{'message':{'content':'not a user reply'}}]})
+  else:
+   assert p['messages'][0]['content']=='Synthetic QA actual turn'
+   with marker.open('a') as f:f.write('real\n')
+   self.out({'choices':[{'message':{'content':'valid'}}]})
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),H).serve_forever()
+"#;
+    let exe=f.executable("fake-prime",script);
+    let cancel=AtomicBool::new(false);
+    let make=|accelerated:bool,thinking:bool|LlamaRuntime::new(LlamaConfig{executable:exe.clone(),accelerated_executable:accelerated.then(||exe.clone()),model:model.clone(),model_id:"prime-fixture".into(),context_size:None,thinking}).unwrap();
+    let marker=f.0.join("prime-count");
+    let gpu=make(true,false);gpu.warm(&cancel).unwrap();
+    assert!(!marker.exists(),"ordinary load-only warmup must not infer");
+    gpu.warm_inference(None,&cancel).unwrap();gpu.warm_inference(None,&cancel).unwrap();
+    assert_eq!(fs::read_to_string(&marker).unwrap(),"synthetic\n");
+    let msg=[ChatMessage{role:"user",content:"Synthetic QA actual turn".into()}];
+    assert_eq!(gpu.reply(&msg,&cancel).unwrap(),"valid");
+    gpu.warm_inference(None,&cancel).unwrap();drop(gpu);
+    assert_eq!(fs::read_to_string(&marker).unwrap(),"synthetic\nreal\n");
+    let cpu=make(false,false);cpu.warm_inference(None,&cancel).unwrap();drop(cpu);
+    let thinking=make(true,true);thinking.warm_inference(None,&cancel).unwrap();drop(thinking);
+    assert_eq!(fs::read_to_string(&marker).unwrap(),"synthetic\nreal\n");
+    let already_used=make(true,false);assert_eq!(already_used.reply(&msg,&cancel).unwrap(),"valid");
+    already_used.warm_inference(None,&cancel).unwrap();drop(already_used);
+    assert_eq!(fs::read_to_string(&marker).unwrap(),"synthetic\nreal\nreal\n");
+}
+
+#[cfg(feature="native-http")]
+#[test]
+fn native_asr_warmup_uses_only_short_generated_pcm_and_cancels(){
+    use soulbot_core::engines::{LlamaRuntime,LlamaConfig};
+    use std::sync::Arc;
+    let f=Fixture::new();
+    let model=f.write("prime-asr.gguf",b"fixture");
+    let projector=f.write("prime-mmproj.gguf",b"fixture");
+    let marker=f.0.join("asr-primer");
+    let exe=f.executable("fake-prime-asr",r#"#!/usr/bin/env python3
+import http.server,json,sys,struct,time,os
+from pathlib import Path
+args=sys.argv[1:]
+def arg(k): return args[args.index(k)+1]
+marker=Path(arg('--model')).parent/'asr-primer'
+class H(http.server.BaseHTTPRequestHandler):
+ def out(self,d):
+  raw=json.dumps(d).encode();self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+ def do_GET(self):self.out({'data':[{'id':arg('--alias')}]})
+ def do_POST(self):
+  assert self.path=='/v1/audio/transcriptions'
+  p=self.rfile.read(int(self.headers['Content-Length']))
+  assert b'filename="synthetic.wav"' in p and b'name="language"\r\n\r\nit' in p
+  start=p.index(b'RIFF');wav=p[start:start+44+15360*2]
+  assert struct.unpack_from('<I',wav,24)==(16000,) and struct.unpack_from('<I',wav,40)==(15360*2,)
+  assert struct.unpack_from('<H',wav,22)==(1,) and struct.unpack_from('<H',wav,34)==(16,)
+  assert any(wav[44:]) and len(wav)==44+15360*2
+  with marker.open('a') as f:f.write(str(os.getpid())+'\n')
+  if arg('--alias')=='cancel-prime':time.sleep(30)
+  self.out({'text':'discard this synthetic result'})
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),H).serve_forever()
+"#);
+    let make=|id:&str|LlamaRuntime::new_audio(LlamaConfig{executable:exe.clone(),accelerated_executable:Some(exe.clone()),model:model.clone(),model_id:id.into(),context_size:None,thinking:false},projector.clone()).unwrap();
+    let cancel=AtomicBool::new(false);
+    let asr=make("asr-prime");asr.warm_inference(Some("it"),&cancel).unwrap();asr.warm_inference(Some("it"),&cancel).unwrap();
+    assert_eq!(fs::read_to_string(&marker).unwrap().lines().count(),1);drop(asr);
+    let asr=make("cancel-prime");let cancel=Arc::new(AtomicBool::new(false));let token=cancel.clone();let seen=marker.clone();
+    let interrupter=thread::spawn(move||{
+        let start=Instant::now();
+        while start.elapsed()<Duration::from_secs(3){
+            if fs::read_to_string(&seen).ok().is_some_and(|s|s.lines().count()==2){break;}
+            thread::sleep(Duration::from_millis(10));
+        }
+        token.store(true,Ordering::Release);
+    });
+    let started=Instant::now();
+    assert!(matches!(asr.warm_inference(Some("it"),&cancel),Err(EngineError::Cancelled)));
+    interrupter.join().unwrap();assert!(started.elapsed()<Duration::from_secs(4));
+    let pid=fs::read_to_string(&marker).unwrap().lines().last().unwrap().to_owned();
+    assert!(!PathBuf::from(format!("/proc/{pid}")).exists(),"cancelled synthetic request left the exact fake child running");
+}
+
+#[cfg(feature="native-http")]
+#[test]
+fn synthetic_warmup_transport_error_restores_only_same_model(){
+    use soulbot_core::{ChatMessage,engines::{LlamaRuntime,LlamaConfig}};
+    let f=Fixture::new();
+    let model=f.write("restore.gguf",b"fixture");
+    let exe=f.executable("fake-prime-restore",r#"#!/usr/bin/env python3
+import http.server,json,sys,os,socket
+from pathlib import Path
+args=sys.argv[1:]
+def arg(k): return args[args.index(k)+1]
+base=Path(arg('--model')).parent
+with (base/'starts').open('a') as f:f.write(arg('--alias')+':'+str(os.getpid())+'\n')
+class H(http.server.BaseHTTPRequestHandler):
+ def out(self,status,d):
+  raw=json.dumps(d).encode();self.send_response(status);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+ def do_GET(self):self.out(200,{'data':[{'id':arg('--alias')}]})
+ def do_POST(self):
+  p=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  if p['messages'][0]['content'].startswith('Local engine warm-up only.'):
+   with (base/'attempts').open('a') as f:f.write(arg('--alias')+'\n')
+   if arg('--alias')=='unsupported':
+    self.out(400,{})
+   else:
+    # No response, so the client must treat the request as uncertain and
+    # safely retire just this child before restoring load-only readiness.
+    self.connection.shutdown(socket.SHUT_RDWR);self.connection.close()
+  else:self.out(200,{'choices':[{'message':{'content':str(os.getpid())}}]})
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),H).serve_forever()
+"#);
+    let cancel=AtomicBool::new(false);
+    let make=|id:&str|LlamaRuntime::new(LlamaConfig{executable:exe.clone(),accelerated_executable:Some(exe.clone()),model:model.clone(),model_id:id.into(),context_size:None,thinking:false}).unwrap();
+    let unsupported=make("unsupported");unsupported.warm_inference(None,&cancel).unwrap();
+    unsupported.warm_inference(None,&cancel).unwrap();drop(unsupported);
+    let uncertain=make("uncertain");uncertain.warm_inference(None,&cancel).unwrap();
+    uncertain.warm_inference(None,&cancel).unwrap();
+    let msg=[ChatMessage{role:"user",content:"Synthetic QA normal turn".into()}];
+    let answer=uncertain.reply(&msg,&cancel).unwrap();
+    let starts=fs::read_to_string(f.0.join("starts")).unwrap();
+    let records=starts.lines().collect::<Vec<_>>();
+    assert_eq!(records.len(),3);
+    assert!(records[0].starts_with("unsupported:") && records[1].starts_with("uncertain:") && records[2].starts_with("uncertain:"));
+    assert_ne!(records[1],records[2]);
+    assert!(records[2].ends_with(&answer));
+    let old=records[1].split(':').nth(1).unwrap();
+    assert!(!PathBuf::from(format!("/proc/{old}")).exists());
+    assert_eq!(fs::read_to_string(f.0.join("attempts")).unwrap(),"unsupported\nuncertain\n");
+}
+
+#[cfg(feature="native-http")]
+#[test]
+fn cloned_http_reblocks_without_loss_and_rejects_bad_pcm_before_emission(){
+    use soulbot_core::engines::{LlamaRuntime,LlamaConfig};
+    let f=Fixture::new();
+    let model=f.write("tts.gguf",b"fixture");
+    let projector=f.write("codec.gguf",b"fixture");
+    let source=r#"#!/usr/bin/env python3
+import http.server,json,sys,struct,os
+from pathlib import Path
+args=sys.argv[1:]
+def arg(k):return args[args.index(k)+1]
+base=Path(arg('--model')).parent
+with (base/'clone-starts').open('a') as f:f.write(Path(sys.argv[0]).name+'\n')
+class H(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  raw=json.dumps({'data':[{'id':arg('--alias')}]}).encode()
+  self.send_response(200);self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
+ def do_POST(self):
+  assert self.path=='/v1/audio/speech'
+  v=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+  if v['input']=='Repeat':
+   pcm=b''.join(struct.pack('<h',101+i)*1920 for i in [0,1,2,3,4]*3)
+  elif v['input']=='Long':
+   pcm=b''.join(struct.pack('<h',101+i)*1920 for i in range(101))
+  elif v['input']=='Tail':
+   pcm=b''.join(struct.pack('<h',101+i)*1920 for i in range(100))+struct.pack('<h',201)
+  else:
+   pcm=bytes((i%251 for i in range(9602)))
+  self.send_response(200);self.send_header('Content-Type','audio/pcm;rate=24000;encoding=signed-int;bits=16');self.send_header('Content-Length',str(len(pcm)));self.end_headers()
+  # Deliberately awkward odd packet boundaries. HTTP read boundaries are
+  # not semantic audio blocks and must not affect guard or reconstruction.
+  for i in range(0,len(pcm),1733):
+   self.wfile.write(pcm[i:i+1733]);self.wfile.flush()
+http.server.HTTPServer(('127.0.0.1',int(arg('--port'))),H).serve_forever()
+"#;
+    let cpu=f.executable("fake-cpu",source);let gpu=f.executable("fake-gpu",source);
+    let r=LlamaRuntime::new_audio(LlamaConfig{executable:cpu,accelerated_executable:Some(gpu),model,model_id:"clone-fixture".into(),context_size:Some(4096),thinking:false},projector).unwrap();
+    let mut reference=wave();let samples=3*16000*2;reference.resize(44+samples,1);
+    reference[4..8].copy_from_slice(&((36+samples) as u32).to_le_bytes());reference[40..44].copy_from_slice(&(samples as u32).to_le_bytes());
+    let cancel=AtomicBool::new(false);
+    let run=|text:&str|{
+        let mut output=Vec::new();let mut blocks=Vec::new();
+        let result=r.synthesize_clone_audio_stream(text,Some("it"),&reference,None,&cancel,&mut |part|{
+            let format=soulbot_core::validate_wave(part).unwrap();
+            assert_eq!((format.channels,format.sample_rate),(1,24000));
+            blocks.push(format.frames);output.extend_from_slice(&part[44..]);Ok(())
+        });
+        (result,output,blocks)
+    };
+    let (result,out,blocks)=run("Normal");result.unwrap();
+    let expected=(0..9602).map(|i|(i%251) as u8).collect::<Vec<_>>();
+    assert_eq!(out,expected);assert_eq!(blocks,vec![1920,1920,961]);
+    let (result,out,_)=run("Repeat");
+    assert!(matches!(result,Err(EngineError::VoiceOutput(message)) if message=="Repeated voice audio was stopped."));
+    assert!(out.len()<15*3840,"repeated rejected block escaped");
+    let (result,out,_)=run("Long");
+    assert!(matches!(result,Err(EngineError::VoiceOutput(message)) if message.contains("8080 ms generated; 8000 ms limit")));
+    assert!(out.len()<=100*3840,"overlong block escaped");
+    let (result,out,_)=run("Tail");
+    assert!(matches!(result,Err(EngineError::VoiceOutput(message)) if message.contains("8001 ms generated; 8000 ms limit")));
+    assert_eq!(out.len(),100*3840,"fractional over-limit tail escaped");
+    let (result,out,_)=run("Normal");result.unwrap();assert_eq!(out,expected);
+    assert!(fs::read_to_string(f.0.join("clone-starts")).unwrap().lines().all(|n|n=="fake-gpu"),
+        "guard rejection incorrectly replayed through CPU");
 }

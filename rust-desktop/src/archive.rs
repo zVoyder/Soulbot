@@ -167,6 +167,23 @@ impl DesktopArchive {
         db.archive_final(&ticket.scope, &caption)
             .map_err(|e| e.to_string())
     }
+    pub fn revise_final(&self,ticket:&ArchiveTicket,id:&str,original:&str,corrected:&str,still_active:impl FnOnce()->bool)->Result<bool,String>{
+        let state=self.lock()?;
+        if ticket.generation!=state.generation||!still_active(){return Ok(false);}
+        let Some(db)=state.database.as_ref()else{return Ok(false);};
+        db.revise_final(&ticket.scope,id,original,corrected).map_err(|e|e.to_string())
+    }
+    #[cfg(all(feature="discord",windows))]
+    pub fn save_discord_final(&self,scope:ArchiveScope,text:&str)->Result<bool,String>{
+        let mut state=self.lock()?;
+        let now=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|"Invalid local clock.")?;
+        static SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+        let id=format!("discord-{}-{}",now.as_nanos(),SERIAL.fetch_add(1,std::sync::atomic::Ordering::Relaxed));
+        let caption=FinalCaption{id,text:text.into(),timestamp_ms:i64::try_from(now.as_millis()).map_err(|_|"Invalid local clock.")?};
+        let db=self.database(&mut state,true)?.ok_or("Archive unavailable.")?;
+        db.set_consent(&scope,true).map_err(|e|e.to_string())?;
+        db.archive_final(&scope,&caption).map_err(|e|e.to_string())
+    }
     pub fn set_consent(&self, persona: &DesktopPersona, enabled: bool) -> Result<(), String> {
         let mut state = self.lock()?;
         if let Some(db) = self.database(&mut state, true)? {

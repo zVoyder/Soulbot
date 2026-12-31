@@ -125,23 +125,32 @@ impl Pipes {
 }
 
 struct State { generation:u64, pipes:Option<Pipes> }
-pub struct QwenSpeechWorker { config:WorkerConfig, state:Mutex<State>, stopped:AtomicBool, budget:Duration }
+pub struct QwenSpeechWorker { config:WorkerConfig, state:Mutex<State>, stopped:AtomicBool, budget:Duration,asr_context:AtomicBool }
 impl QwenSpeechWorker {
     /// Call with paths resolved from independently hash-verified managed packages only.
     pub fn new(config:WorkerConfig)->Result<Self,Error> { Self::with_budget(config,Duration::from_secs(120)) }
     pub fn with_budget(config:WorkerConfig,budget:Duration)->Result<Self,Error> {
         config.validate()?;
         if budget.is_zero() || budget>Duration::from_secs(300){return Err(Error::InvalidInput)}
-        Ok(Self{config,state:Mutex::new(State{generation:0,pipes:None}),stopped:AtomicBool::new(false),budget})
+        Ok(Self{config,state:Mutex::new(State{generation:0,pipes:None}),stopped:AtomicBool::new(false),budget,asr_context:AtomicBool::new(false)})
     }
     pub fn warm(&self, cancel:&AtomicBool)->Result<(),Error> {
-        self.call(json!({"op":"warm"}),cancel,|v| if v.get("ready").and_then(Value::as_bool)==Some(true){Ok(())}else{Err(Error::Transport)})
+        self.call(json!({"op":"warm"}),cancel,|v| if v.get("ready").and_then(Value::as_bool)==Some(true){
+            self.asr_context.store(v.get("asr_context").and_then(Value::as_bool)==Some(true),Ordering::Release);Ok(())
+        }else{Err(Error::Transport)})
     }
     pub fn transcribe(&self,wav:&[u8],lang:Option<&str>,cancel:&AtomicBool)->Result<String,Error>{
+        self.transcribe_with_hints(wav,lang,&[],cancel)
+    }
+    pub fn transcribe_with_hints(&self,wav:&[u8],lang:Option<&str>,hints:&[String],cancel:&AtomicBool)->Result<String,Error>{
         let info=validate_wave(wav).map_err(|_|Error::InvalidInput)?;
         if self.config.kind!=Kind::Asr || info.channels!=1 || info.sample_rate!=16_000 || !(320..=480_000).contains(&info.frames)
             || lang.is_some_and(|s|!TTS_LANGUAGES.contains(&s)&&!EXTRA_ASR_LANGUAGES.contains(&s)){return Err(Error::InvalidInput)}
-        self.call(json!({"op":"transcribe","audio":STANDARD.encode(wav),"language":lang}),cancel,|v|{
+        let mut request=json!({"op":"transcribe","audio":STANDARD.encode(wav),"language":lang});
+        if self.asr_context.load(Ordering::Acquire){
+            if let Some(context)=crate::asr_context::prompt(hints){request["context"]=json!(context);}
+        }
+        self.call(request,cancel,|v|{
             let text=v.get("transcript").and_then(Value::as_str).ok_or(Error::Transport)?;
             if text.chars().count()>4000||text.contains('\0'){return Err(Error::Transport)}
             Ok(text.trim().to_owned())

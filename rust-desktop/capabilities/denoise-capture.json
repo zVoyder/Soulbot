@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","identifier":"denoise-capture","description":"Only the bundled main window may filter bounded audio for an active Talk capture.","windows":["main"],"local":true,"permissions":["allow-denoise-capture"]}

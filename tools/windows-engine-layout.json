@@ -32,6 +32,24 @@
       "license": "MIT"
     },
     {
+      "id": "llama-asr",
+      "source": "https://github.com/ggml-org/llama.cpp/tree/b13638",
+      "upstreamArchive": "llama-b13638-bin-win-cpu-x64.zip",
+      "archiveSha256": "a95433848762a7c73f20f34df741c4b537e4b4b64b7807c09fd927f0ff731079",
+      "resourceExecutable": "engines/llama-asr/llama-server.exe",
+      "stage": "ASR only. Preserve complete official archive and sibling DLLs, separate from b13171 conversation and cloned-voice engines. b13638 includes the corrected language conditioning for Qwen ASR.",
+      "license": "MIT"
+    },
+    {
+      "id": "llama-asr-vulkan",
+      "source": "https://github.com/ggml-org/llama.cpp/tree/b13638",
+      "upstreamArchive": "llama-b13638-bin-win-vulkan-x64.zip",
+      "archiveSha256": "3fcf65cb3fcf67e4d8f5aef195891af0b5f789bd2da34deddda16f36cd773b05",
+      "resourceExecutable": "engines/llama-asr-vulkan/llama-server.exe",
+      "stage": "ASR only. Preserve complete official archive and sibling DLLs, separate from b13171 conversation and cloned-voice engines. b13638 includes the corrected language conditioning for Qwen ASR.",
+      "license": "MIT"
+    },
+    {
       "id": "piper",
       "source": "https://github.com/OHF-Voice/piper1-gpl/tree/f75591b90419460f8ae6414389ebe313b6cfbe73",
       "commit": "f75591b90419460f8ae6414389ebe313b6cfbe73",

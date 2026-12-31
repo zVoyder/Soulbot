@@ -172,10 +172,10 @@ class Provider:
         )
         self.np = np
 
-    def transcribe(self, audio, language):
+    def transcribe(self, audio, language, context=""):
         self.warm()
         samples = self.np.frombuffer(audio, dtype="<i2").astype(self.np.float32) / 32768.0
-        result = self.engine.transcribe(audio=(samples, 16000), language=language)
+        result = self.engine.transcribe(audio=(samples, 16000), language=language, context=context)
         text = result[0].text
         if not isinstance(text, str) or len(text) > 4000 or "\x00" in text:
             raise RuntimeError("invalid-transcript")
@@ -233,12 +233,19 @@ def dispatch(body, provider):
         common = {"version", "request_id", "generation", "op"}
         if operation == "warm" and common == body.keys():
             provider.warm()
-            response = {"ready": True}
-        elif operation == "transcribe" and provider.kind == "asr" and common | {"audio", "language"} == body.keys():
+            response = {"ready": True, "asr_context": provider.kind == "asr"}
+        elif operation == "transcribe" and provider.kind == "asr" and body.keys() in (common | {"audio", "language"}, common | {"audio", "language", "context"}):
             language = body["language"]
             if language is not None and (not isinstance(language, str) or language not in ASR_LANGUAGES):
                 raise InvalidRequest
-            response = {"transcript": provider.transcribe(checked_audio(body["audio"]), language)}
+            audio = checked_audio(body["audio"])
+            context = body.get("context", "")
+            if not isinstance(context,str) or len(context)>340 or any(not(c.isalpha() or c in " ,-'’") for c in context):
+                raise InvalidRequest
+            if context:
+                response = {"transcript": provider.transcribe(audio, language, context)}
+            else:
+                response = {"transcript": provider.transcribe(audio, language)}
         elif operation == "synthesize" and provider.kind == "tts" and provider.profile != "1.7b-base" and common | {"text", "language", "speaker", "instruct"} == body.keys():
             text = scalar_text(body["text"], 800)
             language = body["language"]

@@ -46,6 +46,7 @@
     "allow-archive-clear",
     "allow-memory-snapshot",
     "allow-memory-open-view",
+    "allow-memory-link-discord",
     "allow-memory-set-consent",
     "allow-memory-save-note",
     "allow-memory-forget-note",

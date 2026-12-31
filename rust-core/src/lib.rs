@@ -1,6 +1,13 @@
 pub mod engines;
+pub mod asr_context;
+#[cfg(feature="native-http")]
+pub mod ollama;
+#[cfg(feature="catalogue")]
+pub mod denoise;
 #[cfg(all(feature="catalogue",feature="profiles"))]
 pub mod cloud;
+#[cfg(all(feature="catalogue",feature="profiles"))]
+pub mod chatgpt_plan;
 #[cfg(all(feature = "native-http", feature = "profiles"))]
 pub mod qwen_provider;
 #[cfg(all(feature = "catalogue", feature = "profiles"))]
@@ -13,7 +20,7 @@ pub use conversation::ConversationCheckpoint;
 mod talk;
 mod wave;
 
-pub use talk::{ChatMessage, TalkCoordinator, TalkError, TalkReply, TalkRuntime, TalkStage};
+pub use talk::{ChatMessage, SpeechLoopGuard, TalkCoordinator, TalkError, TalkReply, TalkRuntime, TalkStage};
 pub use wave::{validate_wave, WaveFormat};
 
 #[cfg(feature="profiles")]

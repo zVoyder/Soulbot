@@ -405,13 +405,23 @@ impl NativeTtsWorker {
         check_cancel(cancel)?;
         let spoken=crate::talk::normalize_spoken_text(text);
         let text=spoken.as_str();
-        if self.reference.is_none()||text.is_empty()||text.len()>800||text.chars().any(char::is_control)||
-           !matches!(language,"auto"|"chinese"|"english"|"japanese"|"korean"|"german"|"french"|"russian"|"portuguese"|"spanish"|"italian"){
-            return Err("Invalid native cloned speech request.".into());
+        if self.reference.is_none(){return Err("Native cloned voice reference is not prepared.".into());}
+        if text.is_empty()||text.len()>800||text.chars().any(char::is_control){
+            return Err("Cloned voice text is empty, unsupported or exceeds its size limit.".into());
+        }
+        if !matches!(language,"auto"|"chinese"|"english"|"japanese"|"korean"|"german"|"french"|"russian"|"portuguese"|"spanish"|"italian"){
+            return Err("The selected language is not supported by this native cloned voice.".into());
         }
         let mut guard=self.locked(cancel)?;
         self.ensure(&mut guard,cancel)?;
-        let result=guard.as_mut().ok_or("Native speech sidecar unavailable.")?.speak(text,language,None,cancel,&mut emit);
+        let mut loop_guard=crate::engines::ClonedPcmGuard::new(text);
+        // Native sidecar packets are already meaningful progressive audio
+        // frames. Validate stable PCM blocks internally but preserve these
+        // exact packet boundaries and their immediate cancellation behavior.
+        let result=guard.as_mut().ok_or("Native speech sidecar unavailable.")?.speak(text,language,None,cancel,&mut |part|{
+            loop_guard.push(&part[44..])?;
+            emit(part)
+        }).and_then(|()|loop_guard.finish().map(|_|()));
         if result.is_err(){guard.take();}
         result
     }
@@ -501,6 +511,13 @@ while True:
     if req['text']=='bad':
         emit(2,id+1,b'\x01\x00')
         continue
+    if base and req['text']=='repeat':
+        # Five exact 80ms blocks form a 400ms period; keep all bytes
+        # active so the waveform loop guard must reject the third repeat.
+        for n in [0,1,2,3,4]*3:
+            emit(2,id,struct.pack('<h',101+n)*1920)
+        emit(3,id)
+        continue
     emit(2,id,struct.pack('<H',id))
     if req['text']=='wait':
         time.sleep(30)
@@ -556,6 +573,19 @@ while True:
         let output=worker.synthesize_clone("hello","english",&cancel).unwrap();
         assert_eq!(&output[44..], &[2,0,0,0]);
         assert!(worker.synthesize("hello","english","ryan",&cancel).is_err());
+    }
+    #[test]
+    fn native_cloned_repeated_pcm_rejects_and_restarts_before_next_phrase(){
+        let (_fixture,worker)=Fixture::worker();
+        let reference=wav(&[1,2].repeat(72_000)).unwrap();
+        let worker=NativeTtsWorker::new_base(worker.config,&reference,Some("Synthetic test.")).unwrap();
+        let cancel=AtomicBool::new(false);
+        let mut emitted=0;
+        let result=worker.synthesize_clone_stream("repeat","english",&cancel,|part|{emitted+=part.len()-44;Ok(())});
+        assert_eq!(result.unwrap_err(),"Repeated voice audio was stopped.");
+        assert_eq!(emitted,14*3840,"repeated PCM packet must not escape");
+        let output=worker.synthesize_clone("hello","english",&cancel).unwrap();
+        assert_eq!(&output[44..], &[2,0,0,0]); // worker recycled and reference prepared once
     }
     #[test]
     fn validates_reference_duration_and_silence(){

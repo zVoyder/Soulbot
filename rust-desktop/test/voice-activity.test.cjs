@@ -74,3 +74,14 @@ test('real captureFrame leaves a reply alone on noise and cancels once on qualif
  assert.deepEqual(calls,['stop','recording']);
  assert.ok(session.segment.parts.length>=5,'onset sample retained');
 });
+
+test('short voiced answer is retained at the submit threshold while a click remains rejected',()=>{
+ const threshold=Number(renderer.match(/minSpeechSeconds = ([\d.]+)/)[1]);
+ assert.ok(threshold<=.080&&threshold>=.065);
+ const gate=state();
+ const frames=run(gate,shortVowel,8);
+ assert.ok(frames.some(x=>x.started), '85ms voiced answer starts capture');
+ assert.ok(gate.onset>=threshold, 'qualified vowel is long enough to submit');
+ const click=state();
+ assert.ok(run(click,i=>i%len<8?.5*noisy():0,8).every(x=>!x.started));
+});

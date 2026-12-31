@@ -17,6 +17,7 @@ async function build(){
   const responses={
     memory_snapshot:()=>current,
     memory_set_consent:body=>current={...current,enabled:body.enabled,notes:body.enabled?current.notes:[]},
+    memory_link_discord:body=>current={...current,linkedDiscord:body.linked?"91":null,linkedContext:body.linked?"Discord source: Project Comet":null},
     memory_save_note:body=>current={...current,notes:[
       ...current.notes.filter(note=>note.label!==body.label),{label:body.label,summary:body.summary},
     ]},
@@ -129,4 +130,24 @@ test('production Memory has three Markdown buttons and only compact privacy cont
   for(const section of ['primary','secondary','people']){clicked(byId('memory-open-'+section));await ticks();}
   assert.deepEqual(calls.filter(c=>c[0]==='open').map(c=>c[1].section),['primary','secondary','people']);
   clicked(byId('memory-clear'));await ticks();assert.ok(calls.some(c=>c[0]==='clear'&&c[1].personaId==='mario'));
+});
+
+test('linked Discord memory requires local confirmation and never sends an account or token from renderer',async()=>{
+  const shell=await build(),el=shell.byId;
+  shell.update({personaId:'mario',personaName:'Mario',enabled:true,notes:[],linkedDiscord:null,linkedContext:null});
+  await ticks();
+  const panel=el('desktop-memory-panel');
+  const link=panel.children.find(child=>child.textContent==='Link my Discord memory');
+  assert.ok(link);
+  shell.window.confirm=()=>false;clicked(link);await ticks();
+  assert.equal(shell.calls.filter(c=>c[0]==='memory_link_discord').length,0);
+  shell.window.confirm=()=>true;clicked(link);await ticks();
+  const payload=shell.calls.find(c=>c[0]==='memory_link_discord')[1];
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)),{personaId:'mario',linked:true});
+  assert.equal(link.textContent,'Unlink Discord memory');
+  const review=panel.children.find(child=>child.children.some(c=>c.textContent==='Review linked Discord recall'));
+  assert.ok(review.children.some(c=>c.textContent.includes('Discord source')));
+  clicked(link);await ticks();
+  assert.equal(link.textContent,'Link my Discord memory');
+  assert.equal(review.hidden,true);
 });

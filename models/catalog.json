@@ -808,6 +808,122 @@
           "sha256": "c01f4a60dca73aa844473181096618fe9b3bf6a148986c8c368190ba03627054"
         }
       ]
+    },
+    {
+      "id": "piper-it-riccardo-x-low",
+      "kind": "tts",
+      "engine": "Piper",
+      "title": "Riccardo (Italian, Extra Low)",
+      "languages": [
+        "it-IT"
+      ],
+      "source": "rhasspy/piper-voices",
+      "revision": "97f2183611472245675bc257b5849a85ad0e853e",
+      "license": "M-AILABS permissive dataset terms; see MODEL_CARD and optional voice notices",
+      "files": [
+        {
+          "path": "it/it_IT/riccardo/x_low/it_IT-riccardo-x_low.onnx",
+          "bytes": 28130791,
+          "sha256": "1368de15f123275a7ef951c9e5e30be0f58a032daa14a0da44037443c1d1d21b"
+        },
+        {
+          "path": "it/it_IT/riccardo/x_low/it_IT-riccardo-x_low.onnx.json",
+          "bytes": 4161,
+          "sha256": "146ab9c634afe524e9fb7530f2510df7a42fb1db56b52658ca1fb3d98001a62a"
+        },
+        {
+          "path": "it/it_IT/riccardo/x_low/MODEL_CARD",
+          "bytes": 260,
+          "sha256": "7ce3b2fc4f454c84936887971574e436cc2154049b427a530f70bee050b2fdc6"
+        }
+      ]
+    },
+    {
+      "id": "piper-en-bryce-medium",
+      "kind": "tts",
+      "engine": "Piper",
+      "title": "Bryce (English US, Medium)",
+      "languages": [
+        "en-US"
+      ],
+      "source": "rhasspy/piper-voices",
+      "revision": "97f2183611472245675bc257b5849a85ad0e853e",
+      "license": "Public domain (voice package only; attribution in MODEL_CARD)",
+      "files": [
+        {
+          "path": "en/en_US/bryce/medium/en_US-bryce-medium.onnx",
+          "bytes": 63531379,
+          "sha256": "dc9caa6c313199ffb5ac698b6e542fa6cba388aeaf2731e25262e33b9810aef1"
+        },
+        {
+          "path": "en/en_US/bryce/medium/en_US-bryce-medium.onnx.json",
+          "bytes": 4966,
+          "sha256": "7ceb1bc4af6d4e41b6d1edbb86c67e91e01eaa71f66db4cd0ae92ac704d415be"
+        },
+        {
+          "path": "en/en_US/bryce/medium/MODEL_CARD",
+          "bytes": 405,
+          "sha256": "96042c4ddbd405f6e40e2938b069987f4016a35832114bbefed1ed04242ee532"
+        }
+      ]
+    },
+    {
+      "id": "piper-en-northern-male-medium",
+      "kind": "tts",
+      "engine": "Piper",
+      "title": "Northern English Male (English UK, Medium)",
+      "languages": [
+        "en-GB"
+      ],
+      "source": "rhasspy/piper-voices",
+      "revision": "97f2183611472245675bc257b5849a85ad0e853e",
+      "license": "CC-BY-SA-4.0 (voice package only; attribution in MODEL_CARD)",
+      "files": [
+        {
+          "path": "en/en_GB/northern_english_male/medium/en_GB-northern_english_male-medium.onnx",
+          "bytes": 63221984,
+          "sha256": "41199d55776c142c151e018cf77bea80ca5f01b7b834f81cd781df5b751bf2fb"
+        },
+        {
+          "path": "en/en_GB/northern_english_male/medium/en_GB-northern_english_male-medium.onnx.json",
+          "bytes": 6267,
+          "sha256": "0159d481609238e47e31114496d004b86d7b49d1f95a81adfb6e5ff758d99013"
+        },
+        {
+          "path": "en/en_GB/northern_english_male/medium/MODEL_CARD",
+          "bytes": 447,
+          "sha256": "a27eec63b7d43f040b0a691c15a3d9a2aeceab266768290efcb30584a6af832f"
+        }
+      ]
+    },
+    {
+      "id": "piper-en-ljspeech-high",
+      "kind": "tts",
+      "engine": "Piper",
+      "title": "LJ Speech (English US, High)",
+      "languages": [
+        "en-US"
+      ],
+      "source": "rhasspy/piper-voices",
+      "revision": "97f2183611472245675bc257b5849a85ad0e853e",
+      "license": "Public domain (voice package only; attribution in MODEL_CARD)",
+      "files": [
+        {
+          "path": "en/en_US/ljspeech/high/en_US-ljspeech-high.onnx",
+          "bytes": 114199011,
+          "sha256": "5d4f08ba6a2a48c44592eed3ce56bf85e9de3dd4e20df90541ae68a8310c029a"
+        },
+        {
+          "path": "en/en_US/ljspeech/high/en_US-ljspeech-high.onnx.json",
+          "bytes": 4970,
+          "sha256": "7e1f4634af596d83cca997fb7a931ba80b70f8a316a2655ee69c55365e0ace14"
+        },
+        {
+          "path": "en/en_US/ljspeech/high/MODEL_CARD",
+          "bytes": 513,
+          "sha256": "289f7421072d689a3d91f6c632f486af46f9b8b04417536104a4ea667b8a394b"
+        }
+      ]
     }
   ]
 }

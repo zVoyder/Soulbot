@@ -287,6 +287,13 @@ impl TranscriptArchive {
             END;
             INSERT INTO transcript_caption_fts(transcript_caption_fts,rank) VALUES('secure-delete',1);
         ")?;
+        // Preserve the original ASR verbatim if a later contextual display correction arrives.
+        let has_original:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('transcript_caption') WHERE name='original_text')",[],|row|row.get(0))?;
+        if !has_original{db.execute_batch("ALTER TABLE transcript_caption ADD COLUMN original_text TEXT;")?;}
+        db.execute_batch("CREATE TRIGGER IF NOT EXISTS transcript_caption_update AFTER UPDATE OF text ON transcript_caption BEGIN
+            INSERT INTO transcript_caption_fts(transcript_caption_fts,rowid,text) VALUES('delete',OLD.row_id,OLD.text);
+            INSERT INTO transcript_caption_fts(rowid,text) VALUES(NEW.row_id,NEW.text);
+        END;")?;
         Ok(Self { db })
     }
 
@@ -381,6 +388,19 @@ impl TranscriptArchive {
         ",params![s.persona,s.route,s.guild,s.channel,s.speaker,&caption.id,caption.timestamp_ms,text])?;
         Ok(changed == 1)
     }
+    /// Update only the exact existing, consented caption, once. Never resurrect a removed row.
+    pub fn revise_final(&self,scope:&ArchiveScope,id:&str,original:&str,corrected:&str)->Result<bool,ArchiveError>{
+        let s=Scope::try_from(scope)?;
+        let caption=FinalCaption{id:id.into(),text:corrected.into(),timestamp_ms:0};
+        let corrected=validated_caption(&caption)?;
+        if original.trim()==corrected{return Ok(false);}
+        let changed=self.db.execute("UPDATE transcript_caption SET original_text=text,text=?8
+            WHERE persona=?1 AND route=?2 AND guild=?3 AND channel=?4 AND speaker=?5 AND caption_id=?6
+            AND text=?7 AND original_text IS NULL
+            AND EXISTS(SELECT 1 FROM transcript_opt_in WHERE persona=?1 AND route=?2 AND guild=?3 AND channel=?4 AND speaker=?5)",
+            params![s.persona,s.route,s.guild,s.channel,s.speaker,id,original.trim(),corrected])?;
+        Ok(changed==1)
+    }
     pub fn list(
         &self,
         scope: &ArchiveScope,
@@ -441,6 +461,15 @@ impl TranscriptArchive {
         let rows=self.db.execute("DELETE FROM transcript_caption WHERE persona=? AND route=? AND guild=? AND channel=? AND speaker=? AND caption_id=?",
             params![s.persona,s.route,s.guild,s.channel,s.speaker,id])?;
         Ok(rows == 1)
+    }
+    /// Revoke and erase this authenticated Discord account's local
+    /// transcript archive in one guild only, across room/persona changes.
+    pub fn clear_discord_account(&self,guild:&str,speaker:&str)->Result<usize,ArchiveError>{
+        if !discord_id(guild)||!discord_id(speaker){return Err(ArchiveError::InvalidInput("Invalid Discord archive scope."));}
+        let tx=self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM transcript_opt_in WHERE route=1 AND guild=?1 AND speaker=?2",params![guild,speaker])?;
+        let n=tx.execute("DELETE FROM transcript_caption WHERE route=1 AND guild=?1 AND speaker=?2",params![guild,speaker])?;
+        tx.commit()?;Ok(n)
     }
     pub fn clear(&self, scope: &ArchiveScope) -> Result<usize, ArchiveError> {
         let s = Scope::try_from(scope)?;
@@ -508,6 +537,32 @@ mod tests {
             text: text.into(),
             timestamp_ms: ms,
         }
+    }
+    #[test]
+    fn correction_preserves_original_search_and_consent(){
+        let fixture=Fixture::new();let archive=TranscriptArchive::open(&fixture.archive_path()).unwrap();
+        let scope=desktop("owner","persona");archive.establish_desktop_default(&scope).unwrap();
+        assert!(archive.archive_final(&scope,&caption("turn-one","parlami di uor uick",1)).unwrap());
+        assert!(!archive.revise_final(&scope,"turn-one","wrong original","parlami di Warwick").unwrap());
+        assert!(archive.revise_final(&scope,"turn-one","parlami di uor uick","Parlami di Warwick.").unwrap());
+        assert_eq!(archive.list(&scope,1).unwrap()[0].text,"Parlami di Warwick.");
+        assert_eq!(archive.search(&scope,"Warwick",10).unwrap().len(),1);
+        assert!(archive.search(&scope,"uor",10).unwrap().is_empty());
+        let original:String=archive.db.query_row("SELECT original_text FROM transcript_caption WHERE caption_id='turn-one'",[],|row|row.get(0)).unwrap();
+        assert_eq!(original,"parlami di uor uick");
+        assert!(!archive.revise_final(&scope,"turn-one","Parlami di Warwick.","Other").unwrap());
+        archive.clear(&scope).unwrap();
+        assert!(!archive.revise_final(&scope,"turn-one","parlami di uor uick","Parlami di Warwick.").unwrap());
+    }
+    #[test]
+    fn discord_erase_is_account_and_guild_scoped(){
+        let fixture=Fixture::new();let archive=TranscriptArchive::open(&fixture.archive_path()).unwrap();
+        let scopes=[discord("10","100","3","one"),discord("10","101","3","two"),
+            discord("11","101","3","two"),discord("10","101","4","two"),desktop("3","one")];
+        for scope in &scopes{archive.set_consent(scope,true).unwrap();assert!(archive.archive_final(scope,&caption("entry","authorized only",1)).unwrap());}
+        assert_eq!(archive.clear_discord_account("10","3").unwrap(),2);
+        for scope in &scopes[..2]{assert!(!archive.has_consent(scope).unwrap());assert!(archive.list(scope,20).unwrap().is_empty());}
+        for scope in &scopes[2..]{assert!(archive.has_consent(scope).unwrap());assert_eq!(archive.list(scope,20).unwrap().len(),1);}
     }
     #[test]
     fn archive_is_opt_in_persistent_duplicate_safe_and_revocation_stops_future_writes() {

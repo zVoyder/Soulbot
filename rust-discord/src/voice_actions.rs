@@ -35,6 +35,129 @@ pub(crate) fn requested_summary(transcript:&str)->Option<SummaryRequest>{
     (summary&&send&&current_chat).then_some(SummaryRequest(()))
 }
 
+/// Only model-independent, direct attributed utterances construct a post.
+/// Named destinations stay exact and are additionally owner-gated by DiscordPolicy.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) enum PostDestination { Current, Named(String) }
+
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) struct PostRequest { destination:PostDestination, text:String }
+impl PostRequest{
+    pub(crate) fn destination(&self)->&PostDestination{&self.destination}
+    pub(crate) fn text(&self)->&str{&self.text}
+    pub(crate) fn from_last_reply(text:&str)->Option<Self>{
+        Some(Self{destination:PostDestination::Current,text:bounded_summary(text)?})
+    }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) enum PostIntent{None,Clarify,LastReply,Send(PostRequest)}
+
+fn trim_directive(text:&str)->&str{
+    text.trim_matches(|c:char|c.is_whitespace()||matches!(c,':'|','|';'|'–'|'—'))
+}
+fn normalized_prefix(text:&str,prefix:&str)->Option<usize>{
+    // Match lexical words, not substrings (e.g. "scrivimi" ≠ "scrivi").
+    let mut actual=text.char_indices();
+    let mut end=0;
+    for expected in prefix.chars(){
+        let (index,value)=actual.next()?;
+        if value.to_lowercase().to_string()!=expected.to_lowercase().to_string(){return None;}
+        end=index+value.len_utf8();
+    }
+    text[end..].chars().next().is_none_or(|c|c.is_whitespace()||matches!(c,':'|','|';'|'!'|'?'|'.'|'–'|'—')).then_some(end)
+}
+fn strip_prefixes<'a>(text:&'a str,prefixes:&[&str])->Option<&'a str>{
+    prefixes.iter().find_map(|prefix|normalized_prefix(text,prefix).map(|end|trim_directive(&text[end..])))
+}
+
+/// A small, literal self-control vocabulary. Never infer moderation,
+/// member targets or commands from generated LLM output.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) enum VoiceControl{Mute,Unmute,Stop,Leave}
+pub(crate) fn requested_control(transcript:&str,companion:&str)->Option<VoiceControl>{
+    if transcript.chars().count()>100||transcript.contains(['"','“','”','«','»','`','\n','\r']){return None;}
+    let mut text=transcript.trim();
+    for hello in ["ciao","ehi","hey","ok"]{if let Some(after)=strip_prefixes(text,&[hello]){text=after;break;}}
+    if !companion.trim().is_empty(){
+        if let Some(after)=strip_prefixes(text,&[companion]){text=after;}
+        else if let Some(first)=companion.split_whitespace().next(){if let Some(after)=strip_prefixes(text,&[first]){text=after;}}
+    }
+    for polite in ["per favore","puoi","potresti","please","can you"]{if let Some(after)=strip_prefixes(text,&[polite]){text=after;}}
+    let command=text.trim().trim_end_matches(['.','!','?']).to_lowercase();
+    match command.as_str(){
+        "mutati"|"mutati il microfono"|"disattiva il tuo microfono"|"mute yourself"=>Some(VoiceControl::Mute),
+        "smutati"|"riattiva il tuo microfono"|"unmute yourself"=>Some(VoiceControl::Unmute),
+        "smetti"|"smettila"|"smetti di parlare"|"fermati"|"stop"|"stop talking"=>Some(VoiceControl::Stop),
+        "vai via"|"esci dalla chiamata"|"esci dal vocale"|"esci dal canale vocale"|"leave the call"|"leave voice"=>Some(VoiceControl::Leave),
+        _=>None,
+    }
+}
+
+pub(crate) fn requested_post(transcript:&str,companion:&str)->PostIntent{
+    let mut text=transcript.trim();
+    if text.chars().count()>1900||text.contains(['\n','\r','`']){return PostIntent::None;}
+    for greeting in ["ciao","ehi","hey","ok"]{if let Some(after)=strip_prefixes(text,&[greeting]){text=after;break;}}
+    if !companion.trim().is_empty(){
+        if let Some(after)=strip_prefixes(text,&[companion]){text=after;}
+        else if let Some(first)=companion.split_whitespace().next(){if let Some(after)=strip_prefixes(text,&[first]){text=after;}}
+    }
+    for polite in ["per favore","please","potresti","puoi","could you","can you","vorrei che","per piacere"]{
+        if let Some(after)=strip_prefixes(text,&[polite]){text=after;}
+    }
+    let Some(rest)=strip_prefixes(text,&["mi scrivi","scrivi","scrivimi","scrivilo","scrivila","manda","mandami","mandalo","pubblica","invia","inviami","invialo","posta","write","post","send","type","put"])else{return PostIntent::None;};
+    let description=strip_prefixes(rest,&["un messaggio","il messaggio","questo messaggio","a message","the message","this message"]);
+    let explicit_message=description.is_some();
+    let rest=description.unwrap_or(rest);
+    if rest.trim().is_empty(){return PostIntent::Clarify;}
+    // An explicitly unspecified channel or destination is never a route.
+    if strip_prefixes(rest,&["su un canale","in un canale","nel canale","sul canale","al canale","nel channel","in a channel","to a channel","in channel","to channel","in the channel","to the channel"]).is_some(){
+        // Named-channel requests must provide an exact name and an unambiguous
+        // text delimiter. Never infer a name from the model or move prior
+        // conversation between rooms.
+        let Some(tail)=strip_prefixes(rest,&["nel canale","sul canale","al canale","nel channel","in the channel","to the channel","in channel","to channel"])else{return PostIntent::Clarify;};
+        let lower=tail.to_lowercase();
+        let boundary=[":"," dicendo "," il messaggio "," saying "," the message "].iter().filter_map(|separator|
+            lower.find(separator).map(|i|(i,separator.len()))).min_by_key(|(i,_)|*i);
+        let Some((end,sep))=boundary else{return PostIntent::Clarify;};
+        // Byte offsets from lowercase are safe for the permitted ASCII channel
+        // names. Non-ASCII names are not guessed; ask for explicit text.
+        if !tail.is_char_boundary(end)||!tail.is_char_boundary(end+sep){return PostIntent::Clarify;}
+        let channel=tail[..end].trim().trim_start_matches('#');
+        if channel.is_empty()||channel.len()>100||!channel.chars().all(|c|c.is_ascii_alphanumeric()||matches!(c,'-'|'_')){return PostIntent::Clarify;}
+        let Some(message)=bounded_summary(trim_directive(&tail[end+sep..]))else{return PostIntent::Clarify;};
+        return PostIntent::Send(PostRequest{destination:PostDestination::Named(channel.to_owned()),text:message});
+    }
+    let destinations=["nella chat di discord","in questa chat","nella chat vocale","qui in chat","nella chat","in chat","sulla chat","in this chat","in the chat","to this chat","to the chat","in discord chat","here in chat"];
+    if let Some(after)=strip_prefixes(rest,&destinations){
+        let after=strip_prefixes(after,&["il messaggio","questo messaggio","dicendo","the message","saying"]).unwrap_or(after);
+        let after=trim_directive(after);
+        let reference=after.trim_end_matches(['.','!','?']).to_lowercase();
+        if reference.trim().is_empty(){
+            return if !explicit_message&&matches!(text.split_whitespace().next().unwrap_or("").to_lowercase().as_str(),"scrivilo"|"scrivila"|"mandalo"|"invialo"){PostIntent::LastReply}else{PostIntent::Clarify};
+        }
+        if matches!(reference.as_str(),"quello che hai detto"|"la tua risposta"|"your last answer"|"what you said"){
+            return PostIntent::LastReply;
+        }
+        if strip_prefixes(after,&["del canale","di un canale","di altro canale","privata","privato","a un amico","directly to","of channel","of the channel","private","dm"]).is_some(){return PostIntent::Clarify;}
+        // Literal message body, not a model instruction to pick destination.
+        return bounded_summary(after).map(|text|PostIntent::Send(PostRequest{destination:PostDestination::Current,text})).unwrap_or(PostIntent::Clarify);
+    }
+    // ASR commonly supplies "scrivi ciao a tutti in chat" rather than a colon.
+    let lower=rest.to_lowercase();
+    let lower=lower.trim_end_matches(['.','!','?']);
+    for destination in destinations {
+        let suffix=format!(" {destination}");
+        if let Some(prefix)=lower.strip_suffix(&suffix){
+            if !rest.is_char_boundary(prefix.len()){continue;}
+            let body=trim_directive(&rest[..prefix.len()]);
+            if matches!(body.to_lowercase().as_str(),"quello che hai detto"|"la tua risposta"|"your last answer"|"what you said"){return PostIntent::LastReply;}
+            if let Some(text)=bounded_summary(body){return PostIntent::Send(PostRequest{destination:PostDestination::Current,text});}
+        }
+    }
+    // A naked request to write does not prove a Discord destination.
+    PostIntent::None
+}
+
 const MAX_HISTORY_PEOPLE:usize=16;
 const MAX_DIGEST_CHARS:usize=4500;
 const MAX_DIGEST_GROUPS:usize=12;
@@ -166,6 +289,23 @@ impl ConversationHistory {
         }
     }
 
+    /// Separate history instance for explicitly authorized owner's solo epoch.
+    /// Forget older group or roster scopes before ever preparing cloud input.
+    pub(crate) fn record_cloud(&mut self,frame:Arc<VoiceFrame>,transcript:&str,reply:&str){
+        if !frame.cloud_owner_now(){self.clear();return;}
+        if self.speakers.get(&frame.speaker).is_some_and(|entry|!frame.same_cloud_scope(&entry.scope)){
+            self.clear();
+        }
+        self.record(frame,transcript,reply);
+    }
+    pub(crate) fn snapshot_cloud(&mut self,frame:&VoiceFrame)->Option<SummaryHistory>{
+        if !frame.cloud_owner_now(){self.clear();return None;}
+        if self.speakers.get(&frame.speaker).is_some_and(|entry|!frame.same_cloud_scope(&entry.scope)){
+            self.clear();
+            return None;
+        }
+        self.snapshot(frame)
+    }
     pub(crate) fn snapshot(&mut self,frame:&VoiceFrame)->Option<SummaryHistory>{
         self.prune();
         let entry=self.speakers.get(&frame.speaker)?;
@@ -203,6 +343,10 @@ impl SummaryHistory {
             prompt[0].content.push_str(" Older utterances are represented by compact chronological excerpts, so describe this as a condensed summary of the available conversation and never as an exhaustive exact transcript. Observation timestamps are when the exchange was learned, not event dates; only quote an event date when the speaker explicitly provided it.");
         }
         Some(prompt)
+    }
+
+    pub(crate) fn last_reply(&self)->Option<&str>{
+        self.messages.last().filter(|message|message.role=="assistant").map(|message|message.content.as_str()).filter(|text|!text.trim().is_empty())
     }
 
     /// Keep a small recent dialogue window, plus ranked older quoted context.
@@ -281,6 +425,23 @@ pub(crate) fn bounded_summary(raw:&str)->Option<String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn cloud_history_never_carries_other_speaker_or_stale_roster_scope(){
+        let (owner,_,joined)=crate::voice::test_audio_frame_as(1,1);
+        let mut history=ConversationHistory::default();
+        history.record_cloud(Arc::clone(&owner),"Owner solo only","Delivered answer");
+        assert!(history.snapshot_cloud(&owner).unwrap().conversation_context("owner").iter().any(|m|m.content.contains("Owner solo only")));
+        joined();
+        assert!(history.snapshot_cloud(&owner).is_none());
+        let (group,_,_)=crate::voice::test_audio_frame_as(2,1);
+        history.record_cloud(Arc::clone(&group),"Group private speech","Group reply");
+        assert!(history.snapshot_cloud(&group).is_none());
+        let (other,_,_)=crate::voice::test_audio_frame_as(1,2);
+        history.record_cloud(Arc::clone(&other),"Other user's speech","Other reply");
+        assert!(history.snapshot_cloud(&other).is_none());
+        let (new_owner,_,_)=crate::voice::test_audio_frame_as(1,1);
+        assert!(history.snapshot_cloud(&new_owner).is_none());
+    }
     #[test]fn explicit_post_is_not_general_conversation_or_another_destination(){
         for text in ["Fammi un riassunto di quello di cui abbiamo parlato e mandamelo nella chat di Discord.",
             "Mandami un riepilogo qui in chat.", "Please send a summary of our discussion in this chat.",
@@ -294,6 +455,34 @@ mod tests{
             "Ha detto «manda un riassunto in chat»", "Send a summary to Discord tomorrow","Send a summary in Discord General","Mandami un riassunto su Discord agli amici","Ha detto manda un riassunto in chat",
             "Mandamelo in un altro canale su Discord: riassunto"]{
             assert!(requested_summary(text).is_none(),"{text}");
+        }
+    }
+
+    #[test]fn literal_message_and_current_chat_reference_are_separate_from_summary(){
+        for text in ["Mario, scrivi in chat: Ciao a tutti!","Scrivi nella chat di Discord Ciao a tutti!","Per favore scrivi Ciao a tutti! in chat","Manda un messaggio in chat: Ciao a tutti!","Pubblica un messaggio nella chat dicendo Ciao a tutti!","Invia un messaggio in chat dicendo Ciao a tutti!"]{
+            let PostIntent::Send(request)=requested_post(text,"Mario")else{panic!("missing literal action: {text}");};
+            assert_eq!(request.destination(),&PostDestination::Current);
+            assert_eq!(request.text(),"Ciao a tutti!");
+        }
+        assert_eq!(requested_post("Mario, scrivi in chat.","Mario"),PostIntent::Clarify);
+        assert_eq!(requested_post("Mario, scrivilo in chat.","Mario"),PostIntent::LastReply);
+        assert_eq!(requested_post("Mario, invia un messaggio in chat.","Mario"),PostIntent::Clarify);
+        assert_eq!(requested_post("Mario, scrivi quello che hai detto in chat.","Mario"),PostIntent::LastReply);
+        assert_eq!(requested_post("Mario, scrivi su un canale","Mario"),PostIntent::Clarify);
+        for text in ["Mario, non scrivi in chat ciao","Se scrivi in chat ciao","Ha detto scrivi in chat ciao","Parliamo di scrivere in chat","Mario, scrivi ciao","Mario, scrivi in chat del canale Generale"]{
+            assert!(!matches!(requested_post(text,"Mario"),PostIntent::Send(_)),"unexpected send: {text}");
+        }
+    }
+
+    #[test]fn named_message_requires_exact_name_and_explicit_literal_body(){
+        let PostIntent::Send(request)=requested_post("Mario, scrivi nel canale #general: Buongiorno!","Mario")else{panic!("missing action");};
+        assert_eq!(request.destination(),&PostDestination::Named("general".into()));
+        assert_eq!(request.text(),"Buongiorno!");
+        let PostIntent::Send(request)=requested_post("Mario, pubblica un messaggio nel canale general dicendo Buongiorno!","Mario")else{panic!("missing natural action");};
+        assert_eq!(request.destination(),&PostDestination::Named("general".into()));
+        assert_eq!(request.text(),"Buongiorno!");
+        for text in ["scrivi nel canale general","scrivi sul canale general ciao","scrivi nel canale : Ciao","scrivi in un canale #general: Ciao","scrivi nel canale general:"]{
+            assert_eq!(requested_post(text,"Mario"),PostIntent::Clarify,"{text}");
         }
     }
 

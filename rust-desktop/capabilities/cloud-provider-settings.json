@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "cloud-provider-settings",
+  "description": "Allow only the bundled local settings page to save a provider key.",
+  "windows": ["main"],
+  "local": true,
+  "permissions": ["allow-cloud-save-provider"]
+}

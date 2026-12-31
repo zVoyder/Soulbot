@@ -11,7 +11,7 @@ and the existing reviewed CharacterMemory notes.
   OS owner, or the authenticated Discord account snowflake. Two Discord users
   called Mario remain two people; changing a display name does not change who
   the person is. Local owner identity is not automatically linked to any
-  Discord account. No biometric identification or arbitrary speaker inference.
+  Discord account; the owner may deliberately link the verified personal bot application owner in the Memory workspace (see character-memory-integration.md). No biometric identification or arbitrary speaker inference.
 - An alias is an explicitly reviewed preferred name, nickname, or display name
   attached to the exact stable subject and character. Multiple aliases are
   allowed; aliases are not identity keys, a global search index, or a way to

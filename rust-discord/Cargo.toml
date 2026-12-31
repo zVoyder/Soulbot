@@ -7,7 +7,7 @@ publish = false
 [features]
 default = []
 gateway = ["dep:serenity", "dep:tokio"]
-voice = ["gateway", "dep:songbird", "dep:symphonia", "serenity/cache"]
+voice = ["gateway", "dep:songbird", "dep:symphonia", "serenity/cache", "dep:discortp", "dep:opus2"]
 
 [dependencies]
 chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
@@ -16,3 +16,7 @@ serenity = { version = "=0.12.5", default-features = false, features = ["builder
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"], optional = true }
 songbird = { version = "=0.6.1", default-features = false, features = ["driver", "gateway", "receive", "rustls", "serenity", "tungstenite"], optional = true }
 symphonia = { version = "=0.5.5", default-features = false, features = ["pcm"], optional = true }
+
+# Direct access to the already pinned Songbird transport codec; decoding occurs only after consent.
+discortp = { version = "=0.6.0", optional = true }
+opus2 = { version = "=0.4.0", optional = true }

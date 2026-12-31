@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const MAX_NOTES: usize = 32;
+const MAX_DISCORD_DISPLAY_NAMES:i64=8;
 const MAX_PROMPT_NOTES: usize = 8;
 const MAX_SUMMARY_BYTES: usize = 480;
 
@@ -104,6 +105,20 @@ impl Recall {
     pub fn notes(&self) -> &[MemoryNote] {&self.notes}
 }
 
+/// Observed Discord platform labels, never a legal-name assertion or identity
+/// merge. Available exclusively via the authenticated ephemeral memory scope.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct DiscordDisplayName {pub value:String,pub current:bool,pub observed_at:i64}
+pub struct DiscordNamesRecall {key:Key,revision:i64,consent_revision:i64,names:Vec<DiscordDisplayName>}
+impl DiscordNamesRecall {pub fn names(&self)->&[DiscordDisplayName]{&self.names}}
+fn alias_key(persona:&str,delivery:Delivery,scope:Scope)->Result<Key,MemoryError>{
+    if !matches!(delivery,Delivery::DiscordEphemeral{..}){return Err(MemoryError::Unavailable);}
+    access(persona,delivery,scope)
+}
+fn valid_discord_name(value:&str)->bool{
+    !value.is_empty()&&value.len()<=160&&value.trim()==value&&!value.contains('@')&&
+        !value.chars().any(|c|c.is_control()||matches!(c,'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}'))
+}
 /// Minimal, account-bound first-contact marker. No display name, room, time,
 /// transcript, inferred trait or private note is included. The revision is a
 /// consent fence, not an identity or confidence assertion.
@@ -116,6 +131,8 @@ pub struct ConversationTicket {key:Key,revision:i64,session:String,started_at:i6
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ConversationMemory {pub session:String,pub summary:String,pub covered:usize,pub updated_at:i64,pub semantic:bool,pub archive_level:u8,pub sessions:usize,pub first_at:i64,pub last_at:i64}
 #[path="conversation_hierarchy.rs"] mod hierarchy;
+#[path="unified_memory.rs"] mod unified;
+pub use unified::{CrossMemoryFence,CrossMemoryRecall};
 const MAX_CONVERSATION_SUMMARY:usize=1800;
 
 pub struct CharacterMemory {db:Connection}
@@ -163,6 +180,18 @@ impl CharacterMemory {
                PRIMARY KEY(persona,principal,bucket,session),
                FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
              ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS discord_alias_preferences(
+               persona TEXT NOT NULL,principal TEXT NOT NULL CHECK(principal LIKE 'discord:%'),bucket TEXT NOT NULL CHECK(bucket!='desktop'),
+               enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),revision INTEGER NOT NULL CHECK(revision>0),
+               PRIMARY KEY(persona,principal,bucket),
+               FOREIGN KEY(persona,principal,bucket) REFERENCES consent(persona,principal,bucket) ON DELETE CASCADE
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS discord_observed_aliases(
+               persona TEXT NOT NULL,principal TEXT NOT NULL,bucket TEXT NOT NULL,value TEXT NOT NULL,current INTEGER NOT NULL CHECK(current IN(0,1)),
+               observed_at INTEGER NOT NULL,observed_revision INTEGER NOT NULL,
+               PRIMARY KEY(persona,principal,bucket,value),
+               FOREIGN KEY(persona,principal,bucket) REFERENCES discord_alias_preferences(persona,principal,bucket) ON DELETE CASCADE
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS discord_voice_familiarity(
                persona TEXT NOT NULL,principal TEXT NOT NULL,bucket TEXT NOT NULL CHECK(bucket='personal'),
                enabled INTEGER NOT NULL CHECK(enabled IN(0,1)),
@@ -184,6 +213,7 @@ impl CharacterMemory {
             if !present{db.execute_batch(ddl)?;}
         }
         db.execute_batch(hierarchy::SCHEMA)?;
+        db.execute_batch(unified::SCHEMA)?;
         Ok(Self{db})
     }
 
@@ -199,10 +229,13 @@ impl CharacterMemory {
             params![key.persona,key.principal,key.bucket,enabled],
         )?;
         if !enabled {
+            unified::on_revoke(&tx,&key,scope)?;
             tx.execute("DELETE FROM notes WHERE persona=?1 AND principal=?2 AND bucket=?3",
                 params![key.persona,key.principal,key.bucket])?;
             tx.execute("DELETE FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3",params![key.persona,key.principal,key.bucket])?;
             hierarchy::clear_archive(&tx,&key)?;
+            tx.execute("DELETE FROM discord_observed_aliases WHERE persona=?1 AND principal=?2 AND bucket=?3",params![key.persona,key.principal,key.bucket])?;
+            tx.execute("UPDATE discord_alias_preferences SET enabled=0,revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket=?3",params![key.persona,key.principal,key.bucket])?;
             // Revoking portable private consent also erases its separate
             // optional public first-contact marker. Retain a revision
             // tombstone so an old in-flight conversation cannot recreate it.
@@ -215,6 +248,54 @@ impl CharacterMemory {
         Ok(())
     }
 
+    /// Separate, specific opt-in for remembered labels. Existing private note
+    /// consent alone is insufficient. Disabling purges names and bumps the
+    /// revision fence even if no names were currently stored.
+    pub fn set_discord_names(&mut self,persona:&str,delivery:Delivery,scope:Scope,enabled:bool,observed:Option<&str>)->Result<(),MemoryError>{
+        let k=alias_key(persona,delivery,scope)?;
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if enabled{
+            if revision(&tx,&k)?.is_none(){return Err(MemoryError::Unavailable);}
+            tx.execute("INSERT INTO discord_alias_preferences(persona,principal,bucket,enabled,revision) VALUES(?1,?2,?3,1,1) ON CONFLICT(persona,principal,bucket) DO UPDATE SET enabled=1,revision=discord_alias_preferences.revision+1",params![k.persona,k.principal,k.bucket])?;
+            if let Some(value)=observed{Self::observe_discord_name(&tx,&k,value)?;}
+        }else{
+            tx.execute("DELETE FROM discord_observed_aliases WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?;
+            tx.execute("UPDATE discord_alias_preferences SET enabled=0,revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?;
+        }
+        tx.commit()?;Ok(())
+    }
+    fn alias_revision(db:&Connection,k:&Key)->Result<Option<i64>,MemoryError>{
+        Ok(db.query_row("SELECT a.revision FROM discord_alias_preferences a JOIN consent c USING(persona,principal,bucket) WHERE a.persona=?1 AND a.principal=?2 AND a.bucket=?3 AND a.enabled=1 AND c.enabled=1",params![k.persona,k.principal,k.bucket],|row|row.get(0)).optional()?)
+    }
+    // Only the private authenticated slash adapter supplies observed labels.
+    // No gateway traffic, voice transcript or arbitrary user input enters here.
+    fn observe_discord_name(db:&Connection,k:&Key,value:&str)->Result<(),MemoryError>{
+        if !valid_discord_name(value){return Err(MemoryError::InvalidInput);}
+        let rev=Self::alias_revision(db,k)?.ok_or(MemoryError::Unavailable)?;
+        let same:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM discord_observed_aliases WHERE persona=?1 AND principal=?2 AND bucket=?3 AND value=?4 AND current=1)",params![k.persona,k.principal,k.bucket,value],|row|row.get(0))?;
+        if same{return Ok(());}
+        let now:i64=db.query_row("SELECT unixepoch()",[],|row|row.get(0))?;
+        db.execute("UPDATE discord_observed_aliases SET current=0 WHERE persona=?1 AND principal=?2 AND bucket=?3 AND current=1",params![k.persona,k.principal,k.bucket])?;
+        db.execute("INSERT INTO discord_observed_aliases(persona,principal,bucket,value,current,observed_at,observed_revision) VALUES(?1,?2,?3,?4,1,?5,?6) ON CONFLICT(persona,principal,bucket,value) DO UPDATE SET current=1,observed_at=excluded.observed_at,observed_revision=excluded.observed_revision",params![k.persona,k.principal,k.bucket,value,now,rev+1])?;
+        db.execute("DELETE FROM discord_observed_aliases WHERE persona=?1 AND principal=?2 AND bucket=?3 AND value IN(SELECT value FROM discord_observed_aliases WHERE persona=?1 AND principal=?2 AND bucket=?3 ORDER BY current DESC,observed_revision DESC,value LIMIT -1 OFFSET ?4)",params![k.persona,k.principal,k.bucket,MAX_DISCORD_DISPLAY_NAMES])?;
+        db.execute("UPDATE discord_alias_preferences SET revision=revision+1 WHERE persona=?1 AND principal=?2 AND bucket=?3",params![k.persona,k.principal,k.bucket])?;Ok(())
+    }
+    pub fn discord_names(&mut self,persona:&str,delivery:Delivery,scope:Scope,observed:Option<&str>)->Result<Option<DiscordNamesRecall>,MemoryError>{
+        let k=alias_key(persona,delivery,scope)?;
+        let tx=self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::alias_revision(&tx,&k)?.is_none(){return Ok(None);}
+        if let Some(value)=observed{Self::observe_discord_name(&tx,&k,value)?;}
+        let alias_revision=Self::alias_revision(&tx,&k)?.ok_or(MemoryError::Unavailable)?;
+        let consent_revision=revision(&tx,&k)?.ok_or(MemoryError::Unavailable)?;
+        let names={let mut stmt=tx.prepare("SELECT value,current,observed_at FROM discord_observed_aliases WHERE persona=?1 AND principal=?2 AND bucket=?3 ORDER BY current DESC,observed_revision DESC,value LIMIT ?4")?;
+            let rows=stmt.query_map(params![k.persona,k.principal,k.bucket,MAX_DISCORD_DISPLAY_NAMES],|row|Ok(DiscordDisplayName{value:row.get(0)?,current:row.get(1)?,observed_at:row.get(2)?}))?;
+            rows.collect::<Result<Vec<_>,_>>()?};
+        tx.commit()?;Ok(Some(DiscordNamesRecall{key:k,revision:alias_revision,consent_revision,names}))
+    }
+    pub fn discord_names_still_authorized(&self,recall:&DiscordNamesRecall,persona:&str,delivery:Delivery,scope:Scope)->bool{
+        let Ok(k)=alias_key(persona,delivery,scope)else{return false;};
+        k==recall.key&&Self::alias_revision(&self.db,&k).ok().flatten()==Some(recall.revision)&&revision(&self.db,&k).ok().flatten()==Some(recall.consent_revision)
+    }
     /// Separate explicit familiarity preference from a trusted Discord
     /// interaction, never implicit private-memory or live-transcription opt-in.
     pub fn set_familiarity(&mut self,persona:&str,delivery:Delivery,enabled:bool)->Result<Option<Familiarity>,MemoryError>{
@@ -290,6 +371,7 @@ impl CharacterMemory {
         )?;
         count+=tx.execute("DELETE FROM local_conversation_summaries WHERE persona=?1 AND principal=?2 AND bucket=?3",params![key.persona,key.principal,key.bucket])?;
         count+=hierarchy::clear_archive(&tx,&key)?;
+        count+=unified::on_desktop_clear(&tx,&key)?;
         bump(&tx,&key)?;
         tx.commit()?;
         Ok(count)
@@ -362,6 +444,7 @@ impl CharacterMemory {
              ON CONFLICT(persona,principal,bucket,label) DO UPDATE SET summary=excluded.summary,observed_at=excluded.observed_at",
             params![key.persona,key.principal,key.bucket,approved.label,summary],
         )?;
+        unified::origin(&tx,&key,delivery,approved.label)?;
         bump(&tx,&key)?;
         tx.commit()?;
         Ok(())
@@ -450,6 +533,35 @@ mod tests{
     fn db()->CharacterMemory{CharacterMemory::initialize(Connection::open_in_memory().unwrap()).unwrap()}
     fn private(account:u64,guild:u64,channel:u64)->Delivery{Delivery::DiscordEphemeral{account,guild,channel}}
     fn note(text:&str)->ApprovedSummary<'_>{ApprovedSummary{label:"style",summary:text}}
+
+    #[test]
+    fn discord_observed_aliases_require_explicit_private_scope_and_purge_on_revocation(){
+        let mut store=db();let a=private(10,1,2);let same_account=private(10,3,4);let other=private(11,1,2);let scope=Scope::PortablePersonal;
+        assert!(store.set_discord_names("souly",a,scope,true,Some("First")).is_err());
+        for account in [a,other]{store.set_consent("souly",account,scope,true).unwrap();}
+        assert!(store.discord_names("souly",a,scope,Some("First")).unwrap().is_none());
+        store.set_discord_names("souly",a,scope,true,Some("First")).unwrap();
+        store.set_discord_names("souly",other,scope,true,Some("First")).unwrap();
+        let previous=store.discord_names("souly",a,scope,None).unwrap().unwrap();
+        assert_eq!(previous.names()[0].value,"First");
+        assert!(store.discord_names_still_authorized(&previous,"souly",same_account,scope));
+        assert!(!store.discord_names_still_authorized(&previous,"souly",other,scope));
+        let next=store.discord_names("souly",same_account,scope,Some("Renamed")).unwrap().unwrap();
+        assert_eq!(next.names().iter().map(|name|(name.value.as_str(),name.current)).collect::<Vec<_>>(),vec![("Renamed",true),("First",false)]);
+        assert!(!store.discord_names_still_authorized(&previous,"souly",a,scope));
+        assert_eq!(store.discord_names("souly",other,scope,None).unwrap().unwrap().names().len(),1);
+        assert!(store.discord_names("souly",Delivery::DiscordShared,scope,None).is_err());
+        assert!(store.discord_names("souly",Delivery::DesktopPrivate,Scope::DesktopOnly,None).is_err());
+        store.set_consent("souly",a,Scope::ExactDiscordLocation,true).unwrap();
+        store.set_discord_names("souly",a,Scope::ExactDiscordLocation,true,Some("Room only")).unwrap();
+        assert!(store.discord_names("souly",same_account,Scope::ExactDiscordLocation,None).unwrap().is_none());
+        for name in ["A","B","C","D","E","F","G","H","I"]{store.discord_names("souly",a,scope,Some(name)).unwrap();}
+        assert_eq!(store.discord_names("souly",a,scope,None).unwrap().unwrap().names().len(),8);
+        store.set_discord_names("souly",a,scope,false,None).unwrap();assert!(store.discord_names("souly",a,scope,Some("Should not save")).unwrap().is_none());
+        assert!(store.discord_names("souly",a,Scope::ExactDiscordLocation,None).unwrap().is_some());
+        store.set_discord_names("souly",a,scope,true,None).unwrap();assert!(store.discord_names("souly",a,scope,None).unwrap().unwrap().names().is_empty());
+        store.discord_names("souly",a,scope,Some("Again")).unwrap();store.set_consent("souly",a,scope,false).unwrap();store.set_consent("souly",a,scope,true).unwrap();assert!(store.discord_names("souly",a,scope,None).unwrap().is_none());
+    }
 
     #[test]fn adaptive_hierarchy_compacts_same_day_and_preserves_every_call_count(){
         let mut store=db();let local=Delivery::DesktopPrivate;let scope=Scope::DesktopOnly;

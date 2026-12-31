@@ -1,6 +1,6 @@
 [package]
 name = "soulbot-desktop"
-version = "0.1.8"
+version = "0.1.12"
 edition = "2024"
 rust-version = "1.92"
 publish = false
@@ -31,6 +31,6 @@ async-trait = { version = "0.1", optional = true }
 windows = { version = "=0.62.2", features = ["Foundation", "System", "Storage_Streams", "Win32_System_WinRT"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 base64 = "0.22"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"], optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"], optional = true }
 reqwest = { version = "0.13", default-features = false, optional = true }
 tauri-plugin-updater = { version = "=2.14.1", default-features = false, features = ["native-tls"], optional = true }

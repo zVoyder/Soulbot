@@ -6,7 +6,7 @@ connect to third-party model providers chosen and configured by the user.
 
 ## Sign in with ChatGPT
 
-This integration is in development for the forthcoming release; the public 0.1.8 beta does not offer Sign in with ChatGPT. When available, this optional integration is for one person's own local Soulbot desktop
+This integration is implemented in the 0.1.12 source candidate; the public 0.1.8 beta does not offer Sign in with ChatGPT. The candidate installer is not publicly distributed. The optional integration is for one person's own local Soulbot desktop
 session. It is not a shared chatbot, hosted service, Discord group provider,
 or bridge allowing other users to invoke someone else's ChatGPT subscription.
 Each eligible user signs into their own account through OpenAI and is subject

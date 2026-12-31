@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-cloud-save-provider"
+description = "Allow the local owner to save a provider key. No read, external origin, or arbitrary command access."
+commands.allow = ["cloud_save_provider"]

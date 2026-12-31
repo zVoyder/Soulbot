@@ -12,7 +12,7 @@
     'package-tab-llm','package-tab-stt','package-tab-tts','package-section-llm','package-section-stt','package-section-tts','package-search-llm','package-search-stt','package-search-tts','package-empty-llm','package-empty-stt','package-empty-tts',
   ].map(id=>[id,byId(id)]));
   const fieldIds=['character-name','character-family','character-display','character-soul','character-model','character-stt','character-voice','character-pillars','character-language'];
-  const downloadStates={available:'Available',downloading:'Downloading',installed:'Installed',error:'Download error'};
+  const downloadStates={available:'Available',downloading:'Downloading',installed:'Installed',error:'Download error',external:'External engine'};
   const kindLabels={llm:'Language model',stt:'Speech recognition',tts:'Voice'};
   const packageKinds=['llm','stt','tts'];
   const languageChoices=[
@@ -475,9 +475,9 @@
     progress.hidden=!downloading;
     if(downloading&&seen!==null){progress.max=item.bytes;progress.value=seen;}else progress.removeAttribute('value');
     progress.setAttribute('aria-label',(item.title||item.id)+' download progress');
-    button.textContent=downloading?'Cancel':item.status==='installed'?'Installed':item.status==='error'?'Retry download':'Download';
+    button.textContent=downloading?'Cancel':item.status==='installed'?'Installed':item.status==='external'?'Ollama setup':item.status==='error'?'Retry download':'Download';
     button.disabled=downloading ? !isFn('cancelModel')||action==='cancel' :
-      !isFn('downloadModel')||!!action||item.status==='installed'||!Object.hasOwn(downloadStates,item.status);
+      !isFn('downloadModel')||!!action||item.status==='installed'||(item.status==='external'&&item.id!=='ollama-engine')||!Object.hasOwn(downloadStates,item.status);
     controls['models-empty'].hidden=models.size>0;
     filterPackages(item.kind);
   }
@@ -523,7 +523,7 @@
   }
   async function modelAction(id) {
     const item=models.get(id);
-    if(!item||item.status==='installed')return;
+    if(!item||item.status==='installed'||(item.status==='external'&&id!=='ollama-engine'))return;
     const downloading=item.status==='downloading';
     if(downloading ? modelActions.get(id)==='cancel'||!isFn('cancelModel') :
        modelActions.has(id)||!isFn('downloadModel'))return;
